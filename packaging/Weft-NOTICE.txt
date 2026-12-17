@@ -1,0 +1,25 @@
+Weft project notice
+===================
+
+Weft is a native LoongArch64 runtime that provides the public `libweft.so`
+C API (`weft_*`) and the embedded translation engine `libweft-engine.so`
+(`weft_engine_*`).
+
+This distribution includes:
+
+- Weft runtime libraries `libweft.so` and `libweft-engine.so`;
+- Public headers `weft.h`, `weft_types.h`, `weft_engine.h`;
+- Third-party notices for the embedded box64-derived engine, which is
+  licensed under the MIT License (see `LICENSE.box64.txt` and
+  `THIRD-PARTY-NOTICES.txt`);
+- Documentation for packaging and NBL migration.
+
+Weft links against the system `libffi` shared library at runtime; libffi is
+not redistributed in these packages (see `THIRD-PARTY-NOTICES.txt`).
+
+Weft does not copy, link, redistribute, or depend on Longson NBL binaries
+(`libnbl.so` / `libbox64-shared.so`) or on a standalone `libbox64.so`.
+
+Additional box64 third-party notices are maintained in the box64 source tree
+(`third_party/box64/THIRD-PARTY-NOTICES.txt` where present). The full box64
+license text is included as `LICENSE.box64.txt`.

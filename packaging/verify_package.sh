@@ -1,0 +1,550 @@
+#!/usr/bin/env bash
+# Verify Weft packaging artifacts: allowed contents, licenses, no NBL/box64
+# binary dependencies, symbol whitelist, reproducible rebuild, and clean
+# out-of-system install smoke (no root, no /usr/local writes).
+#
+# Usage:
+#   packaging/verify_package.sh
+#
+# Environment:
+#   WEFT_BUILD_DIR    Build directory (default <repo>/build)
+#   WEFT_PACKAGE_DIR  Artifact output directory (default <build>/packaging)
+#   WEFT_VERSION      Override version (default parsed from CMakeLists.txt)
+#
+# Exit status: 0 on PASS, non-zero on FAIL. All staging/extraction/smoke
+# binaries live in a mktemp directory that is removed on exit.
+
+set -euo pipefail
+LC_ALL=C
+export LC_ALL
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+BUILD_DIR="${WEFT_BUILD_DIR:-$REPO_ROOT/build}"
+OUT_DIR="${WEFT_PACKAGE_DIR:-$BUILD_DIR/packaging}"
+BUILD_SCRIPT="$REPO_ROOT/packaging/build_package.sh"
+
+PASS_COUNT=0
+pass() {
+    echo "[PASS] $*"
+    PASS_COUNT=$((PASS_COUNT + 1))
+}
+fail() {
+    echo "[FAIL] $*" >&2
+    exit 1
+}
+info() {
+    echo "[INFO] $*"
+}
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/weft-verify.XXXXXX")"
+cleanup() {
+    rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT INT TERM
+
+VERSION="${WEFT_VERSION:-}"
+if [ -z "$VERSION" ]; then
+    VERSION="$(sed -n 's/^project(weft VERSION \([^ )]*\).*/\1/p' "$REPO_ROOT/CMakeLists.txt" | head -n 1)"
+fi
+[ -n "$VERSION" ] || fail "cannot determine Weft version"
+ARCH_TAR="${WEFT_TAR_ARCH:-$(uname -m)}"
+[ "$ARCH_TAR" = "loong64" ] && ARCH_TAR="loongarch64"
+if command -v dpkg >/dev/null 2>&1; then
+    DEB_ARCH="${WEFT_DEB_ARCH:-$(dpkg --print-architecture)}"
+else
+    DEB_ARCH="${WEFT_DEB_ARCH:-loong64}"
+fi
+
+SDK_NAME="weft-sdk-${VERSION}-${ARCH_TAR}"
+SDK_FILE="${SDK_NAME}.tar.gz"
+DEB_FILE="weft_${VERSION}_${DEB_ARCH}.deb"
+
+[ -x "$BUILD_SCRIPT" ] || fail "build script not executable: $BUILD_SCRIPT"
+for f in "$BUILD_DIR/libweft.so" "$BUILD_DIR/libweft-engine.so"; do
+    [ -f "$f" ] || fail "missing build artifact: $f (build with cmake first)"
+done
+
+# ---------------------------------------------------------------------------
+# 0. Packaging-input license/NBL audit (before building)
+# ---------------------------------------------------------------------------
+info "auditing packaging inputs..."
+[ -f "$REPO_ROOT/THIRD-PARTY-NOTICES.txt" ] || fail "missing THIRD-PARTY-NOTICES.txt"
+[ -f "$REPO_ROOT/third_party/box64/LICENSE" ] || fail "missing third_party/box64/LICENSE"
+[ -f "$REPO_ROOT/packaging/Weft-NOTICE.txt" ] || fail "missing packaging/Weft-NOTICE.txt"
+grep -q 'Permission is hereby granted, free of charge' "$REPO_ROOT/THIRD-PARTY-NOTICES.txt" \
+    || fail "THIRD-PARTY-NOTICES.txt missing MIT permission text"
+grep -q 'THE SOFTWARE IS PROVIDED "AS IS"' "$REPO_ROOT/THIRD-PARTY-NOTICES.txt" \
+    || fail "THIRD-PARTY-NOTICES.txt missing MIT warranty disclaimer"
+grep -q 'Copyright (c) 2020 ptitSeb' "$REPO_ROOT/THIRD-PARTY-NOTICES.txt" \
+    || fail "THIRD-PARTY-NOTICES.txt missing box64 copyright"
+grep -q 'NBL disclaimer' "$REPO_ROOT/THIRD-PARTY-NOTICES.txt" \
+    || fail "THIRD-PARTY-NOTICES.txt missing NBL disclaimer"
+grep -q 'libnbl.so / libbox64-shared.so' "$REPO_ROOT/THIRD-PARTY-NOTICES.txt" \
+    || fail "THIRD-PARTY-NOTICES.txt missing NBL binary disclaimer"
+grep -q 'Permission is hereby granted, free of charge' "$REPO_ROOT/third_party/box64/LICENSE" \
+    || fail "box64 LICENSE missing MIT permission text"
+grep -q 'THE SOFTWARE IS PROVIDED "AS IS"' "$REPO_ROOT/third_party/box64/LICENSE" \
+    || fail "box64 LICENSE missing MIT warranty disclaimer"
+
+while IFS= read -r f; do
+    if file -b "$f" | grep -q 'ELF'; then
+        fail "packaging input unexpectedly contains an ELF binary: $f"
+    fi
+done < <(find "$REPO_ROOT/packaging" -type f | sort)
+if find "$REPO_ROOT/packaging" -type f \( -name 'libnbl*' -o -name 'libbox64*' \) | grep -q .; then
+    fail "packaging inputs contain forbidden NBL/box64 binary names"
+fi
+pass "license/input audit: notices complete, no NBL/box64 binaries in packaging inputs"
+
+# ---------------------------------------------------------------------------
+# 1. Reproducible rebuild (run packaging script twice)
+# ---------------------------------------------------------------------------
+info "building packages twice to verify repeatability..."
+rm -rf "$OUT_DIR"
+if ! "$BUILD_SCRIPT" > "$TMP_DIR/build1.log" 2>&1; then
+    cat "$TMP_DIR/build1.log" >&2
+    fail "build_package.sh run 1 failed"
+fi
+HASH1="$(cd "$OUT_DIR" && sha256sum * | sort)"
+if ! "$BUILD_SCRIPT" > "$TMP_DIR/build2.log" 2>&1; then
+    cat "$TMP_DIR/build2.log" >&2
+    fail "build_package.sh run 2 failed"
+fi
+HASH2="$(cd "$OUT_DIR" && sha256sum * | sort)"
+if [ "$HASH1" != "$HASH2" ]; then
+    echo "run 1:" >&2
+    echo "$HASH1" >&2
+    echo "run 2:" >&2
+    echo "$HASH2" >&2
+    fail "packaging is not reproducible: artifact hashes differ between runs"
+fi
+pass "reproducibility: two clean builds produced identical sha256 hashes"
+
+OUT_LIST="$(find "$OUT_DIR" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)"
+EXPECTED_OUT="$(printf '%s\n%s\n' "$DEB_FILE" "$SDK_FILE" | sort)"
+if [ "$OUT_LIST" != "$EXPECTED_OUT" ]; then
+    echo "expected:" >&2
+    echo "$EXPECTED_OUT" >&2
+    echo "actual:" >&2
+    echo "$OUT_LIST" >&2
+    fail "unexpected files in output directory $OUT_DIR"
+fi
+SDK_PATH="$OUT_DIR/$SDK_FILE"
+DEB_PATH="$OUT_DIR/$DEB_FILE"
+[ -f "$SDK_PATH" ] || fail "missing SDK tarball: $SDK_PATH"
+[ -f "$DEB_PATH" ] || fail "missing Debian package: $DEB_PATH"
+pass "artifacts: $SDK_FILE ($(stat -c '%s' "$SDK_PATH") bytes), $DEB_FILE ($(stat -c '%s' "$DEB_PATH") bytes)"
+
+# ---------------------------------------------------------------------------
+# 2. Extract SDK tarball and .deb into temporary roots
+# ---------------------------------------------------------------------------
+SDK_EXTRACT="$TMP_DIR/sdk-extract"
+DEB_ROOT="$TMP_DIR/deb-root"
+DEB_CTRL="$TMP_DIR/deb-control"
+mkdir -p "$SDK_EXTRACT" "$DEB_ROOT" "$DEB_CTRL"
+
+if ! tar -xzf "$SDK_PATH" -C "$SDK_EXTRACT"; then
+    fail "SDK tarball is not a readable gzip tar archive"
+fi
+SDK_TOP_COUNT="$(find "$SDK_EXTRACT" -mindepth 1 -maxdepth 1 -type d | wc -l)"
+[ "$SDK_TOP_COUNT" -eq 1 ] || fail "SDK tarball must contain exactly one top-level directory"
+SDK_TOP="$(find "$SDK_EXTRACT" -mindepth 1 -maxdepth 1 -type d)"
+[ "$(basename "$SDK_TOP")" = "$SDK_NAME" ] || fail "SDK top directory name mismatch: $(basename "$SDK_TOP")"
+SDK_PREFIX="$SDK_TOP/usr/local"
+[ -d "$SDK_PREFIX/lib" ] || fail "SDK missing usr/local/lib"
+
+if command -v dpkg-deb >/dev/null 2>&1; then
+    dpkg-deb -I "$DEB_PATH" >/dev/null || fail "dpkg-deb -I cannot read $DEB_PATH"
+    dpkg-deb -c "$DEB_PATH" >/dev/null || fail "dpkg-deb -c cannot read $DEB_PATH"
+    dpkg-deb -x "$DEB_PATH" "$DEB_ROOT" || fail "dpkg-deb -x failed"
+    dpkg-deb -e "$DEB_PATH" "$DEB_CTRL" || fail "dpkg-deb -e failed"
+    grep -qx "Package: weft" "$DEB_CTRL/control" || fail "deb control Package mismatch"
+    grep -qx "Version: ${VERSION}" "$DEB_CTRL/control" || fail "deb control Version mismatch"
+    grep -qx "Architecture: ${DEB_ARCH}" "$DEB_CTRL/control" || fail "deb control Architecture mismatch"
+    grep -q '^Depends: .*libc6' "$DEB_CTRL/control" || fail "deb control missing libc6 dependency"
+    grep -q '^Depends: .*libffi8' "$DEB_CTRL/control" || fail "deb control missing libffi8 dependency"
+    grep -q '^Maintainer: ' "$DEB_CTRL/control" || fail "deb control missing Maintainer"
+    grep -q '^Description: ' "$DEB_CTRL/control" || fail "deb control missing Description"
+    [ -x "$DEB_CTRL/postinst" ] || fail "deb postinst missing or not executable"
+    [ -x "$DEB_CTRL/postrm" ] || fail "deb postrm missing or not executable"
+    pass "deb metadata: dpkg-deb readable, Package=weft Version=$VERSION Architecture=$DEB_ARCH"
+else
+    # Manual ar/tar fallback for systems without dpkg-deb.
+    AR_DIR="$TMP_DIR/deb-ar"
+    mkdir -p "$AR_DIR"
+    ( cd "$AR_DIR" && ar x "$DEB_PATH" ) || fail "ar cannot extract $DEB_PATH"
+    [ "$(cat "$AR_DIR/debian-binary")" = "2.0" ] || fail "deb debian-binary marker mismatch"
+    DATA_TAR="$(find "$AR_DIR" -maxdepth 1 -name 'data.tar.*' | head -n 1)"
+    CTRL_TAR="$(find "$AR_DIR" -maxdepth 1 -name 'control.tar.*' | head -n 1)"
+    [ -n "$DATA_TAR" ] || fail "deb missing data.tar.*"
+    [ -n "$CTRL_TAR" ] || fail "deb missing control.tar.*"
+    tar -xf "$DATA_TAR" -C "$DEB_ROOT" || fail "cannot extract deb data archive"
+    tar -xf "$CTRL_TAR" -C "$DEB_CTRL" || fail "cannot extract deb control archive"
+    grep -qx "Package: weft" "$DEB_CTRL/control" || fail "deb control Package mismatch"
+    grep -qx "Version: ${VERSION}" "$DEB_CTRL/control" || fail "deb control Version mismatch"
+    grep -qx "Architecture: ${DEB_ARCH}" "$DEB_CTRL/control" || fail "deb control Architecture mismatch"
+    pass "deb metadata: ar/tar fallback readable, Package=weft Version=$VERSION Architecture=$DEB_ARCH"
+fi
+DEB_PREFIX="$DEB_ROOT/usr/local"
+[ -d "$DEB_PREFIX/lib" ] || fail "deb missing usr/local/lib"
+
+# ---------------------------------------------------------------------------
+# 3. Validate exact allowed file sets and scan for forbidden content
+# ---------------------------------------------------------------------------
+ALLOWED_FILES="$(cat <<'EOF'
+usr/local/include/weft.h
+usr/local/include/weft_engine.h
+usr/local/include/weft_types.h
+usr/local/lib/libweft-engine.so
+usr/local/lib/libweft.so
+usr/local/share/doc/weft/LICENSE.box64.txt
+usr/local/share/doc/weft/README.md
+usr/local/share/doc/weft/THIRD-PARTY-NOTICES.txt
+usr/local/share/doc/weft/WEFT-NOTICE.txt
+usr/local/share/doc/weft/nbl-migration.md
+usr/local/share/doc/weft/packaging.md
+EOF
+)"
+
+list_files() {
+    local root="$1"
+    ( cd "$root" && find . \( -type f -o -type l \) | sed 's|^\./||' | sort )
+}
+
+scan_forbidden_names() {
+    local label="$1" listing="$2"
+    if printf '%s\n' "$listing" | grep -E '(^|/)(libnbl|libbox64|libbox64-shared)\.so|third_party/box64|openspec/|(^|/)tests/' >/dev/null; then
+        printf '%s\n' "$listing" | grep -E '(^|/)(libnbl|libbox64|libbox64-shared)\.so|third_party/box64|openspec/|(^|/)tests/' >&2
+        fail "$label contains forbidden NBL/box64 source/binary path"
+    fi
+}
+
+SDK_LIST="$(list_files "$SDK_TOP")"
+SDK_EXPECTED="$(printf '%s\n%s\n' "$ALLOWED_FILES" "MANIFEST.sha256" | sort)"
+if [ "$SDK_LIST" != "$SDK_EXPECTED" ]; then
+    echo "expected:" >&2
+    echo "$SDK_EXPECTED" >&2
+    echo "actual:" >&2
+    echo "$SDK_LIST" >&2
+    fail "SDK file list differs from allowed manifest"
+fi
+scan_forbidden_names "SDK" "$SDK_LIST"
+# Verify MANIFEST.sha256 matches the actual extracted payload.
+( cd "$SDK_TOP" && sha256sum -c --quiet MANIFEST.sha256 ) || fail "SDK MANIFEST.sha256 verification failed"
+
+DEB_LIST="$(list_files "$DEB_ROOT")"
+if [ "$DEB_LIST" != "$ALLOWED_FILES" ]; then
+    echo "expected:" >&2
+    echo "$ALLOWED_FILES" >&2
+    echo "actual:" >&2
+    echo "$DEB_LIST" >&2
+    fail "deb data file list differs from allowed manifest"
+fi
+scan_forbidden_names "deb" "$DEB_LIST"
+pass "contents: SDK and deb contain only the allowed 11 payload files (+ SDK manifest)"
+
+# Scan every extracted file for ELF type and hash-check libraries against build.
+for label_prefix in "sdk:$SDK_TOP" "deb:$DEB_ROOT"; do
+    label="${label_prefix%%:*}"
+    root="${label_prefix#*:}"
+    while IFS= read -r rel; do
+        f="$root/$rel"
+        ftype="$(file -b "$f")"
+        case "$rel" in
+            usr/local/lib/libweft.so|usr/local/lib/libweft-engine.so)
+                printf '%s' "$ftype" | grep -q 'ELF' || fail "$label: $rel is not an ELF shared object"
+                printf '%s' "$ftype" | grep -q 'shared object' || fail "$label: $rel is not a shared object"
+                ;;
+            *)
+                if printf '%s' "$ftype" | grep -q 'ELF'; then
+                    fail "$label: unexpected ELF binary in payload: $rel"
+                fi
+                ;;
+        esac
+    done < <(list_files "$root")
+    cmp -s "$root/usr/local/lib/libweft.so" "$BUILD_DIR/libweft.so" \
+        || fail "$label: libweft.so differs from build artifact (possible non-Weft binary)"
+    cmp -s "$root/usr/local/lib/libweft-engine.so" "$BUILD_DIR/libweft-engine.so" \
+        || fail "$label: libweft-engine.so differs from build artifact (possible NBL/box64 binary)"
+done
+pass "binary audit: only expected ELF shared objects; byte-identical to build/libweft*.so"
+
+# Control archive member check (for dpkg-deb path; fallback already extracted).
+if command -v dpkg-deb >/dev/null 2>&1; then
+    CTRL_LIST="$(list_files "$DEB_CTRL")"
+    CTRL_EXPECTED="$(printf '%s\n' control postinst postrm | sort)"
+    if [ "$CTRL_LIST" != "$CTRL_EXPECTED" ]; then
+        echo "expected control files:" >&2
+        echo "$CTRL_EXPECTED" >&2
+        echo "actual:" >&2
+        echo "$CTRL_LIST" >&2
+        fail "deb control archive contains unexpected files"
+    fi
+fi
+pass "deb control archive: only control, postinst, postrm"
+
+# ---------------------------------------------------------------------------
+# 4. License completeness in both artifacts
+# ---------------------------------------------------------------------------
+for label_prefix in "sdk:$SDK_TOP" "deb:$DEB_ROOT"; do
+    label="${label_prefix%%:*}"
+    root="${label_prefix#*:}"
+    docdir="$root/usr/local/share/doc/weft"
+    cmp -s "$docdir/THIRD-PARTY-NOTICES.txt" "$REPO_ROOT/THIRD-PARTY-NOTICES.txt" \
+        || fail "$label: THIRD-PARTY-NOTICES.txt differs from repository original"
+    cmp -s "$docdir/LICENSE.box64.txt" "$REPO_ROOT/third_party/box64/LICENSE" \
+        || fail "$label: LICENSE.box64.txt differs from box64 LICENSE"
+    cmp -s "$docdir/WEFT-NOTICE.txt" "$REPO_ROOT/packaging/Weft-NOTICE.txt" \
+        || fail "$label: WEFT-NOTICE.txt differs from packaging original"
+    for text in "$docdir/THIRD-PARTY-NOTICES.txt" "$docdir/LICENSE.box64.txt"; do
+        grep -q 'Copyright (c) 2020 ptitSeb' "$text" || fail "$label: missing box64 copyright in $text"
+        grep -q 'Permission is hereby granted, free of charge' "$text" \
+            || fail "$label: missing MIT permission grant in $text"
+        grep -q 'The above copyright notice and this permission notice shall be included' "$text" \
+            || fail "$label: missing MIT notice condition in $text"
+        grep -q 'THE SOFTWARE IS PROVIDED "AS IS"' "$text" \
+            || fail "$label: missing MIT warranty disclaimer in $text"
+        grep -q 'IN NO EVENT SHALL THE' "$text" || fail "$label: missing MIT liability clause in $text"
+    done
+    grep -q 'NBL disclaimer' "$docdir/THIRD-PARTY-NOTICES.txt" \
+        || fail "$label: missing NBL disclaimer"
+    grep -q 'libnbl.so / libbox64-shared.so' "$docdir/THIRD-PARTY-NOTICES.txt" \
+        || fail "$label: missing NBL binary non-inclusion statement"
+    grep -q 'libffi' "$docdir/THIRD-PARTY-NOTICES.txt" \
+        || fail "$label: missing libffi system dependency notice"
+done
+pass "license audit: THIRD-PARTY-NOTICES, box64 MIT LICENSE, Weft notice complete in SDK+deb"
+
+# ---------------------------------------------------------------------------
+# 5. Dynamic dependencies and symbol whitelist
+# ---------------------------------------------------------------------------
+check_libweft_symbols() {
+    local lib="$1" label="$2"
+    local listing count
+    listing="$(nm -D --defined-only --format=posix "$lib" | awk 'NF >= 2 {print $2" "$1}' | sort)"
+    count="$(printf '%s\n' "$listing" | grep -c . || true)"
+    if printf '%s\n' "$listing" | grep -vE '^[TW] weft_' >/dev/null; then
+        printf '%s\n' "$listing" >&2
+        fail "$label: libweft.so exports non-weft_* or unexpected symbol binding"
+    fi
+    [ "$count" -eq 16 ] || { printf '%s\n' "$listing" >&2; fail "$label: libweft.so exports $count symbols, expected 16"; }
+    for sym in \
+        weft_load weft_unload weft_dlopen weft_dlclose weft_dlsym \
+        weft_dlsym_with_signature weft_method_stub weft_dlinfo weft_dlerror \
+        weft_register_hostfunc weft_register_hostfunc_with_callback \
+        weft_register_hostfunc_with_callback_arg \
+        weft_register_hostfunc_with_vaargs_policy weft_register_hostdata \
+        weft_unregister_hostfunc weft_handle_signal; do
+        printf '%s\n' "$listing" | grep -q " weft_${sym#weft_}$" \
+            || fail "$label: libweft.so missing expected export $sym"
+    done
+    echo "$listing"
+}
+
+check_engine_symbols() {
+    local lib="$1" label="$2"
+    local listing upper local_syms global_count
+    listing="$(nm -D --defined-only --format=posix "$lib" | awk 'NF >= 2 {print $2" "$1}' | sort)"
+    if printf '%s\n' "$listing" | awk '$1 ~ /^[A-Z]$/ {print $2}' | grep -v '^weft_engine_' | grep -q .; then
+        printf '%s\n' "$listing" >&2
+        fail "$label: libweft-engine.so exports GLOBAL/WEAK symbol outside weft_engine_*"
+    fi
+    upper="$(printf '%s\n' "$listing" | awk '$1 ~ /^[A-Z]$/ {print $2}')"
+    [ -n "$upper" ] || fail "$label: libweft-engine.so exports no weft_engine_* symbols"
+    for sym in \
+        weft_engine_init weft_engine_cleanup weft_engine_dlopen \
+        weft_engine_dlsym weft_engine_dlclose weft_engine_dlinfo \
+        weft_engine_dlerror weft_engine_call weft_engine_make_callback_bridge \
+        weft_engine_set_symbol_resolver weft_engine_handle_signal; do
+        printf '%s\n' "$upper" | grep -qx "$sym" \
+            || fail "$label: libweft-engine.so missing expected export $sym"
+    done
+    local_syms="$(printf '%s\n' "$listing" | awk '$1 ~ /^[a-z]$/ {print $2}' | tr '\n' ' ' | sed 's/ $//')"
+    global_count="$(printf '%s\n' "$upper" | grep -c .)"
+    echo "$global_count|$local_syms"
+}
+
+for label_prefix in "sdk:$SDK_PREFIX" "deb:$DEB_PREFIX"; do
+    label="${label_prefix%%:*}"
+    prefix="${label_prefix#*:}"
+    libweft="$prefix/lib/libweft.so"
+    engine="$prefix/lib/libweft-engine.so"
+
+    # NEEDED / RPATH checks.
+    for lib in "$libweft" "$engine"; do
+        dyn="$(readelf -d "$lib")"
+        needed="$(printf '%s\n' "$dyn" | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p')"
+        if printf '%s\n' "$needed" | grep -E 'libbox64|libnbl|libbox64-shared' >/dev/null; then
+            printf '%s\n' "$needed" >&2
+            fail "$label: $(basename "$lib") DT_NEEDED references forbidden NBL/box64 library"
+        fi
+        if printf '%s\n' "$dyn" | grep -E '\((RPATH|RUNPATH)\)' | grep -v '\$ORIGIN' >/dev/null; then
+            printf '%s\n' "$dyn" | grep -E '\((RPATH|RUNPATH)\)' >&2
+            fail "$label: $(basename "$lib") has non-\$ORIGIN RPATH/RUNPATH"
+        fi
+    done
+    if ldd "$libweft" | grep -E 'libbox64|libnbl|libbox64-shared' >/dev/null; then
+        fail "$label: ldd libweft.so references forbidden NBL/box64 library"
+    fi
+    if ldd "$engine" | grep -E 'libbox64|libnbl|libbox64-shared' >/dev/null; then
+        fail "$label: ldd libweft-engine.so references forbidden NBL/box64 library"
+    fi
+    check_libweft_symbols "$libweft" "$label" >/dev/null
+    engine_info="$(check_engine_symbols "$engine" "$label")"
+    pass "$label deps/symbols: no libbox64/libnbl DT_NEEDED; libweft 16 weft_*; engine weft_engine_* (${engine_info})"
+done
+
+# ---------------------------------------------------------------------------
+# 6. Clean staged smoke for both SDK and deb (no root, no system install)
+# ---------------------------------------------------------------------------
+GUEST_SO="$TMP_DIR/guest_basic.so"
+"$REPO_ROOT/tests/initial/build_guest.sh" \
+    "$REPO_ROOT/tests/initial/guest_basic.c" "$GUEST_SO" \
+    || fail "failed to compile x86_64 guest fixture with zig"
+pass "smoke guest: tests/initial/guest_basic.c compiled with zig"
+
+SMOKE_SRC="$TMP_DIR/smoke_host.c"
+cat > "$SMOKE_SRC" <<'EOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <link.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "weft.h"
+
+static const char *expect_libweft;
+static const char *expect_engine;
+static int found_libweft;
+static int found_engine;
+
+static int check_maps(struct dl_phdr_info *info, size_t size, void *data)
+{
+    char resolved[PATH_MAX];
+    const char *name = info->dlpi_name;
+
+    (void)size;
+    (void)data;
+    if (name == NULL || name[0] == '\0') {
+        return 0;
+    }
+    if (realpath(name, resolved) == NULL) {
+        return 0;
+    }
+    if (strcmp(resolved, expect_libweft) == 0) {
+        found_libweft = 1;
+    }
+    if (strcmp(resolved, expect_engine) == 0) {
+        found_engine = 1;
+    }
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    weft_ctx *w;
+    void *h;
+    void *sym;
+    int (*add_fn)(int, int);
+    int result;
+    const char *err;
+
+    if (argc != 4) {
+        fprintf(stderr, "usage: smoke <guest.so> <expected libweft.so> <expected libweft-engine.so>\n");
+        return 2;
+    }
+    expect_libweft = argv[2];
+    expect_engine = argv[3];
+
+    w = weft_load(NULL);
+    if (w == NULL) {
+        err = weft_dlerror(NULL);
+        fprintf(stderr, "weft_load failed: %s\n", err ? err : "(no error)");
+        return 1;
+    }
+    h = weft_dlopen(w, argv[1], RTLD_NOW);
+    if (h == NULL) {
+        err = weft_dlerror(w);
+        fprintf(stderr, "weft_dlopen failed: %s\n", err ? err : "(no error)");
+        weft_unload(w);
+        return 1;
+    }
+    sym = weft_dlsym_with_signature(w, h, "add", "iFii");
+    if (sym == NULL) {
+        err = weft_dlerror(w);
+        fprintf(stderr, "weft_dlsym_with_signature(add) failed: %s\n", err ? err : "(no error)");
+        weft_dlclose(w, h);
+        weft_unload(w);
+        return 1;
+    }
+    if (sizeof(add_fn) != sizeof(sym)) {
+        fprintf(stderr, "function pointer size mismatch\n");
+        weft_dlclose(w, h);
+        weft_unload(w);
+        return 1;
+    }
+    memcpy(&add_fn, &sym, sizeof(add_fn));
+    result = add_fn(3, 4);
+    if (result != 7) {
+        fprintf(stderr, "add(3,4) returned %d, expected 7\n", result);
+        weft_dlclose(w, h);
+        weft_unload(w);
+        return 1;
+    }
+    dl_iterate_phdr(check_maps, NULL);
+    if (!found_libweft || !found_engine) {
+        fprintf(stderr, "staged load check failed: libweft=%d engine=%d\n",
+                found_libweft, found_engine);
+        weft_dlclose(w, h);
+        weft_unload(w);
+        return 1;
+    }
+    if (weft_dlclose(w, h) != WEFT_OK) {
+        fprintf(stderr, "weft_dlclose failed\n");
+        weft_unload(w);
+        return 1;
+    }
+    if (weft_unload(w) != WEFT_OK) {
+        fprintf(stderr, "weft_unload failed\n");
+        return 1;
+    }
+    printf("[PASS] smoke: add(3,4)=7, staged libweft/engine loaded from prefix, unload ok\n");
+    return 0;
+}
+EOF
+
+run_smoke() {
+    local label="$1" prefix="$2"
+    local prefix_real bin
+    prefix_real="$(cd "$prefix" && pwd -P)"
+    bin="$TMP_DIR/smoke-$label"
+    if ! cc -std=c11 -O2 -Wall -Wextra \
+        -I"$prefix_real/include" "$SMOKE_SRC" \
+        -L"$prefix_real/lib" -Wl,-rpath,"$prefix_real/lib" \
+        -Wl,--no-as-needed -lweft -ldl \
+        -o "$bin"; then
+        fail "$label smoke: failed to compile/link host against staged libweft.so"
+    fi
+    ldd "$bin" | grep -q "libweft.so => $prefix_real/lib/libweft.so" \
+        || { ldd "$bin" >&2; fail "$label smoke: host did not link staged libweft.so"; }
+    if ! env -u LD_PRELOAD -u LD_LIBRARY_PATH \
+        "$bin" "$GUEST_SO" "$prefix_real/lib/libweft.so" "$prefix_real/lib/libweft-engine.so" \
+        > "$TMP_DIR/smoke-$label.log" 2>&1; then
+        cat "$TMP_DIR/smoke-$label.log" >&2
+        fail "$label smoke: host smoke failed"
+    fi
+    cat "$TMP_DIR/smoke-$label.log"
+    pass "$label smoke: clean staged install compiled/linked/ran add(3,4)=7 and loaded \$ORIGIN engine"
+}
+
+run_smoke "sdk" "$SDK_PREFIX"
+run_smoke "deb" "$DEB_PREFIX"
+
+# ---------------------------------------------------------------------------
+# Summary
+# ---------------------------------------------------------------------------
+echo "PASS: weft packaging verification complete ($PASS_COUNT checks)"
+exit 0

@@ -1,0 +1,15 @@
+build/
+build-*/
+*.o
+*.a
+*.so
+*.so.*
+*.out
+*.log
+.ninja_*
+compile_commands.json
+tests/**/tmp/
+tests/**/build/
+tests/spikes/*.log
+core
+core.*

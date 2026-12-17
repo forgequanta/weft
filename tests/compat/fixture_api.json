@@ -1,0 +1,20 @@
+{
+  "protos": [
+    {
+      "id": 4660,
+      "name": "cb_i_ii",
+      "ret": "i",
+      "args": ["i", "i"]
+    }
+  ],
+  "funcs": [
+    {"name": "shim_hello", "ret": "s", "args": []},
+    {"name": "shim_add", "ret": "i", "args": ["i", "i"]},
+    {"name": "shim_str_dup", "ret": "s", "args": ["s"]},
+    {"name": "shim_free_str", "ret": "v", "args": ["s"]},
+    {"name": "shim_ld_exact", "ret": "D", "args": []},
+    {"name": "shim_make_pair", "ret": "H{id}", "args": ["i", "d"]},
+    {"name": "shim_pair_sum", "ret": "d", "args": ["H{id}"]},
+    {"name": "shim_call_cb", "ret": "i", "args": ["callback:cb_i_ii", "i", "i"]}
+  ]
+}

@@ -1,0 +1,7 @@
+{
+    global:
+        weft_*;
+        weft_engine_*;
+    local:
+        *;
+};

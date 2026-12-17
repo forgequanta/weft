@@ -1,0 +1,1016 @@
+/* Unit tests for signature-aware method stubs and signature cache (task 3.7). */
+#include <math.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "weft.h"
+#include "weft_engine.h"
+#include "api/signature_api.h"
+#include "abi/classify.h"
+#include "abi/weft_abi.h"
+#include "loader/dl_api.h"
+
+static int g_pass = 0;
+static int g_fail = 0;
+static int g_skip = 0;
+
+#define CHECK(cond)                                                        \
+    do {                                                                   \
+        if (cond) {                                                        \
+            g_pass++;                                                      \
+        } else {                                                           \
+            g_fail++;                                                      \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__,        \
+                    #cond);                                                \
+        }                                                                  \
+    } while (0)
+
+#define SKIP(reason)                                                       \
+    do {                                                                   \
+        g_skip++;                                                          \
+        printf("[SKIP] %s\n", reason);                                     \
+    } while (0)
+
+/* ---- helpers ---- */
+
+static uint32_t f32_bits(float f)
+{
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    return u;
+}
+
+static uint64_t f64_bits(double d)
+{
+    uint64_t u;
+    memcpy(&u, &d, 8);
+    return u;
+}
+
+static uint64_t read_le64(const unsigned char *p)
+{
+    uint64_t v = 0;
+    int i;
+    for (i = 7; i >= 0; i--)
+        v = (v << 8) | p[i];
+    return v;
+}
+
+/* Unique opaque ctx tokens; signature_api must treat them as opaque keys. */
+static int g_ctx_tokens[64];
+static int g_next_ctx_token;
+static weft_ctx *new_ctx(void)
+{
+    return (weft_ctx *)&g_ctx_tokens[g_next_ctx_token++];
+}
+
+/* ---- mock engine ops ---- */
+
+typedef struct mock_sym {
+    void *handle;
+    const char *name;
+    void *entry;
+} mock_sym;
+
+typedef struct mock_engine {
+    pthread_mutex_t lock;
+    int calls;
+    int dlsym_calls;
+    void *last_entry;
+    weft_guest_regs last_regs;
+    unsigned char last_stack[256];
+    uint64_t last_retaddr;
+    unsigned char last_x87[16];
+    int side_hits;
+    int (*handler)(struct mock_engine *m, void *entry,
+                   weft_guest_regs *regs, unsigned char x87_ret[16]);
+    mock_sym syms[16];
+    size_t sym_count;
+} mock_engine;
+
+static int mock_engine_call(weft_ctx *w, void *entry, weft_guest_regs *regs,
+                            unsigned char x87_ret[16], void *user)
+{
+    mock_engine *m = (mock_engine *)user;
+    int rc;
+
+    (void)w;
+    pthread_mutex_lock(&m->lock);
+    m->calls++;
+    m->last_entry = entry;
+    m->last_regs = *regs;
+    if (regs->rsp != 0) {
+        m->last_retaddr = *(const uint64_t *)(uintptr_t)regs->rsp;
+        memcpy(m->last_stack, (const void *)(uintptr_t)(regs->rsp + 8),
+               sizeof(m->last_stack));
+    }
+    pthread_mutex_unlock(&m->lock);
+
+    if (m->handler != NULL)
+        rc = m->handler(m, entry, regs, x87_ret);
+    else
+        rc = WEFT_OK;
+
+    pthread_mutex_lock(&m->lock);
+    m->last_regs = *regs;
+    memcpy(m->last_x87, x87_ret, 16);
+    pthread_mutex_unlock(&m->lock);
+    return rc;
+}
+
+static int mock_dlsym(weft_ctx *w, void *handle, const char *name,
+                      void **out_entry, void *user)
+{
+    mock_engine *m = (mock_engine *)user;
+    size_t i;
+    (void)w;
+
+    pthread_mutex_lock(&m->lock);
+    m->dlsym_calls++;
+    for (i = 0; i < m->sym_count; i++) {
+        if (m->syms[i].handle == handle &&
+            strcmp(m->syms[i].name, name) == 0) {
+            *out_entry = m->syms[i].entry;
+            pthread_mutex_unlock(&m->lock);
+            return WEFT_OK;
+        }
+    }
+    pthread_mutex_unlock(&m->lock);
+    return WEFT_ERR_NOT_FOUND;
+}
+
+static void mock_init(mock_engine *m)
+{
+    memset(m, 0, sizeof(*m));
+    pthread_mutex_init(&m->lock, NULL);
+}
+
+static void mock_add_sym(mock_engine *m, void *handle, const char *name,
+                         void *entry)
+{
+    if (m->sym_count < sizeof(m->syms) / sizeof(m->syms[0])) {
+        m->syms[m->sym_count].handle = handle;
+        m->syms[m->sym_count].name = name;
+        m->syms[m->sym_count].entry = entry;
+        m->sym_count++;
+    }
+}
+
+static int set_mock_ops(weft_ctx *ctx, mock_engine *m)
+{
+    weft_api_signature_ops ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.engine_call = mock_engine_call;
+    ops.dlsym = mock_dlsym;
+    ops.user = m;
+    return weft_api_signature_set_ops(ctx, &ops);
+}
+
+/* ---- mock handlers ---- */
+
+static int h_add2(mock_engine *m, void *entry, weft_guest_regs *regs,
+                  unsigned char x87_ret[16])
+{
+    (void)m;
+    (void)entry;
+    (void)x87_ret;
+    regs->rax = (uint64_t)(int64_t)((int32_t)regs->rdi + (int32_t)regs->rsi);
+    return WEFT_OK;
+}
+
+static int h_entry_sum(mock_engine *m, void *entry, weft_guest_regs *regs,
+                       unsigned char x87_ret[16])
+{
+    int32_t sum = (int32_t)regs->rdi + (int32_t)regs->rsi;
+    (void)m;
+    (void)x87_ret;
+    if (entry == (void *)0x7003)
+        sum += (int32_t)regs->rdx;
+    regs->rax = (uint64_t)(int64_t)sum;
+    return WEFT_OK;
+}
+
+static int h_void_hit(mock_engine *m, void *entry, weft_guest_regs *regs,
+                      unsigned char x87_ret[16])
+{
+    (void)entry;
+    (void)regs;
+    (void)x87_ret;
+    m->side_hits++;
+    return WEFT_OK;
+}
+
+static int h_double_add(mock_engine *m, void *entry, weft_guest_regs *regs,
+                        unsigned char x87_ret[16])
+{
+    double a, b, r;
+    uint64_t ua = regs->xmm[0][0];
+    uint64_t ub = regs->xmm[1][0];
+    (void)m;
+    (void)entry;
+    (void)x87_ret;
+    memcpy(&a, &ua, 8);
+    memcpy(&b, &ub, 8);
+    r = a + b;
+    regs->xmm[0][0] = f64_bits(r);
+    regs->rax = 0xDEADBEEF; /* return junk to prove result from xmm0 */
+    return WEFT_OK;
+}
+
+static int h_float_add(mock_engine *m, void *entry, weft_guest_regs *regs,
+                       unsigned char x87_ret[16])
+{
+    float a, b, r;
+    uint32_t ua = (uint32_t)regs->xmm[0][0];
+    uint32_t ub = (uint32_t)regs->xmm[1][0];
+    (void)m;
+    (void)entry;
+    (void)x87_ret;
+    memcpy(&a, &ua, 4);
+    memcpy(&b, &ub, 4);
+    r = a + b;
+    regs->xmm[0][0] = f32_bits(r);
+    return WEFT_OK;
+}
+
+static int h_ptr_echo(mock_engine *m, void *entry, weft_guest_regs *regs,
+                      unsigned char x87_ret[16])
+{
+    (void)m;
+    (void)entry;
+    (void)x87_ret;
+    regs->rax = regs->rdi + 0x20;
+    return WEFT_OK;
+}
+
+static int h_ret_hello(mock_engine *m, void *entry, weft_guest_regs *regs,
+                       unsigned char x87_ret[16])
+{
+    static const char hello[] = "hello-guest-stub";
+    (void)m;
+    (void)entry;
+    (void)x87_ret;
+    regs->rax = (uint64_t)(uintptr_t)hello;
+    return WEFT_OK;
+}
+
+static int h_ret_u8(mock_engine *m, void *entry, weft_guest_regs *regs,
+                    unsigned char x87_ret[16])
+{
+    (void)m;
+    (void)entry;
+    (void)x87_ret;
+    regs->rax = 0xDEADBEEF000000ABULL;
+    return WEFT_OK;
+}
+
+static int h_sum8i(mock_engine *m, void *entry, weft_guest_regs *regs,
+                   unsigned char x87_ret[16])
+{
+    const unsigned char *st =
+        (const unsigned char *)(uintptr_t)(regs->rsp + 8);
+    uint64_t sum = regs->rdi + regs->rsi + regs->rdx + regs->rcx +
+                   regs->r8 + regs->r9;
+    (void)m;
+    (void)entry;
+    (void)x87_ret;
+    sum += read_le64(st + 0);
+    sum += read_le64(st + 8);
+    regs->rax = sum;
+    return WEFT_OK;
+}
+
+static int h_sum10d(mock_engine *m, void *entry, weft_guest_regs *regs,
+                    unsigned char x87_ret[16])
+{
+    const unsigned char *st =
+        (const unsigned char *)(uintptr_t)(regs->rsp + 8);
+    double sum = 0.0;
+    int i;
+    (void)m;
+    (void)entry;
+    (void)x87_ret;
+    for (i = 0; i < 8; i++) {
+        double d;
+        uint64_t u = regs->xmm[i][0];
+        memcpy(&d, &u, 8);
+        sum += d;
+    }
+    {
+        double d9, d10;
+        uint64_t u9 = read_le64(st + 0);
+        uint64_t u10 = read_le64(st + 8);
+        memcpy(&d9, &u9, 8);
+        memcpy(&d10, &u10, 8);
+        sum += d9 + d10;
+    }
+    regs->xmm[0][0] = f64_bits(sum);
+    return WEFT_OK;
+}
+
+struct S8 { int a, b; };
+struct S12 { int a, b, c; };
+struct S16 { double a, b; };
+struct S16ID { int i; double d; };
+struct S24 { int64_t a, b, c; };
+
+static int h_s8(mock_engine *m, void *entry, weft_guest_regs *regs,
+                unsigned char x87_ret[16])
+{
+    uint64_t in = regs->rdi;
+    int32_t a = (int32_t)(in & 0xFFFFFFFFu);
+    int32_t b = (int32_t)(in >> 32);
+    uint64_t out = ((uint64_t)(uint32_t)(b + 2) << 32) |
+                   (uint32_t)(a + 1);
+    (void)m;
+    (void)entry;
+    (void)x87_ret;
+    regs->rax = out;
+    return WEFT_OK;
+}
+
+static int h_s12(mock_engine *m, void *entry, weft_guest_regs *regs,
+                 unsigned char x87_ret[16])
+{
+    uint64_t in0 = regs->rdi;
+    uint64_t in1 = regs->rsi;
+    int32_t a = (int32_t)(in0 & 0xFFFFFFFFu);
+    int32_t b = (int32_t)(in0 >> 32);
+    int32_t c = (int32_t)in1;
+    (void)m;
+    (void)entry;
+    (void)x87_ret;
+    regs->rax = ((uint64_t)(uint32_t)(b + 2) << 32) |
+                (uint32_t)(a + 1);
+    regs->rdx = (uint64_t)(uint32_t)(c + 3);
+    return WEFT_OK;
+}
+
+static int h_s16(mock_engine *m, void *entry, weft_guest_regs *regs,
+                 unsigned char x87_ret[16])
+{
+    double a, b;
+    uint64_t ua = regs->xmm[0][0], ub = regs->xmm[1][0];
+    (void)m;
+    (void)entry;
+    (void)x87_ret;
+    memcpy(&a, &ua, 8);
+    memcpy(&b, &ub, 8);
+    regs->xmm[0][0] = f64_bits(a + 1.5);
+    regs->xmm[1][0] = f64_bits(b + 2.5);
+    return WEFT_OK;
+}
+
+static int h_s16id(mock_engine *m, void *entry, weft_guest_regs *regs,
+                   unsigned char x87_ret[16])
+{
+    double d;
+    uint64_t ud = regs->xmm[0][0];
+    int32_t i = (int32_t)regs->rdi;
+    (void)m;
+    (void)entry;
+    (void)x87_ret;
+    memcpy(&d, &ud, 8);
+    regs->rax = (uint64_t)(uint32_t)(i + 7);
+    regs->xmm[0][0] = f64_bits(d + 1.25);
+    return WEFT_OK;
+}
+
+static int h_s24(mock_engine *m, void *entry, weft_guest_regs *regs,
+                 unsigned char x87_ret[16])
+{
+    const unsigned char *st =
+        (const unsigned char *)(uintptr_t)(regs->rsp + 8);
+    struct S24 in, out;
+    void *sret = (void *)(uintptr_t)regs->rdi;
+    (void)m;
+    (void)entry;
+    (void)x87_ret;
+    memcpy(&in, st, sizeof(in));
+    out.a = in.a + 1;
+    out.b = in.b + 2;
+    out.c = in.c + 3;
+    memcpy(sret, &out, sizeof(out));
+    return WEFT_OK;
+}
+
+static int h_ld_add(mock_engine *m, void *entry, weft_guest_regs *regs,
+                    unsigned char x87_ret[16])
+{
+    const unsigned char *st =
+        (const unsigned char *)(uintptr_t)(regs->rsp + 8);
+    unsigned char b1[16], b2[16], br[16];
+    long double a, b, r;
+    (void)m;
+    (void)entry;
+    if (weft_long_double_x87_to_binary128(st, b1, NULL, 0) != WEFT_OK)
+        return WEFT_ERR_INVALID;
+    if (weft_long_double_x87_to_binary128(st + 16, b2, NULL, 0) != WEFT_OK)
+        return WEFT_ERR_INVALID;
+    memcpy(&a, b1, sizeof(a));
+    memcpy(&b, b2, sizeof(b));
+    r = a + b;
+    memcpy(br, &r, sizeof(br));
+    if (weft_long_double_binary128_to_x87(br, x87_ret, NULL, 0) != WEFT_OK)
+        return WEFT_ERR_INVALID;
+    return WEFT_OK;
+}
+
+/* ---- test 1: method stub registers, stack and types ---- */
+
+static void test_method_stub_calls(void)
+{
+    weft_ctx *ctx = new_ctx();
+    mock_engine m;
+    void *stub;
+    char err[256];
+
+    mock_init(&m);
+    CHECK(set_mock_ops(ctx, &m) == WEFT_OK);
+
+    /* int add(int, int) */
+    m.handler = h_add2;
+    stub = weft_method_stub(ctx, "iFii", (const void *)0x1111);
+    CHECK(stub != NULL);
+    {
+        int (*fn)(int, int) = (int (*)(int, int))stub;
+        CHECK(fn(3, 4) == 7);
+        CHECK(fn(-10, 3) == -7);
+    }
+    CHECK(m.calls == 2);
+    CHECK(m.last_entry == (void *)0x1111);
+    CHECK(m.last_regs.rdi == (uint64_t)(uint32_t)(int32_t)-10);
+    CHECK(m.last_regs.rsi == 3);
+    CHECK((m.last_regs.rsp % 16) == 8);
+    CHECK(m.last_retaddr == 0);
+    CHECK(weft_method_stub(ctx, "iFii", (const void *)0x1111) == stub);
+
+    /* void return */
+    m.handler = h_void_hit;
+    m.side_hits = 0;
+    stub = weft_method_stub(ctx, "vFv", (const void *)0x2222);
+    CHECK(stub != NULL);
+    {
+        void (*fn)(void) = (void (*)(void))stub;
+        fn();
+        CHECK(m.side_hits == 1);
+    }
+
+    /* uint8_t return normalized */
+    m.handler = h_ret_u8;
+    stub = weft_method_stub(ctx, "BFv", (const void *)0x2223);
+    CHECK(stub != NULL);
+    {
+        uint8_t (*fn)(void) = (uint8_t (*)(void))stub;
+        CHECK(fn() == 0xAB);
+    }
+
+    /* double args/return via xmm0/xmm1 */
+    m.handler = h_double_add;
+    stub = weft_method_stub(ctx, "dFdd", (const void *)0x3333);
+    CHECK(stub != NULL);
+    {
+        double (*fn)(double, double) =
+            (double (*)(double, double))stub;
+        CHECK(fn(1.5, 2.25) == 3.75);
+    }
+    CHECK(m.last_regs.xmm[0][0] == f64_bits(3.75));
+
+    /* float args/return */
+    m.handler = h_float_add;
+    stub = weft_method_stub(ctx, "fFff", (const void *)0x3444);
+    CHECK(stub != NULL);
+    {
+        float (*fn)(float, float) = (float (*)(float, float))stub;
+        CHECK(fn(1.5f, 2.25f) == 3.75f);
+    }
+
+    /* pointer arg/return */
+    m.handler = h_ptr_echo;
+    stub = weft_method_stub(ctx, "pFp", (const void *)0x3555);
+    CHECK(stub != NULL);
+    {
+        void *(*fn)(void *) = (void *(*)(void *))stub;
+        CHECK(fn((void *)0x1000) == (void *)0x1020);
+    }
+
+    /* 8 int args: 6 registers + 2 stack slots */
+    m.handler = h_sum8i;
+    stub = weft_method_stub(ctx, "iFiiiiiiii", (const void *)0x4000);
+    CHECK(stub != NULL);
+    {
+        int (*fn)(int, int, int, int, int, int, int, int) =
+            (int (*)(int, int, int, int, int, int, int, int))stub;
+        CHECK(fn(1, 2, 3, 4, 5, 6, 7, 8) == 36);
+    }
+    CHECK(m.last_regs.rdi == 1);
+    CHECK(m.last_regs.rsi == 2);
+    CHECK(m.last_regs.rdx == 3);
+    CHECK(m.last_regs.rcx == 4);
+    CHECK(m.last_regs.r8 == 5);
+    CHECK(m.last_regs.r9 == 6);
+    CHECK(read_le64(m.last_stack + 0) == 7);
+    CHECK(read_le64(m.last_stack + 8) == 8);
+    CHECK((m.last_regs.rsp % 16) == 8);
+
+    /* 10 double args: 8 xmm + 2 stack slots */
+    m.handler = h_sum10d;
+    stub = weft_method_stub(ctx, "dFdddddddddd", (const void *)0x4001);
+    CHECK(stub != NULL);
+    {
+        double (*fn)(double, double, double, double, double, double,
+                     double, double, double, double) =
+            (double (*)(double, double, double, double, double, double,
+                        double, double, double, double))stub;
+        CHECK(fn(1, 2, 3, 4, 5, 6, 7, 8, 9, 10) == 55.0);
+    }
+    CHECK(read_le64(m.last_stack + 0) == f64_bits(9.0));
+    CHECK(read_le64(m.last_stack + 8) == f64_bits(10.0));
+
+    /* 8-byte struct arg and return */
+    m.handler = h_s8;
+    stub = weft_method_stub(ctx, "H{ii}FH{ii}", (const void *)0x5000);
+    CHECK(stub != NULL);
+    {
+        struct S8 (*fn)(struct S8) = (struct S8 (*)(struct S8))stub;
+        struct S8 in = { 10, 20 };
+        struct S8 out = fn(in);
+        CHECK(out.a == 11 && out.b == 22);
+    }
+
+    /* 12-byte struct: two integer registers each direction */
+    m.handler = h_s12;
+    stub = weft_method_stub(ctx, "H{iii}FH{iii}", (const void *)0x5001);
+    CHECK(stub != NULL);
+    {
+        struct S12 (*fn)(struct S12) = (struct S12 (*)(struct S12))stub;
+        struct S12 in = { 1, 2, 3 };
+        struct S12 out = fn(in);
+        CHECK(out.a == 2 && out.b == 4 && out.c == 6);
+    }
+
+    /* 16-byte struct SSE classes */
+    m.handler = h_s16;
+    stub = weft_method_stub(ctx, "H{dd}FH{dd}", (const void *)0x5002);
+    CHECK(stub != NULL);
+    {
+        struct S16 (*fn)(struct S16) = (struct S16 (*)(struct S16))stub;
+        struct S16 in = { 1.0, 2.0 };
+        struct S16 out = fn(in);
+        CHECK(out.a == 2.5 && out.b == 4.5);
+    }
+
+    /* Mixed INTEGER+SSE struct: rdi int and xmm0 double */
+    m.handler = h_s16id;
+    stub = weft_method_stub(ctx, "H{id}FH{id}", (const void *)0x5003);
+    CHECK(stub != NULL);
+    {
+        struct S16ID (*fn)(struct S16ID) =
+            (struct S16ID (*)(struct S16ID))stub;
+        struct S16ID in;
+        struct S16ID out;
+        memset(&in, 0, sizeof(in));
+        memset(&out, 0, sizeof(out));
+        in.i = 10;
+        in.d = 2.5;
+        out = fn(in);
+        CHECK(out.i == 17 && out.d == 3.75);
+    }
+
+    /* >16B struct return uses hidden sret pointer in rdi + stack arg */
+    m.handler = h_s24;
+    stub = weft_method_stub(ctx, "H{lll}FH{lll}", (const void *)0x5004);
+    CHECK(stub != NULL);
+    {
+        struct S24 (*fn)(struct S24) = (struct S24 (*)(struct S24))stub;
+        struct S24 in = { 1, 2, 3 };
+        struct S24 out = fn(in);
+        CHECK(out.a == 2 && out.b == 4 && out.c == 6);
+    }
+    CHECK(m.last_regs.rdi != 0);
+    CHECK(read_le64(m.last_stack + 0) == 1);
+    CHECK(read_le64(m.last_stack + 8) == 2);
+    CHECK(read_le64(m.last_stack + 16) == 3);
+
+    /* long double D args on 16B-aligned stack and x87 return */
+    m.handler = h_ld_add;
+    stub = weft_method_stub(ctx, "DFDD", (const void *)0x6000);
+    CHECK(stub != NULL);
+    {
+        long double (*fn)(long double, long double) =
+            (long double (*)(long double, long double))stub;
+        long double r = fn(1.5L, 2.25L);
+        CHECK(r == 3.75L);
+    }
+    CHECK(m.last_regs.rdi == 0);
+    CHECK(m.last_regs.rsi == 0);
+
+    /* Error handling for method_stub arguments */
+    weft_dlapi_error_clear(ctx);
+    CHECK(weft_method_stub(ctx, "iFqq", (const void *)0x1) == NULL);
+    CHECK(weft_dlapi_error_peek(ctx) != NULL);
+    weft_dlapi_error_clear(ctx);
+    CHECK(weft_method_stub(ctx, NULL, (const void *)0x1) == NULL);
+    CHECK(weft_dlapi_error_peek(ctx) != NULL);
+    weft_dlapi_error_clear(ctx);
+    CHECK(weft_method_stub(ctx, "iFii", NULL) == NULL);
+    CHECK(weft_dlapi_error_peek(ctx) != NULL);
+    weft_dlapi_error_clear(ctx);
+    CHECK(weft_method_stub(NULL, "iFii", (const void *)0x1) == NULL);
+    CHECK(weft_dlapi_error_peek(NULL) != NULL);
+    weft_dlapi_error_clear(NULL);
+
+    /* Variadic V host stubs remain unsupported; direct va_list A is a pointer
+     * parameter in C and is supported by the stub layer. */
+    weft_dlapi_error_clear(ctx);
+    CHECK(weft_method_stub(ctx, "iFiiV", (const void *)0x1) == NULL);
+    CHECK(weft_dlapi_error_peek(ctx) != NULL);
+    weft_dlapi_error_clear(ctx);
+    CHECK(weft_method_stub(ctx, "iFiA", (const void *)0x1) != NULL);
+
+    weft_api_signature_ctx_destroy(ctx);
+    weft_dlapi_error_clear(ctx);
+    pthread_mutex_destroy(&m.lock);
+    (void)err;
+}
+
+/* ---- test 2: dlsym_with_signature, cache keys and errors ---- */
+
+typedef struct err_thread_arg {
+    weft_ctx *ctx;
+    int ok;
+} err_thread_arg;
+
+static void *err_thread_main(void *arg)
+{
+    err_thread_arg *a = (err_thread_arg *)arg;
+    const char *before = weft_dlapi_error_peek(a->ctx);
+    void *stub = weft_method_stub(a->ctx, "iFqq", (const void *)0x1);
+    const char *after = weft_dlapi_error_peek(a->ctx);
+    a->ok = (before == NULL && stub == NULL && after != NULL);
+    return NULL;
+}
+
+static void test_dlsym_cache_errors(void)
+{
+    weft_ctx *ctx = new_ctx();
+    weft_ctx *ctx2 = new_ctx();
+    mock_engine m, m2;
+    void *handle_a = (void *)0xA100;
+    void *handle_b = (void *)0xB200;
+    void *e_hello = (void *)0x1001;
+    void *e_add2 = (void *)0x1002;
+    void *e_add2b = (void *)0x1003;
+    void *e_add3 = (void *)0x1004;
+    void *stub, *stub_same, *stub_other, *stub_sig2;
+
+    mock_init(&m);
+    mock_add_sym(&m, handle_a, "hello", e_hello);
+    mock_add_sym(&m, handle_a, "add2", e_add2);
+    mock_add_sym(&m, handle_a, "add2b", e_add2b);
+    mock_add_sym(&m, handle_b, "hello", e_add2b);
+    CHECK(set_mock_ops(ctx, &m) == WEFT_OK);
+
+    /* hello (pFv) through symbol resolution + stub */
+    m.handler = h_ret_hello;
+    stub = weft_dlsym_with_signature(ctx, handle_a, "hello", "pFv");
+    CHECK(stub != NULL);
+    {
+        const char *(*fn)(void) = (const char *(*)(void))stub;
+        CHECK(strcmp(fn(), "hello-guest-stub") == 0);
+    }
+
+    /* add(int,int) */
+    m.handler = h_add2;
+    stub = weft_dlsym_with_signature(ctx, handle_a, "add2", "iFii");
+    CHECK(stub != NULL);
+    {
+        int (*fn)(int, int) = (int (*)(int, int))stub;
+        CHECK(fn(3, 4) == 7);
+    }
+    CHECK(m.last_entry == e_add2);
+
+    /* repeated query returns the same cached stub pointer */
+    stub_same = weft_dlsym_with_signature(ctx, handle_a, "add2", "iFii");
+    CHECK(stub_same == stub);
+
+    /* same signature, different entry -> different stub and entry */
+    stub_other = weft_dlsym_with_signature(ctx, handle_a, "add2b", "iFii");
+    CHECK(stub_other != NULL && stub_other != stub);
+    {
+        int (*fn)(int, int) = (int (*)(int, int))stub_other;
+        CHECK(fn(10, 20) == 30);
+    }
+    CHECK(m.last_entry == e_add2b);
+    {
+        int (*fn)(int, int) = (int (*)(int, int))stub;
+        CHECK(fn(1, 2) == 3);
+    }
+    CHECK(m.last_entry == e_add2);
+
+    /* same entry, different signature -> different stub pointers */
+    m.handler = h_add2;
+    stub_sig2 = weft_method_stub(ctx, "iFiii", e_add3);
+    CHECK(stub_sig2 != NULL);
+    {
+        void *same_entry_i2 = weft_method_stub(ctx, "iFii", e_add3);
+        int (*fn2)(int, int);
+        int (*fn3)(int, int, int) = (int (*)(int, int, int))stub_sig2;
+        CHECK(same_entry_i2 != NULL && same_entry_i2 != stub_sig2);
+        fn2 = (int (*)(int, int))same_entry_i2;
+        CHECK(fn3(1, 2, 3) == 3);
+        CHECK(m.last_regs.rdx == 3);
+        CHECK(fn2(4, 5) == 9);
+        CHECK(m.last_regs.rdi == 4 && m.last_regs.rsi == 5);
+    }
+
+    /* symbols on different handles resolve independently */
+    stub_same = weft_dlsym_with_signature(ctx, handle_b, "hello", "pFv");
+    CHECK(stub_same != NULL && stub_same != stub);
+    {
+        const char *(*fn)(void) = (const char *(*)(void))stub_same;
+        (void)fn();
+    }
+    CHECK(m.last_entry == e_add2b);
+
+    /* invalid signature */
+    weft_dlapi_error_clear(ctx);
+    CHECK(weft_method_stub(ctx, "iFqq", e_add2) == NULL);
+    CHECK(weft_dlapi_error_peek(ctx) != NULL);
+    weft_dlapi_error_clear(ctx);
+    CHECK(weft_dlsym_with_signature(ctx, handle_a, "add2", "iFqq") == NULL);
+    CHECK(weft_dlapi_error_peek(ctx) != NULL);
+
+    /* unknown symbol / invalid handle / empty name */
+    weft_dlapi_error_clear(ctx);
+    CHECK(weft_dlsym_with_signature(ctx, handle_a, "missing", "iFii") ==
+          NULL);
+    CHECK(weft_dlapi_error_peek(ctx) != NULL);
+    weft_dlapi_error_clear(ctx);
+    CHECK(weft_dlsym_with_signature(ctx, NULL, "add2", "iFii") == NULL);
+    CHECK(weft_dlapi_error_peek(ctx) != NULL);
+    weft_dlapi_error_clear(ctx);
+    CHECK(weft_dlsym_with_signature(ctx, handle_a, "", "iFii") == NULL);
+    CHECK(weft_dlapi_error_peek(ctx) != NULL);
+    m.sym_count = 3; /* hide handle_b entry? no; unknown nonnull handle */
+    weft_dlapi_error_clear(ctx);
+    {
+        void *bad_handle = (void *)0xDEAD;
+        CHECK(weft_dlsym_with_signature(ctx, bad_handle, "add2", "iFii") ==
+              NULL);
+        CHECK(weft_dlapi_error_peek(ctx) != NULL);
+    }
+    m.sym_count = 4;
+
+    /* TLS error isolation: another thread starts without this ctx's error */
+    weft_dlapi_error_clear(ctx);
+    CHECK(weft_method_stub(ctx, "iFqq", e_add2) == NULL);
+    {
+        const char *main_err = weft_dlapi_error_peek(ctx);
+        pthread_t th;
+        err_thread_arg ta;
+        CHECK(main_err != NULL);
+        ta.ctx = ctx;
+        ta.ok = 0;
+        CHECK(pthread_create(&th, NULL, err_thread_main, &ta) == 0);
+        pthread_join(th, NULL);
+        CHECK(ta.ok == 1);
+        CHECK(weft_dlapi_error_peek(ctx) != NULL);
+        CHECK(weft_dlapi_error_peek(ctx) == main_err);
+    }
+    weft_dlapi_error_clear(ctx);
+
+    /* Context isolation: same entry/signature on another ctx is independent */
+    m.handler = h_add2;
+    mock_init(&m2);
+    m2.handler = h_add2;
+    CHECK(set_mock_ops(ctx2, &m2) == WEFT_OK);
+    {
+        void *s1 = weft_method_stub(ctx, "iFii", e_add3);
+        void *s2 = weft_method_stub(ctx2, "iFii", e_add3);
+        int (*f1)(int, int) = (int (*)(int, int))s1;
+        int (*f2)(int, int) = (int (*)(int, int))s2;
+        CHECK(s1 != NULL && s2 != NULL && s1 != s2);
+        CHECK(f1(10, 20) == 30);
+        CHECK(f2(10, 20) == 30);
+    }
+
+    weft_api_signature_ctx_destroy(ctx);
+    weft_api_signature_ctx_destroy(ctx2);
+    weft_dlapi_error_clear(ctx);
+    weft_dlapi_error_clear(ctx2);
+    pthread_mutex_destroy(&m.lock);
+    pthread_mutex_destroy(&m2.lock);
+}
+
+/* ---- test 3: concurrency ---- */
+
+typedef struct conc_arg {
+    weft_ctx *ctx;
+    pthread_barrier_t *bar;
+    void *entry;
+    const char *sig;
+    int arity;
+    int iterations;
+    void *stub;
+    int ok;
+} conc_arg;
+
+static void *conc_thread(void *p)
+{
+    conc_arg *a = (conc_arg *)p;
+    int i;
+    a->ok = 1;
+    pthread_barrier_wait(a->bar);
+    for (i = 0; i < a->iterations; i++) {
+        void *s = weft_method_stub(a->ctx, a->sig, a->entry);
+        if (s == NULL) {
+            a->ok = 0;
+            break;
+        }
+        if (i == 0)
+            a->stub = s;
+        else if (s != a->stub) {
+            a->ok = 0;
+            break;
+        }
+        if (a->arity == 2) {
+            int (*fn)(int, int) = (int (*)(int, int))s;
+            if (fn(i, i * 2) != i * 3) {
+                a->ok = 0;
+                break;
+            }
+        } else {
+            int (*fn)(int, int, int) = (int (*)(int, int, int))s;
+            if (fn(i, i * 2, i * 3) != i * 6) {
+                a->ok = 0;
+                break;
+            }
+        }
+    }
+    return NULL;
+}
+
+static void test_concurrent_cache(void)
+{
+    weft_ctx *ctx = new_ctx();
+    mock_engine m;
+    void *entry2 = (void *)0x7002;
+    void *entry3 = (void *)0x7003;
+    pthread_t th[8];
+    conc_arg args[8];
+    pthread_barrier_t bar;
+    int i;
+
+    mock_init(&m);
+    m.handler = h_entry_sum;
+    CHECK(set_mock_ops(ctx, &m) == WEFT_OK);
+    pthread_barrier_init(&bar, NULL, 8);
+
+    /* 8 threads race on same (entry, signature) key. */
+    for (i = 0; i < 8; i++) {
+        memset(&args[i], 0, sizeof(args[i]));
+        args[i].ctx = ctx;
+        args[i].bar = &bar;
+        args[i].entry = entry2;
+        args[i].sig = "iFii";
+        args[i].arity = 2;
+        args[i].iterations = 60;
+        CHECK(pthread_create(&th[i], NULL, conc_thread, &args[i]) == 0);
+    }
+    for (i = 0; i < 8; i++)
+        pthread_join(th[i], NULL);
+    for (i = 0; i < 8; i++) {
+        CHECK(args[i].ok == 1);
+        CHECK(args[i].stub == args[0].stub);
+    }
+    pthread_barrier_destroy(&bar);
+
+    /* Concurrent first-resolution of different signatures/entries. */
+    pthread_barrier_init(&bar, NULL, 8);
+    for (i = 0; i < 8; i++) {
+        memset(&args[i], 0, sizeof(args[i]));
+        args[i].ctx = ctx;
+        args[i].bar = &bar;
+        args[i].entry = (i % 2 == 0) ? entry2 : entry3;
+        args[i].sig = (i % 2 == 0) ? "iFii" : "iFiii";
+        args[i].arity = (i % 2 == 0) ? 2 : 3;
+        args[i].iterations = 40;
+        CHECK(pthread_create(&th[i], NULL, conc_thread, &args[i]) == 0);
+    }
+    for (i = 0; i < 8; i++)
+        pthread_join(th[i], NULL);
+    for (i = 0; i < 8; i++)
+        CHECK(args[i].ok == 1);
+    for (i = 2; i < 8; i += 2)
+        CHECK(args[i].stub == args[0].stub);
+    for (i = 3; i < 8; i += 2)
+        CHECK(args[i].stub == args[1].stub);
+    CHECK(args[0].stub != args[1].stub);
+    pthread_barrier_destroy(&bar);
+
+    weft_api_signature_ctx_destroy(ctx);
+    weft_dlapi_error_clear(ctx);
+    pthread_mutex_destroy(&m.lock);
+}
+
+/* ---- test 4: lifecycle / invalidation / reload ---- */
+
+static void test_lifecycle_invalidation(void)
+{
+    weft_ctx *ctx = new_ctx();
+    mock_engine m;
+    void *entry = (void *)0x8001;
+    void *stub1, *stub2, *stub3;
+    int (*fn)(int, int);
+
+    mock_init(&m);
+    m.handler = h_add2;
+    CHECK(set_mock_ops(ctx, &m) == WEFT_OK);
+    stub1 = weft_method_stub(ctx, "iFii", entry);
+    CHECK(stub1 != NULL);
+    fn = (int (*)(int, int))stub1;
+    CHECK(fn(3, 4) == 7);
+    CHECK(m.calls == 1);
+
+    m.handler = h_double_add;
+    stub2 = weft_method_stub(ctx, "dFdd", entry);
+    CHECK(stub2 != NULL);
+    {
+        double (*dfn)(double, double) =
+            (double (*)(double, double))stub2;
+        CHECK(dfn(1.5, 2.25) == 3.75);
+    }
+    CHECK(m.calls == 2);
+
+    /* Destroy context: old stubs must safe-fail without touching engine. */
+    weft_api_signature_ctx_destroy(ctx);
+    CHECK(fn(3, 4) == 0);
+    {
+        double (*dfn)(double, double) =
+            (double (*)(double, double))stub2;
+        CHECK(dfn(1.5, 2.25) == 0.0);
+    }
+    CHECK(m.calls == 2);
+    /* Repeating old dead stub is still safe. */
+    CHECK(fn(100, 200) == 0);
+    CHECK(m.calls == 2);
+
+    /* Reload (re-configure same ctx key): new stub works, old remains dead. */
+    m.handler = h_add2;
+    CHECK(set_mock_ops(ctx, &m) == WEFT_OK);
+    stub3 = weft_method_stub(ctx, "iFii", entry);
+    CHECK(stub3 != NULL);
+    CHECK(stub3 != stub1);
+    fn = (int (*)(int, int))stub3;
+    CHECK(fn(20, 22) == 42);
+    CHECK(m.calls == 3);
+    {
+        int (*old_fn)(int, int) = (int (*)(int, int))stub1;
+        CHECK(old_fn(3, 4) == 0);
+    }
+    CHECK(m.calls == 3);
+
+    /* Clearing ops invalidates active stubs; setting ops again recovers. */
+    CHECK(weft_api_signature_clear_ops(ctx) == WEFT_OK);
+    CHECK(fn(3, 4) == 0);
+    CHECK(m.calls == 3);
+    CHECK(set_mock_ops(ctx, &m) == WEFT_OK);
+    stub1 = weft_method_stub(ctx, "iFii", entry);
+    CHECK(stub1 != NULL);
+    fn = (int (*)(int, int))stub1;
+    CHECK(fn(5, 6) == 11);
+    CHECK(m.calls == 4);
+
+    weft_api_signature_ctx_destroy(ctx);
+    weft_dlapi_error_clear(ctx);
+    pthread_mutex_destroy(&m.lock);
+}
+
+static void test_real_engine_optional(void)
+{
+    if (access("libweft-engine.so", R_OK) == 0) {
+        SKIP("real engine integration not exercised in 3.7 unit test "
+             "(mock engine ops used); libweft-engine.so present, end-to-end "
+             "real-engine wiring covered by 3.8/6.6");
+    } else {
+        SKIP("libweft-engine.so not present; mock engine ops used");
+    }
+}
+
+int main(void)
+{
+    test_method_stub_calls();
+    test_dlsym_cache_errors();
+    test_concurrent_cache();
+    test_lifecycle_invalidation();
+    test_real_engine_optional();
+
+    printf("method_stub tests: %d passed, %d failed, %d skipped\n",
+           g_pass, g_fail, g_skip);
+    return g_fail == 0 ? 0 : 1;
+}
