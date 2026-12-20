@@ -214,6 +214,8 @@ static int init_locked(void)
     }
 
     memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = sizeof(cfg);
+    cfg.abi_version = WEFT_ABI_VERSION;
     cfg.library_paths = g_lib_paths;
     cfg.dynarec = -1;
     env_dyn = env_nonempty("WEFT_NBL_DYNAREC", "BE_NBL_DYNAREC");

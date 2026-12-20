@@ -52,7 +52,10 @@ if [ "${WEFT_COMPILE_ONLY:-0}" = "1" ]; then
     COMPILE_ONLY=1
 fi
 
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/weft-negative.XXXXXX")"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/weft-negative.XXXXXX")" || {
+    echo "[FAIL] negative.setup: mktemp failed under ${TMPDIR:-/tmp}" >&2
+    exit 1
+}
 cleanup() {
     rm -rf "$TMP_DIR"
 }

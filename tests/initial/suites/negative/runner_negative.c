@@ -8,10 +8,12 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <signal.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "common.h"
@@ -251,6 +253,8 @@ static int case_invalid_config(const char *guest_so)
     (void)guest_so;
 
     memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = sizeof(cfg);
+    cfg.abi_version = WEFT_ABI_VERSION;
     cfg.exit_policy = (weft_exit_policy)123;
     w = weft_load(&cfg);
     ASSERT_NULL(w, "negative.invalid_config.exit_policy");
@@ -264,6 +268,8 @@ static int case_invalid_config(const char *guest_so)
     }
 
     memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = sizeof(cfg);
+    cfg.abi_version = WEFT_ABI_VERSION;
     cfg.exit_policy = WEFT_EXIT_LINUX;
     cfg.dynarec = 99;
     w = weft_load(&cfg);
@@ -278,6 +284,48 @@ static int case_invalid_config(const char *guest_so)
     }
 
     return case_done();
+}
+
+static int case_timeout_ms(void)
+{
+    const char *v = getenv("WEFT_CASE_TIMEOUT");
+    if (v != NULL && v[0] != '\0') {
+        char *end = NULL;
+        long sec = strtol(v, &end, 10);
+        if (end != NULL && *end == '\0' && sec > 0)
+            return (int)(sec * 1000);
+    }
+    return 10000;
+}
+
+static int wait_child_timeout(pid_t pid, int *status, int timeout_ms,
+                              int *timed_out)
+{
+    int elapsed = 0;
+    *timed_out = 0;
+    for (;;) {
+        pid_t r = waitpid(pid, status, WNOHANG);
+        if (r == pid) {
+            if (WIFSIGNALED(*status))
+                (void)kill(-pid, SIGKILL);
+            return 0;
+        }
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (elapsed >= timeout_ms) {
+            *timed_out = 1;
+            (void)kill(-pid, SIGKILL);
+            (void)kill(pid, SIGKILL);
+            while (waitpid(pid, status, 0) < 0 && errno == EINTR)
+                ;
+            return 0;
+        }
+        usleep(10000);
+        elapsed += 10;
+    }
 }
 
 static int run_case(const char *name, case_fn fn, const char *guest_so, int no_fork)
@@ -309,13 +357,22 @@ static int run_case(const char *name, case_fn fn, const char *guest_so, int no_f
             return 1;
         }
         if (pid == 0) {
+            (void)setpgid(0, 0);
             int rc = fn(guest_so);
             fflush(stdout);
             _exit((rc == 0 && weft_test_failures == 0) ? 0 : 1);
         }
-        while (waitpid(pid, &status, 0) < 0) {
-            if (errno != EINTR) {
-                break;
+        (void)setpgid(pid, pid);
+        {
+            int timed_out = 0;
+            int timeout_ms = case_timeout_ms();
+            if (wait_child_timeout(pid, &status, timeout_ms, &timed_out) != 0) {
+                TEST_FAIL(name, "waitpid failed: %s", strerror(errno));
+                return 1;
+            }
+            if (timed_out) {
+                TEST_FAIL(name, "child timed out after %dms", timeout_ms);
+                return 1;
             }
         }
         fds_after = count_open_fds();

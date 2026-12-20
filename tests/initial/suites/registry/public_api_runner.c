@@ -64,7 +64,13 @@ int main(int argc, char **argv)
     }
 
     memset(&cfg, 0, sizeof(cfg));
-    cfg.dynarec = 0;
+    cfg.struct_size = sizeof(cfg);
+    cfg.abi_version = WEFT_ABI_VERSION;
+    /* Leave dynarec at its default (-1) rather than hardcoding interpreter
+     * mode so run_all.sh --dynarec 0/1 can exercise the public API path with
+     * the selected engine backend. Explicit cfg.dynarec=0/1 configurations
+     * elsewhere remain untouched by the interposer. */
+    cfg.dynarec = -1;
     cfg.exit_policy = WEFT_EXIT_LINUX;
     w = weft_load(&cfg);
     if (w == NULL) {
@@ -159,6 +165,34 @@ int main(int argc, char **argv)
                    strstr(err, "not callable") != NULL),
               "hostdata-as-function dlerror unexpected: '%s'",
               err ? err : "(null)");
+    }
+
+    /* Guest-side dlsym failure left pending must not turn a successful call
+     * into an engine failure. */
+    snprintf(path, sizeof(path), "%s/libguest_registry_missing.so", dir);
+    {
+        void *mh = weft_dlopen(w, path, RTLD_LAZY);
+        void *mfn;
+        int (*call_dlsym_missing)(void);
+        const char *err;
+        if (mh == NULL) {
+            err = weft_dlerror(w);
+            CHECK(0, "lazy missing-symbol fixture dlopen failed: %s",
+                  err ? err : "(null)");
+        }
+        mfn = weft_dlsym_with_signature(w, mh,
+                                        "call_dlsym_missing_ignored", "iFv");
+        if (mfn == NULL) {
+            err = weft_dlerror(w);
+            CHECK(0, "dlsym guest dlsym-missing fixture failed: %s",
+                  err ? err : "(null)");
+        }
+        call_dlsym_missing = (int (*)(void))mfn;
+        v = call_dlsym_missing();
+        CHECK(v == 42,
+              "guest dlsym failure should be recoverable and return 42, got %d",
+              v);
+        CHECK(weft_dlclose(w, mh) == WEFT_OK, "dlclose missing fixture failed");
     }
 
     CHECK(weft_dlclose(w, h) == WEFT_OK, "dlclose failed");

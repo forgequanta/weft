@@ -43,11 +43,15 @@ CC_BIN="${CC:-cc}"
 GUEST_SRC="$INITIAL_DIR/guest_isa.c"
 RUNNER_SRC="$SCRIPT_DIR/isa_runner.c"
 
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/weft-isa.XXXXXX")"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/weft-isa.XXXXXX")" || {
+    echo "[FAIL] isa.setup: mktemp failed under ${TMPDIR:-/tmp}" >&2
+    exit 1
+}
 cleanup() {
     rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT INT TERM
+export TMPDIR="$TMP_DIR"
 
 GUEST_OUT="$TMP_DIR/guest_isa.so"
 RUNNER_BIN="$TMP_DIR/isa_runner"
@@ -102,6 +106,17 @@ if ! "$CC_BIN" "${HOST_FLAGS[@]}" "$RUNNER_SRC" \
     exit 1
 fi
 
-"$RUNNER_BIN" "$GUEST_OUT"
-rc=$?
+ISA_TIMEOUT="${WEFT_ISA_SUITE_TIMEOUT:-120}"
+TIMEOUT_BIN="${TIMEOUT:-timeout}"
+if command -v "$TIMEOUT_BIN" >/dev/null 2>&1; then
+    "$TIMEOUT_BIN" -k 5 "$ISA_TIMEOUT" "$RUNNER_BIN" "$GUEST_OUT"
+    rc=$?
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+        echo "[FAIL] isa.timeout: runner timed out after ${ISA_TIMEOUT}s"
+        exit 1
+    fi
+else
+    "$RUNNER_BIN" "$GUEST_OUT"
+    rc=$?
+fi
 exit "$rc"

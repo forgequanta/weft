@@ -1,9 +1,5 @@
 /* Unit + real-engine integration tests for dlclose/RTLD_NODELETE/dlinfo
- * lifecycle (task 5.3, TDD).
- *
- * Pure-logic tests cover src/loader/dl_lifecycle.c (refcounts, NODELETE
- * retention, NOLOAD flag, dlinfo whitelist, unload callback, leak counts,
- * concurrent retain/release).
+ * lifecycle (tasks 3.2/5.3).
  *
  * Integration tests dlopen build/libweft-engine.so, compile a tiny x86_64
  * guest .so with zig into a temp dir, and exercise real box64 dlopen/dlclose
@@ -18,8 +14,10 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <limits.h>
 #include <link.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -27,13 +25,145 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
-#include "loader/dl_lifecycle.h"
+#include "loader/dl_api.h"
+#include "weft.h"
 #include "weft_engine.h"
+
+/* Task 3.2 red contract: complete strong mock engine so weft_load/weft_dlopen/
+ * weft_dlsym_with_signature exercise the public loader + signature stub paths
+ * without libweft-engine.so. */
+static int g_dl_mock_engine_tok;
+static int g_dl_mock_handle_a;
+static int g_dl_mock_handle_b;
+static atomic_int g_dl_mock_call_calls;
+
+int weft_engine_init(const weft_engine_config *cfg, weft_engine **out)
+{
+    (void)cfg;
+    if (out == NULL)
+        return WEFT_ERR_INVALID;
+    *out = (weft_engine *)(void *)&g_dl_mock_engine_tok;
+    return WEFT_OK;
+}
+void weft_engine_cleanup(weft_engine *e) { (void)e; }
+void *weft_engine_dlopen(weft_engine *e, const char *path, int mode)
+{
+    (void)e;
+    (void)mode;
+    if (path != NULL && strstr(path, "B") != NULL)
+        return (void *)&g_dl_mock_handle_b;
+    return (void *)&g_dl_mock_handle_a;
+}
+void *weft_engine_dlsym(weft_engine *e, void *handle, const char *name)
+{
+    uintptr_t v = (uintptr_t)handle;
+    (void)e;
+    if (name == NULL)
+        name = "?";
+    return (void *)(uintptr_t)(0x10000u + ((v & 0xFFFFu) << 8) +
+                               (unsigned char)name[0]);
+}
+int weft_engine_dlclose(weft_engine *e, void *handle)
+{
+    (void)e;
+    (void)handle;
+    return WEFT_OK;
+}
+int weft_engine_dlinfo(weft_engine *e, void *handle, int req, void *arg)
+{
+    (void)e;
+    (void)handle;
+    (void)req;
+    (void)arg;
+    return WEFT_OK;
+}
+const char *weft_engine_dlerror(weft_engine *e)
+{
+    (void)e;
+    return "mock dlclose engine error";
+}
+int weft_engine_call(weft_engine *e, void *entry, weft_guest_regs *regs)
+{
+    (void)e;
+    (void)entry;
+    atomic_fetch_add(&g_dl_mock_call_calls, 1);
+    if (regs)
+        regs->rax = 123;
+    return WEFT_OK;
+}
+void *weft_engine_make_callback_bridge(weft_engine *e, const void *host_entry,
+                                       const char *signature, uint32_t token)
+{
+    (void)e;
+    (void)host_entry;
+    (void)signature;
+    (void)token;
+    return (void *)&g_dl_mock_engine_tok;
+}
+int weft_engine_set_symbol_resolver(weft_engine *e, void *fn, void *user)
+{
+    (void)e;
+    (void)fn;
+    (void)user;
+    return WEFT_OK;
+}
+int weft_engine_handle_signal(weft_engine *e, int sig, siginfo_t *info,
+                              ucontext_t *uc)
+{
+    (void)e;
+    (void)sig;
+    (void)info;
+    (void)uc;
+    return WEFT_SIGNAL_UNHANDLED;
+}
+int weft_engine_set_callback_dispatcher(
+    weft_engine *e, weft_engine_callback_dispatch_fn fn, void *user)
+{
+    (void)e;
+    (void)fn;
+    (void)user;
+    return WEFT_OK;
+}
+int weft_engine_invalidate_callback_bridge(weft_engine *e,
+                                           const void *host_entry,
+                                           const char *signature)
+{
+    (void)e;
+    (void)host_entry;
+    (void)signature;
+    return WEFT_OK;
+}
 
 static int g_pass = 0;
 static int g_fail = 0;
+static int g_skipped = 0;
+
+#ifndef WEFT_TEST_SKIP_RETURN_CODE
+#define WEFT_TEST_SKIP_RETURN_CODE 77
+#endif
+
+static int test_force_no_engine(void)
+{
+    const char *v = getenv("WEFT_FORCE_NO_ENGINE");
+    return v != NULL && v[0] != '\0' && strcmp(v, "0") != 0;
+}
+
+static int test_force_no_zig(void)
+{
+    const char *v = getenv("WEFT_FORCE_NO_ZIG");
+    return v != NULL && v[0] != '\0' && strcmp(v, "0") != 0;
+}
+
+static int test_zig_available(void)
+{
+    if (test_force_no_zig())
+        return 0;
+    return system("command -v zig >/dev/null 2>&1") == 0;
+}
 
 #define CHECK(cond)                                                        \
     do {                                                                   \
@@ -58,209 +188,369 @@ static int g_fail = 0;
         }                                                                  \
     } while (0)
 
-/* ---------------- pure lifecycle tests ---------------- */
+/* ---------------- task 3.2 red: precise stub invalidation ---------------- */
 
-static int g_unload_calls = 0;
-static void *g_unload_last = NULL;
-
-static void test_unload_cb(void *user, void *handle)
+static void test_dlclose_precise_stub_invalidation_3_2(void)
 {
-    (void)user;
-    g_unload_calls++;
-    g_unload_last = handle;
-}
+    weft_ctx *w = weft_load(NULL);
+    void *hA, *hB, *hA2;
+    void *stubA;
+    int rc;
+    int before;
 
-static void test_lifecycle_refcount_and_double_close(void)
-{
-    weft_dl_lifecycle *lc = NULL;
-    int created = -1;
-    int unload = -1;
-    static char fake_handle;
-
-    CHECK_RC(weft_dl_lifecycle_create(&lc), WEFT_OK);
-    CHECK(lc != NULL);
-    if (!lc)
+    CHECK(w != NULL);
+    if (w == NULL)
         return;
-    g_unload_calls = 0;
-    g_unload_last = NULL;
-    CHECK_RC(weft_dl_lifecycle_set_unload_callback(lc, test_unload_cb, NULL),
-             WEFT_OK);
-
-    CHECK_RC(weft_dl_lifecycle_retain(lc, &fake_handle, 0, &created), WEFT_OK);
-    CHECK(created == 1);
-    CHECK_RC(weft_dl_lifecycle_refcount(lc, &fake_handle), 1);
-    CHECK_RC(weft_dl_lifecycle_refcount(lc, &fake_handle + 1), -1);
-    CHECK_RC(weft_dl_lifecycle_entry_count(lc), 1);
-    CHECK_RC(weft_dl_lifecycle_live_count(lc), 1);
-    CHECK(weft_dl_lifecycle_has_leaks(lc) == 1);
-
-    created = -1;
-    CHECK_RC(weft_dl_lifecycle_retain(lc, &fake_handle, 0, &created), WEFT_OK);
-    CHECK(created == 0);
-    CHECK_RC(weft_dl_lifecycle_refcount(lc, &fake_handle), 2);
-
-    unload = -1;
-    CHECK_RC(weft_dl_lifecycle_release(lc, &fake_handle, &unload), WEFT_OK);
-    CHECK(unload == 0);
-    CHECK_RC(weft_dl_lifecycle_refcount(lc, &fake_handle), 1);
-    CHECK(g_unload_calls == 0);
-
-    unload = -1;
-    CHECK_RC(weft_dl_lifecycle_release(lc, &fake_handle, &unload), WEFT_OK);
-    CHECK(unload == 1);
-    CHECK_RC(weft_dl_lifecycle_refcount(lc, &fake_handle), -1);
-    CHECK_RC(weft_dl_lifecycle_entry_count(lc), 0);
-    CHECK_RC(weft_dl_lifecycle_live_count(lc), 0);
-    CHECK(weft_dl_lifecycle_has_leaks(lc) == 0);
-    CHECK(g_unload_calls == 1 && g_unload_last == &fake_handle);
-
-    /* Double close / unknown handle fail explicitly and do not invoke cb. */
-    unload = -1;
-    CHECK_RC(weft_dl_lifecycle_release(lc, &fake_handle, &unload),
-             WEFT_ERR_NOT_FOUND);
-    CHECK(unload == 0);
-    CHECK_RC(weft_dl_lifecycle_release(lc, NULL, NULL), WEFT_ERR_INVALID);
-    CHECK_RC(weft_dl_lifecycle_retain(lc, NULL, 0, NULL), WEFT_ERR_INVALID);
-    CHECK(g_unload_calls == 1);
-    weft_dl_lifecycle_destroy(lc);
-}
-
-static void test_lifecycle_nodelete_and_flags(void)
-{
-    weft_dl_lifecycle *lc = NULL;
-    int created = -1;
-    int unload = -1;
-    static char h1, h2;
-
-    CHECK(weft_dl_lifecycle_flag_nodelete(RTLD_NOW) == 0);
-    CHECK(weft_dl_lifecycle_flag_nodelete(RTLD_NOW | RTLD_NODELETE) == 1);
-    CHECK(weft_dl_lifecycle_flag_noload(RTLD_NOW) == 0);
-    CHECK(weft_dl_lifecycle_flag_noload(RTLD_NOW | RTLD_NOLOAD) == 1);
-    CHECK(weft_dl_lifecycle_dlinfo_allowed(RTLD_DI_LINKMAP) == 1);
-    CHECK(weft_dl_lifecycle_dlinfo_allowed(RTLD_DI_SERINFO) == 0);
-    CHECK(weft_dl_lifecycle_dlinfo_allowed(0x7fff) == 0);
-
-    CHECK_RC(weft_dl_lifecycle_create(&lc), WEFT_OK);
-    if (!lc)
+    hA = weft_dlopen(w, "/mock/A.so", RTLD_NOW);
+    hB = weft_dlopen(w, "/mock/B.so", RTLD_NOW);
+    CHECK(hA != NULL && hB != NULL && hA != hB);
+    if (hA == NULL || hB == NULL) {
+        weft_unload(w);
         return;
-    g_unload_calls = 0;
-    CHECK_RC(weft_dl_lifecycle_set_unload_callback(lc, test_unload_cb, NULL),
-             WEFT_OK);
-
-    CHECK_RC(weft_dl_lifecycle_retain(lc, &h1,
-                                      RTLD_NOW | RTLD_NODELETE, &created),
-             WEFT_OK);
-    CHECK(created == 1);
-    CHECK(weft_dl_lifecycle_is_nodelete(lc, &h1) == 1);
-    unload = -1;
-    CHECK_RC(weft_dl_lifecycle_release(lc, &h1, &unload), WEFT_OK);
-    CHECK(unload == 0);
-    CHECK_RC(weft_dl_lifecycle_refcount(lc, &h1), 0);
-    CHECK_RC(weft_dl_lifecycle_live_count(lc), 0);
-    CHECK_RC(weft_dl_lifecycle_entry_count(lc), 1);
-    CHECK(g_unload_calls == 0);
-
-    /* A retained nodelete library can be reopened (NOLOAD recycles it). */
-    created = -1;
-    CHECK_RC(weft_dl_lifecycle_retain(lc, &h1, RTLD_NOW, &created), WEFT_OK);
-    CHECK(created == 0);
-    CHECK(weft_dl_lifecycle_is_nodelete(lc, &h1) == 1);
-    CHECK_RC(weft_dl_lifecycle_refcount(lc, &h1), 1);
-    CHECK_RC(weft_dl_lifecycle_release(lc, &h1, &unload), WEFT_OK);
-    CHECK(unload == 0);
-    CHECK(g_unload_calls == 0);
-    /* release of a retained count-0 nodelete entry is an error */
-    CHECK_RC(weft_dl_lifecycle_release(lc, &h1, &unload),
-             WEFT_ERR_NOT_FOUND);
-
-    /* mark_nodelete on a normal handle */
-    CHECK_RC(weft_dl_lifecycle_retain(lc, &h2, RTLD_NOW, &created), WEFT_OK);
-    CHECK(weft_dl_lifecycle_is_nodelete(lc, &h2) == 0);
-    CHECK_RC(weft_dl_lifecycle_mark_nodelete(lc, &h2), WEFT_OK);
-    CHECK(weft_dl_lifecycle_is_nodelete(lc, &h2) == 1);
-    CHECK_RC(weft_dl_lifecycle_release(lc, &h2, &unload), WEFT_OK);
-    CHECK(unload == 0 && g_unload_calls == 0);
-    CHECK_RC(weft_dl_lifecycle_mark_nodelete(lc, &h2), WEFT_OK);
-    CHECK_RC(weft_dl_lifecycle_mark_nodelete(lc, (void *)0x1),
-             WEFT_ERR_NOT_FOUND);
-
-    /* dlinfo validation: active normal handle, whitelist, arg/handle errors */
-    static char h3;
-    CHECK_RC(weft_dl_lifecycle_retain(lc, &h3, 0, NULL), WEFT_OK);
-    {
-        int dummy = 0;
-        CHECK_RC(weft_dl_lifecycle_validate_dlinfo(lc, &h3,
-                                                   RTLD_DI_LINKMAP, &dummy),
-                 WEFT_OK);
-        CHECK_RC(weft_dl_lifecycle_validate_dlinfo(lc, &h3, 0x7fff, &dummy),
-                 WEFT_ERR_UNSUPPORTED);
-        CHECK_RC(weft_dl_lifecycle_validate_dlinfo(lc, &h3,
-                                                   RTLD_DI_LINKMAP, NULL),
-                 WEFT_ERR_INVALID);
-        CHECK_RC(weft_dl_lifecycle_validate_dlinfo(lc, &h1,
-                                                   RTLD_DI_LINKMAP, &dummy),
-                 WEFT_ERR_NOT_FOUND);
-        CHECK_RC(weft_dl_lifecycle_validate_dlinfo(lc, NULL,
-                                                   RTLD_DI_LINKMAP, &dummy),
-                 WEFT_ERR_INVALID);
     }
-    CHECK_RC(weft_dl_lifecycle_release(lc, &h3, &unload), WEFT_OK);
-    CHECK(unload == 1 && g_unload_calls == 1);
-    weft_dl_lifecycle_destroy(lc);
+    stubA = weft_dlsym_with_signature(w, hA, "symA", "iFi");
+    CHECK(stubA != NULL);
+    if (stubA == NULL) {
+        weft_unload(w);
+        return;
+    }
+    CHECK(((int (*)(int))stubA)(7) == 123);
+
+    /* Closing unrelated library B must not invalidate library A's stub. */
+    CHECK_RC(weft_dlclose(w, hB), WEFT_OK);
+    before = atomic_load(&g_dl_mock_call_calls);
+    rc = ((int (*)(int))stubA)(7);
+    CHECK(rc == 123);
+    if (rc != 123)
+        fprintf(stderr,
+                "RED 3.2 LIF-07: closing library B invalidated library A's "
+                "method stub (got %d, expected 123)\n",
+                rc);
+    CHECK(atomic_load(&g_dl_mock_call_calls) == before + 1);
+
+    /* Closing one non-final reference of A must keep A's stub alive. */
+    hA2 = weft_dlopen(w, "/mock/A.so", RTLD_NOW);
+    CHECK(hA2 == hA);
+    CHECK_RC(weft_dlclose(w, hA), WEFT_OK);
+    before = atomic_load(&g_dl_mock_call_calls);
+    rc = ((int (*)(int))stubA)(7);
+    CHECK(rc == 123);
+    if (rc != 123)
+        fprintf(stderr,
+                "RED 3.2 LIF-07: non-final dlclose of A invalidated A's stub "
+                "(got %d, expected 123)\n",
+                rc);
+    CHECK(atomic_load(&g_dl_mock_call_calls) == before + 1);
+
+    /* Final close of A must invalidate A's stub safely, without entering the
+     * engine call hook. */
+    CHECK_RC(weft_dlclose(w, hA2), WEFT_OK);
+    before = atomic_load(&g_dl_mock_call_calls);
+    rc = ((int (*)(int))stubA)(7);
+    CHECK(rc == 0);
+    CHECK(atomic_load(&g_dl_mock_call_calls) == before);
+
+    /* After entire context unload, stale stub remains safe-fail. */
+    CHECK_RC(weft_unload(w), WEFT_OK);
+    before = atomic_load(&g_dl_mock_call_calls);
+    rc = ((int (*)(int))stubA)(7);
+    CHECK(rc == 0);
+    CHECK(atomic_load(&g_dl_mock_call_calls) == before);
 }
 
-#define LC_THREADS 8
-typedef struct lc_thread_arg {
-    weft_dl_lifecycle *lc;
-    void *handle;
-    pthread_barrier_t *bar;
-    int errors;
-} lc_thread_arg;
+/* ---------------- task 3.2 red: unload with live stub / dl_api ops pin --- */
 
-static void *lc_thread_run(void *p)
+static uint64_t dl_mono_ms(void)
 {
-    lc_thread_arg *a = (lc_thread_arg *)p;
-    if (weft_dl_lifecycle_retain(a->lc, a->handle, 0, NULL) != WEFT_OK)
-        a->errors++;
-    pthread_barrier_wait(a->bar);
-    if (weft_dl_lifecycle_release(a->lc, a->handle, NULL) != WEFT_OK)
-        a->errors++;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static void dl_sleep_ms(int ms)
+{
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+}
+
+static int dl_run_child_probe(const char *name, int (*fn)(void))
+{
+    pid_t pid = fork();
+    int status = 0;
+    uint64_t deadline;
+    int timed_out = 0;
+
+    if (pid < 0) {
+        fprintf(stderr, "FAIL child probe %s: fork failed\n", name);
+        return 0;
+    }
+    if (pid == 0) {
+        int rc;
+        (void)setpgid(0, 0);
+        alarm(20);
+        rc = fn();
+        _exit(rc);
+    }
+    (void)setpgid(pid, pid);
+    deadline = dl_mono_ms() + 15000;
+    for (;;) {
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid)
+            break;
+        if (r < 0) {
+            fprintf(stderr, "FAIL child probe %s: waitpid failed\n", name);
+            return 0;
+        }
+        if (dl_mono_ms() >= deadline) {
+            timed_out = 1;
+            (void)kill(-pid, SIGKILL);
+            (void)kill(pid, SIGKILL);
+            (void)waitpid(pid, &status, 0);
+            break;
+        }
+        dl_sleep_ms(1);
+    }
+    (void)kill(-pid, SIGKILL);
+    if (timed_out) {
+        fprintf(stderr, "FAIL child probe %s: timed out\n", name);
+        return 0;
+    }
+    if (WIFEXITED(status)) {
+        if (WEXITSTATUS(status) != 0) {
+            fprintf(stderr, "FAIL child probe %s: exit=%d\n", name,
+                    WEXITSTATUS(status));
+            return 0;
+        }
+        return 1;
+    }
+    if (WIFSIGNALED(status))
+        fprintf(stderr, "FAIL child probe %s: signal=%d\n", name,
+                WTERMSIG(status));
+    else
+        fprintf(stderr, "FAIL child probe %s: abnormal status=%d\n", name,
+                status);
+    return 0;
+}
+
+/* LIF-07/LIF-13: a valid stub created from an opened library, with no
+ * prior dlclose, must safe-fail after weft_unload and must not enter the
+ * engine call hook / unloaded code. */
+static int unload_live_stub_child(void)
+{
+    weft_ctx *w = weft_load(NULL);
+    void *h;
+    void *stub;
+    int rc;
+    int before;
+
+    if (w == NULL)
+        return 10;
+    h = weft_dlopen(w, "/mock/A.so", RTLD_NOW);
+    if (h == NULL) {
+        weft_unload(w);
+        return 11;
+    }
+    stub = weft_dlsym_with_signature(w, h, "live_sym", "iFi");
+    if (stub == NULL) {
+        weft_unload(w);
+        return 12;
+    }
+    rc = ((int (*)(int))stub)(7);
+    if (rc != 123) {
+        weft_unload(w);
+        return 13;
+    }
+    before = atomic_load(&g_dl_mock_call_calls);
+    if (weft_unload(w) != WEFT_OK)
+        return 14;
+    rc = ((int (*)(int))stub)(7);
+    if (rc != 0) {
+        fprintf(stderr,
+                "RED 3.2 LIF-13: stub remained callable after weft_unload "
+                "(got %d, expected safe 0)\n",
+                rc);
+        return 15;
+    }
+    if (atomic_load(&g_dl_mock_call_calls) != before) {
+        fprintf(stderr,
+                "RED 3.2 LIF-13: stale stub entered engine call hook after "
+                "weft_unload\n");
+        return 16;
+    }
+    return 0;
+}
+
+/* LIF-17: direct dl_api ops lifecycle, independent from signature ops. */
+#define DL_PIN_MAGIC 0x51A7C0DE
+
+typedef struct dl_pin_user {
+    int magic;
+    int pad[7];
+} dl_pin_user;
+
+static atomic_int g_dl_pin_entered;
+static atomic_int g_dl_pin_freed;
+static atomic_int g_dl_pin_ok;
+
+static void dl_pin_hook_common(void *user)
+{
+    dl_pin_user *u = (dl_pin_user *)user;
+    uint64_t deadline;
+
+    atomic_store_explicit(&g_dl_pin_entered, 1, memory_order_release);
+    deadline = dl_mono_ms() + 200;
+    while (!atomic_load_explicit(&g_dl_pin_freed, memory_order_acquire) &&
+           dl_mono_ms() < deadline)
+        dl_sleep_ms(1);
+    if (u != NULL && u->magic == DL_PIN_MAGIC)
+        atomic_store_explicit(&g_dl_pin_ok, 1, memory_order_release);
+}
+
+static int dl_pin_dlsym_hook(const weft_ctx *ctx, void *handle,
+                             const char *symbol, void **out, void *user)
+{
+    (void)ctx;
+    (void)handle;
+    (void)symbol;
+    if (out)
+        *out = NULL;
+    dl_pin_hook_common(user);
+    return WEFT_ERR_NOT_FOUND;
+}
+
+static int dl_pin_dlinfo_hook(const weft_ctx *ctx, void *handle, int request,
+                              void *arg, void *user)
+{
+    (void)ctx;
+    (void)handle;
+    (void)request;
+    (void)arg;
+    dl_pin_hook_common(user);
+    return WEFT_OK;
+}
+
+typedef struct dl_pin_clear_arg {
+    dl_pin_user *u;
+} dl_pin_clear_arg;
+
+static void *dl_pin_clear_thread(void *opaque)
+{
+    dl_pin_clear_arg *a = (dl_pin_clear_arg *)opaque;
+    size_t i;
+
+    while (!atomic_load_explicit(&g_dl_pin_entered, memory_order_acquire))
+        dl_sleep_ms(1);
+    /* Contract chosen for 3.4: clear_ops/error_destroy quiesce (wait for)
+     * in-flight hooks that already copied ops before returning, so the caller
+     * may safely release ops.user after these calls return. A blocking
+     * implementation is handled by the hook's bounded 200ms wait above. */
+    (void)weft_dlapi_clear_ops(NULL);
+    weft_dlapi_error_destroy(NULL);
+    memset(a->u, 0, sizeof(*a->u));
+    free(a->u);
+    for (i = 16; i <= 256; i += 16) {
+        void *p = malloc(i);
+        if (p != NULL)
+            memset(p, 0x41, i);
+    }
+    atomic_store_explicit(&g_dl_pin_freed, 1, memory_order_release);
     return NULL;
 }
 
-static void test_lifecycle_threaded(void)
+static int dl_api_ops_pin_child(void)
 {
-    weft_dl_lifecycle *lc = NULL;
-    pthread_t tids[LC_THREADS];
-    lc_thread_arg args[LC_THREADS];
-    pthread_barrier_t bar;
-    static char fake_handle;
-    int errors = 0;
+    int mode;
 
-    CHECK_RC(weft_dl_lifecycle_create(&lc), WEFT_OK);
-    if (!lc)
-        return;
-    g_unload_calls = 0;
-    CHECK_RC(weft_dl_lifecycle_set_unload_callback(lc, test_unload_cb, NULL),
-             WEFT_OK);
-    pthread_barrier_init(&bar, NULL, LC_THREADS);
-    for (int i = 0; i < LC_THREADS; ++i) {
-        args[i].lc = lc;
-        args[i].handle = &fake_handle;
-        args[i].bar = &bar;
-        args[i].errors = 0;
-        pthread_create(&tids[i], NULL, lc_thread_run, &args[i]);
+    for (mode = 0; mode < 2; mode++) {
+        dl_pin_user *u = (dl_pin_user *)calloc(1, sizeof(*u));
+        weft_dlapi_ops ops;
+        dl_pin_clear_arg ca;
+        pthread_t th;
+        void *handle = (void *)(uintptr_t)(0x12340 + mode);
+
+        if (u == NULL)
+            return 20;
+        u->magic = DL_PIN_MAGIC;
+        memset(&ops, 0, sizeof(ops));
+        if (mode == 0)
+            ops.dlsym = (weft_dlapi_dlsym_fn)dl_pin_dlsym_hook;
+        else
+            ops.dlinfo = dl_pin_dlinfo_hook;
+        ops.user = u;
+        if (weft_dlapi_set_ops(NULL, &ops) != WEFT_OK) {
+            free(u);
+            return 21;
+        }
+        if (weft_dlapi_register_handle(NULL, handle) != WEFT_OK) {
+            free(u);
+            return 22;
+        }
+        atomic_store(&g_dl_pin_entered, 0);
+        atomic_store(&g_dl_pin_freed, 0);
+        atomic_store(&g_dl_pin_ok, 0);
+        ca.u = u;
+        if (pthread_create(&th, NULL, dl_pin_clear_thread, &ca) != 0) {
+            free(u);
+            return 23;
+        }
+        if (mode == 0) {
+            (void)weft_dlapi_dlsym(NULL, handle, "pinned_sym");
+        } else {
+            void *lm = NULL;
+            (void)weft_dlapi_dlinfo(NULL, handle, RTLD_DI_LINKMAP, &lm);
+        }
+        pthread_join(th, NULL);
+        if (atomic_load(&g_dl_pin_ok) != 1) {
+            fprintf(stderr,
+                    "RED 3.2 LIF-17: dl_api ops.user freed/changed while %s "
+                    "hook in flight (no ops/user pin)\n",
+                    mode == 0 ? "dlsym" : "dlinfo");
+            return 24;
+        }
+        weft_dlapi_error_destroy(NULL);
     }
-    for (int i = 0; i < LC_THREADS; ++i) {
-        pthread_join(tids[i], NULL);
-        errors += args[i].errors;
+    /* Regression: a configured node with only one hook must release the
+     * active_ops pin taken by copy_ops when the missing hook path returns;
+     * otherwise clear_ops/error_destroy would block forever. */
+    {
+        weft_dlapi_ops ops;
+        void *hp = (void *)(uintptr_t)0x12399;
+        void *lm = NULL;
+        weft_dlapi_set_ops(NULL, NULL);
+        weft_dlapi_error_destroy(NULL);
+        memset(&ops, 0, sizeof(ops));
+        ops.dlinfo = dl_pin_dlinfo_hook;
+        ops.user = (void *)(uintptr_t)0x1;
+        if (weft_dlapi_set_ops(NULL, &ops) != WEFT_OK ||
+            weft_dlapi_register_handle(NULL, hp) != WEFT_OK)
+            return 25;
+        if (weft_dlapi_dlsym(NULL, hp, "missing_hook") != NULL)
+            return 26;
+        if (weft_dlapi_clear_ops(NULL) != WEFT_OK)
+            return 27;
+        weft_dlapi_error_destroy(NULL);
+
+        memset(&ops, 0, sizeof(ops));
+        ops.dlsym = (weft_dlapi_dlsym_fn)dl_pin_dlsym_hook;
+        ops.user = (void *)(uintptr_t)0x2;
+        if (weft_dlapi_set_ops(NULL, &ops) != WEFT_OK ||
+            weft_dlapi_register_handle(NULL, hp) != WEFT_OK)
+            return 28;
+        if (weft_dlapi_dlinfo(NULL, hp, RTLD_DI_LINKMAP, &lm) == WEFT_OK)
+            return 29;
+        if (weft_dlapi_clear_ops(NULL) != WEFT_OK)
+            return 30;
+        weft_dlapi_error_destroy(NULL);
     }
-    pthread_barrier_destroy(&bar);
-    CHECK(errors == 0);
-    CHECK_RC(weft_dl_lifecycle_refcount(lc, &fake_handle), -1);
-    CHECK_RC(weft_dl_lifecycle_entry_count(lc), 0);
-    CHECK(g_unload_calls == 1 && g_unload_last == &fake_handle);
-    weft_dl_lifecycle_destroy(lc);
+    return 0;
+}
+
+static void test_lif17_and_unload_stub_3_2(void)
+{
+    CHECK(dl_run_child_probe("unload_live_stub", unload_live_stub_child));
+    CHECK(dl_run_child_probe("dl_api_ops_pin", dl_api_ops_pin_child));
 }
 
 /* ---------------- real engine integration ---------------- */
@@ -392,6 +682,8 @@ static void integration_engine_checks(const engine_api *api,
     int dummy = 0;
 
     memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = sizeof(cfg);
+    cfg.abi_version = WEFT_ABI_VERSION;
     cfg.dynarec = dynarec;
     cfg.exit_policy = WEFT_EXIT_LINUX;
     rc = api->init(&cfg, &e);
@@ -516,19 +808,35 @@ static void integration_engine_checks(const engine_api *api,
 
 static void test_real_engine_integration(void)
 {
-    void *lib = open_engine_lib();
+    void *lib = NULL;
     engine_api api;
-    char dir[] = "/tmp/weft_dlclose_XXXXXX";
+    char dir[PATH_MAX];
+    const char *tmp_base = getenv("TMPDIR");
     char src_path[512], so_path[512], marker_path[512];
     char cmd[2048];
+    int missing = 0;
 
-    if (system("command -v zig >/dev/null 2>&1") != 0) {
-        printf("[SKIP] dlclose.engine: zig not available\n");
-        return;
+    if (test_force_no_engine()) {
+        printf("[SKIP] dlclose.engine: WEFT_FORCE_NO_ENGINE is set; engine "
+               "integration not run\n");
+        missing = 1;
+    } else {
+        lib = open_engine_lib();
+        if (!lib) {
+            printf("[SKIP] dlclose.engine: libweft-engine.so not available "
+                   "(%s)\n", dlerror());
+            missing = 1;
+        }
     }
-    if (!lib) {
-        printf("[SKIP] dlclose.engine: libweft-engine.so not available (%s)\n",
-               dlerror());
+    if (!test_zig_available()) {
+        printf("[SKIP] dlclose.engine: zig not available (set "
+               "WEFT_FORCE_NO_ZIG to force)\n");
+        missing = 1;
+    }
+    if (missing) {
+        g_skipped++;
+        if (lib)
+            dlclose(lib);
         return;
     }
     if (!load_engine_api(lib, &api)) {
@@ -537,9 +845,13 @@ static void test_real_engine_integration(void)
         dlclose(lib);
         return;
     }
-    if (!mkdtemp(dir)) {
-        fprintf(stderr, "FAIL dlclose.engine: mkdtemp failed: %s\n",
-                strerror(errno));
+    if (tmp_base == NULL || tmp_base[0] == '\0')
+        tmp_base = "/tmp";
+    if (snprintf(dir, sizeof(dir), "%s/weft_dlclose_XXXXXX", tmp_base) >=
+            (int)sizeof(dir) ||
+        !mkdtemp(dir)) {
+        fprintf(stderr, "FAIL dlclose.engine: mkdtemp failed under %s: %s\n",
+                tmp_base, strerror(errno));
         g_fail++;
         dlclose(lib);
         return;
@@ -578,16 +890,16 @@ static void test_real_engine_integration(void)
 
 int main(void)
 {
-    test_lifecycle_refcount_and_double_close();
-    test_lifecycle_nodelete_and_flags();
-    test_lifecycle_threaded();
+    test_dlclose_precise_stub_invalidation_3_2();
+    test_lif17_and_unload_stub_3_2();
     test_real_engine_integration();
 
     if (g_fail != 0) {
-        fprintf(stderr, "dlclose tests: %d passed, %d failed\n", g_pass,
-                g_fail);
+        fprintf(stderr, "dlclose tests: %d passed, %d failed, %d skipped\n",
+                g_pass, g_fail, g_skipped);
         return 1;
     }
-    printf("dlclose tests: %d passed, %d failed\n", g_pass, g_fail);
-    return 0;
+    printf("dlclose tests: %d passed, %d failed, %d skipped\n", g_pass,
+           g_fail, g_skipped);
+    return g_skipped > 0 ? WEFT_TEST_SKIP_RETURN_CODE : 0;
 }

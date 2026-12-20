@@ -2,6 +2,13 @@
 #define WEFT_TYPES_H
 
 #include <stddef.h>
+#include <stdint.h>
+
+/* Version of the public weft_config / engine weft_engine_config layouts.
+ * Configurations passed explicitly to weft_load()/weft_engine_init() must
+ * carry struct_size == sizeof(their struct) and abi_version == WEFT_ABI_VERSION.
+ * weft_load(NULL) fills these defaults automatically. */
+#define WEFT_ABI_VERSION 1u
 
 #if defined(__GNUC__) || defined(__clang__)
 #define WEFT_API __attribute__((visibility("default")))
@@ -53,6 +60,8 @@ typedef struct weft_config {
     weft_exit_policy exit_policy;       /* 默认 WEFT_EXIT_LINUX */
     int           host_dispatch_signal; /* 0/1 */
     size_t        guest_stack_size;     /* 0=默认(32MB) */
+    size_t        struct_size;          /* 必须为 sizeof(weft_config) */
+    uint32_t      abi_version;          /* 必须为 WEFT_ABI_VERSION */
 } weft_config;
 
 #ifdef __cplusplus

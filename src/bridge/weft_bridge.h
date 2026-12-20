@@ -45,6 +45,18 @@ typedef struct weft_bridge_frame {
     unsigned char x87_ret[16];
     /* optional guest memory hooks for stack reads and pointer/sret writes */
     weft_bridge_mem_ops mem;
+    /* Optional guest stack bounds for direct-memory fast paths. Zero means
+     * unknown (legacy tests/direct callers); real engine callers in 4.6 fill
+     * the configured per-thread guest stack lo/hi. In direct mode (no mem
+     * hooks), A-tail va_list/reg_save/overflow reads must stay within these
+     * bounds when supplied. */
+    uint64_t stack_lo;
+    uint64_t stack_hi;
+    /* Optional general guest memory bounds (for direct sret/pointer writes
+     * that may live in guest heap outside the stack). Zero means unknown;
+     * strict isolation should supply weft_bridge_mem_ops or these bounds. */
+    uint64_t guest_lo;
+    uint64_t guest_hi;
 } weft_bridge_frame;
 
 /*
@@ -150,6 +162,8 @@ int weft_hostfunc_unregister(weft_registry *reg, const void *entry,
                              const char *name);
 
 /* Active-only name lookup (hostdata vs func kind filter via registry). */
+/* Task 3.3: find helpers return an entry with an acquired reference; callers
+ * must pair a successful lookup with weft_registry_entry_release(). */
 int weft_hostfunc_find_by_name(weft_registry *reg, const char *name,
                                weft_reg_kind kind,
                                const weft_reg_entry **out);

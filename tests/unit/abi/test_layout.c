@@ -198,6 +198,17 @@ struct host_nested { int a; struct { int b; } inner; };
 struct host_arr { int a[2]; };
 struct host_tail { int8_t b; uint16_t s; };
 struct host_pad { int a; int8_t b; };
+/* GCC layout oracle for union zero-width bit-fields (task 4.1). */
+union host_union_zero_int { char a; int :0; };
+union host_union_zero_bits { char a:1; int :0; };
+_Static_assert(sizeof(union host_union_zero_int) == 1,
+               "GCC oracle: union{char; int:0;} size must be 1");
+_Static_assert(_Alignof(union host_union_zero_int) == 1,
+               "GCC oracle: union{char; int:0;} align must be 1");
+_Static_assert(sizeof(union host_union_zero_bits) == 1,
+               "GCC oracle: union{char:1; int:0;} size must be 1");
+_Static_assert(_Alignof(union host_union_zero_bits) == 1,
+               "GCC oracle: union{char:1; int:0;} align must be 1");
 
 static void test_struct_layouts(void)
 {
@@ -627,6 +638,58 @@ static void test_bitfield_layouts(void)
     CHECK(lay.align == 4);
     weft_abi_struct_layout_free(&lay);
 
+    /* J: union { char a; int :0; } -> GCC oracle size 1 align 1.
+     * The zero-width bit-field is a layout barrier in structs but must not
+     * contribute size or alignment to a union. */
+    memset(f, 0, sizeof(f));
+    f[0].type = mk_type(WEFT_SIG_I8, 1);
+    f[1].type = mk_type(WEFT_SIG_I32, 1);
+    f[1].is_bitfield = 1;
+    f[1].bit_width = 0;
+    memset(&d, 0, sizeof(d));
+    d.is_union = 1;
+    d.packed = 0;
+    d.fields = f;
+    d.field_count = 2;
+    memset(&lay, 0, sizeof(lay));
+    err[0] = '\0';
+    CHECK(weft_abi_layout_desc(&d, &lay, err, sizeof(err)) == WEFT_OK);
+    CHECK(lay.size == 1);
+    CHECK(lay.align == 1);
+    CHECK(lay.is_union == 1);
+    CHECK(lay.field_count == 2);
+    CHECK(lay.fields[0].offset == 0);
+    CHECK(lay.fields[0].size == 1);
+    CHECK(lay.fields[1].is_bitfield == 1);
+    CHECK(lay.fields[1].bit_width == 0);
+    CHECK(lay.fields[1].size == 0);
+    weft_abi_struct_layout_free(&lay);
+
+    /* K: union { char a:1; int :0; } -> GCC oracle size 1 align 1. */
+    memset(f, 0, sizeof(f));
+    f[0].type = mk_type(WEFT_SIG_I8, 1);
+    f[0].is_bitfield = 1;
+    f[0].bit_width = 1;
+    f[1].type = mk_type(WEFT_SIG_I32, 1);
+    f[1].is_bitfield = 1;
+    f[1].bit_width = 0;
+    memset(&d, 0, sizeof(d));
+    d.is_union = 1;
+    d.packed = 0;
+    d.fields = f;
+    d.field_count = 2;
+    memset(&lay, 0, sizeof(lay));
+    err[0] = '\0';
+    CHECK(weft_abi_layout_desc(&d, &lay, err, sizeof(err)) == WEFT_OK);
+    CHECK(lay.size == 1);
+    CHECK(lay.align == 1);
+    CHECK(lay.is_union == 1);
+    CHECK(lay.fields[0].offset == 0);
+    CHECK(lay.fields[0].size == 1);
+    CHECK(lay.fields[1].bit_width == 0);
+    CHECK(lay.fields[1].size == 0);
+    weft_abi_struct_layout_free(&lay);
+
     /* Invalid bitfield cases. */
     memset(f, 0, sizeof(f));
     f[0].type = mk_type(WEFT_SIG_I32, 1);
@@ -635,8 +698,10 @@ static void test_bitfield_layouts(void)
     d.field_count = 1;
     d.packed = 0;
     err[0] = '\0';
-    CHECK(weft_abi_layout_desc(&d, &lay, err, sizeof(err)) < 0);
+    CHECK(weft_abi_layout_desc(&d, &lay, err, sizeof(err)) ==
+          WEFT_ERR_SIGNATURE);
     CHECK(err[0] != '\0');
+    CHECK(strstr(err, "bit-field") != NULL || strstr(err, "width") != NULL);
 
     f[0].type = mk_type(WEFT_SIG_F32, 1);
     f[0].bit_width = 8;
@@ -829,6 +894,32 @@ static int bin_is_nan(const unsigned char b[16])
     uint64_t hi = read_le64(b + 8) & 0x0000FFFFFFFFFFFFULL;
     uint64_t lo = read_le64(b);
     return (se & 0x7FFF) == 0x7FFF && (hi != 0 || lo != 0);
+}
+
+static __uint128_t bin128_fraction(const unsigned char b[16])
+{
+    uint64_t lo = read_le64(b);
+    uint64_t hi = read_le64(b + 8) & 0x0000FFFFFFFFFFFFULL;
+    return (((__uint128_t)hi) << 64) | lo;
+}
+
+/* Build a binary128 NaN whose fraction carries an x87-style payload in the
+ * same bit positions produced by weft_long_double_x87_to_binary128(). */
+static void make_bin128_nan(unsigned char b[16], uint16_t sign, int quiet,
+                            uint64_t x87_payload)
+{
+    __uint128_t frac =
+        ((__uint128_t)(x87_payload & 0x3FFFFFFFFFFFFFFFULL)) << 49;
+    uint16_t se;
+
+    if (quiet)
+        frac |= ((__uint128_t)1) << 111;
+    memset(b, 0, sizeof(*b) * 16);
+    write_le64(b, (uint64_t)frac);
+    write_le64(b + 8, (uint64_t)(frac >> 64) & 0x0000FFFFFFFFFFFFULL);
+    se = (uint16_t)((sign << 15) | 0x7FFF);
+    b[14] = (unsigned char)(se & 0xFF);
+    b[15] = (unsigned char)(se >> 8);
 }
 
 static void test_long_double_conversion(void)
@@ -1103,6 +1194,139 @@ static void test_long_double_conversion(void)
     }
 }
 
+/* Task 4.7/4.8 contract: x87 <-> binary128 NaN quiet/signaling/payload
+ * mapping must be symmetric. The x87 explicit integer bit (bit 63) is not a
+ * fraction bit in binary128; the x87 quiet bit (bit 62) maps to binary128
+ * fraction bit 111. Payload bits 0..61 map to binary128 bits 49..110, with
+ * discarded low 49 payload bits folded into sticky x87 payload bit 0.
+ *
+ * Platform note after task 4.8: current LA64 has LD80BITS=OFF and uses the
+ * packed 10-byte longdouble_t in regs.h. On HAVE_LD80BITS builds task 4.8
+ * replaced raw 10-byte copies in x87emu_private.c (fpu_st_get_raw/set_raw,
+ * PrintLD, full_ld_fprem) and weft_engine.c (weft_callback_write_x87_return)
+ * with explicit numeric/byte-field conversion. Out-of-ownership legacy raw
+ * 10-byte copies remain in x64rundd.c:160, x64rundb.c:190 and
+ * x64run66dd.c:109 and need a later unified cleanup. */
+static void test_long_double_nan_contract(void)
+{
+    unsigned char x87[16], x87b[16], bin[16], bin2[16];
+    const uint64_t integer_bit = 0x8000000000000000ULL;
+    const uint64_t quiet_bit = 0x4000000000000000ULL;
+    const uint64_t payload = 0x0123456789ABCDEFULL & 0x3FFFFFFFFFFFFFFFULL;
+    const __uint128_t payload128 = ((__uint128_t)payload) << 49;
+    char err[256];
+
+    /* Quiet x87 NaN: sign, quiet bit and payload survive a full round trip. */
+    make_x87(x87, 0xFFFF, integer_bit | quiet_bit | payload);
+    err[0] = '\0';
+    CHECK(weft_long_double_x87_to_binary128(x87, bin, err, sizeof(err)) ==
+          WEFT_OK);
+    CHECK(bin_is_nan(bin));
+    CHECK((((uint16_t)bin[14] | ((uint16_t)bin[15] << 8)) & 0x8000) != 0);
+    CHECK(((bin128_fraction(bin) >> 111) & 1) != 0);
+    CHECK((bin128_fraction(bin) & ((((__uint128_t)1) << 112) - 1)) ==
+          (payload128 | (((__uint128_t)1) << 111)));
+    CHECK(weft_long_double_binary128_to_x87(bin, x87b, err, sizeof(err)) ==
+          WEFT_OK);
+    CHECK(memcmp(x87, x87b, 10) == 0);
+
+    /* Signaling x87 NaN: quiet bit must stay clear through the round trip. */
+    make_x87(x87, 0x7FFF, integer_bit | payload);
+    CHECK(weft_long_double_x87_to_binary128(x87, bin, err, sizeof(err)) ==
+          WEFT_OK);
+    CHECK(bin_is_nan(bin));
+    if (((bin128_fraction(bin) >> 111) & 1) != 0)
+        fprintf(stderr,
+                "RED 4.7 NaN: x87 sNaN became quiet in binary128\n");
+    CHECK(((bin128_fraction(bin) >> 111) & 1) == 0);
+    CHECK((bin128_fraction(bin) & ((((__uint128_t)1) << 112) - 1)) ==
+          payload128);
+    CHECK(weft_long_double_binary128_to_x87(bin, x87b, err, sizeof(err)) ==
+          WEFT_OK);
+    if (memcmp(x87, x87b, 10) != 0)
+        fprintf(stderr,
+                "RED 4.7 NaN: x87 sNaN round trip changed bits "
+                "(got %016llx/%04x, want %016llx/%04x)\n",
+                (unsigned long long)(read_le64(x87b) & ~0ULL),
+                (unsigned)x87_expword(x87b),
+                (unsigned long long)read_le64(x87),
+                (unsigned)x87_expword(x87));
+    CHECK(memcmp(x87, x87b, 10) == 0);
+
+    /* Binary128 signaling NaN -> x87 must preserve signaling state/payload
+     * instead of unconditionally setting the x87 quiet bit. */
+    make_bin128_nan(bin, 0, 0, payload);
+    err[0] = '\0';
+    CHECK(weft_long_double_binary128_to_x87(bin, x87b, err, sizeof(err)) ==
+          WEFT_OK);
+    CHECK(x87_expword(x87b) == 0x7FFF);
+    if ((read_le64(x87b) & 0xC000000000000000ULL) != integer_bit)
+        fprintf(stderr,
+                "RED 4.7 NaN: binary128 sNaN quiet bit not preserved in x87 "
+                "(sig=%016llx)\n",
+                (unsigned long long)read_le64(x87b));
+    CHECK((read_le64(x87b) & 0xC000000000000000ULL) == integer_bit);
+    CHECK((read_le64(x87b) & 0x3FFFFFFFFFFFFFFFULL) == payload);
+
+    /* Binary128 quiet NaN with payload round-trips through x87 unchanged. */
+    make_bin128_nan(bin, 1, 1, payload);
+    CHECK(weft_long_double_binary128_to_x87(bin, x87b, err, sizeof(err)) ==
+          WEFT_OK);
+    CHECK(x87_expword(x87b) == 0xFFFF);
+    CHECK((read_le64(x87b) & 0xC000000000000000ULL) ==
+          (integer_bit | quiet_bit));
+    CHECK((read_le64(x87b) & 0x3FFFFFFFFFFFFFFFULL) == payload);
+    CHECK(weft_long_double_x87_to_binary128(x87b, bin2, err, sizeof(err)) ==
+          WEFT_OK);
+    CHECK(bin_is_nan(bin2));
+    CHECK(bin128_fraction(bin2) == bin128_fraction(bin));
+
+    /* Low 49 payload bits must become x87 sticky bit 0 even when high
+     * payload/quiet bits are already present, and cannot turn sNaN into Inf. */
+    {
+        uint64_t high_payload = payload & ~1ULL;
+
+        /* qNaN with quiet bit only plus a discarded low payload bit. */
+        make_bin128_nan(bin, 0, 1, 0);
+        bin[0] |= 0x01;
+        CHECK(weft_long_double_binary128_to_x87(bin, x87b, err, sizeof(err)) ==
+              WEFT_OK);
+        CHECK(x87_expword(x87b) == 0x7FFF);
+        CHECK((read_le64(x87b) & 0xC000000000000000ULL) ==
+              (integer_bit | quiet_bit));
+        CHECK((read_le64(x87b) & 0x3FFFFFFFFFFFFFFFULL) == 1ULL);
+
+        /* qNaN with high payload plus a discarded low payload bit (bit 48). */
+        make_bin128_nan(bin, 0, 1, high_payload);
+        bin[6] |= 0x01;
+        CHECK(weft_long_double_binary128_to_x87(bin, x87b, err, sizeof(err)) ==
+              WEFT_OK);
+        CHECK((read_le64(x87b) & 0xC000000000000000ULL) ==
+              (integer_bit | quiet_bit));
+        CHECK((read_le64(x87b) & 0x3FFFFFFFFFFFFFFFULL) ==
+              (high_payload | 1ULL));
+
+        /* sNaN with high payload plus discarded low payload bits. */
+        make_bin128_nan(bin, 0, 0, high_payload);
+        bin[0] |= 0x01;
+        CHECK(weft_long_double_binary128_to_x87(bin, x87b, err, sizeof(err)) ==
+              WEFT_OK);
+        CHECK(x87_expword(x87b) == 0x7FFF);
+        CHECK((read_le64(x87b) & 0xC000000000000000ULL) == integer_bit);
+        CHECK((read_le64(x87b) & 0x3FFFFFFFFFFFFFFFULL) ==
+              (high_payload | 1ULL));
+
+        /* sNaN with only low (discarded) payload bits stays NaN, not Inf. */
+        make_bin128_nan(bin, 0, 0, 0);
+        bin[0] |= 0x01;
+        CHECK(weft_long_double_binary128_to_x87(bin, x87b, err, sizeof(err)) ==
+              WEFT_OK);
+        CHECK(x87_expword(x87b) == 0x7FFF);
+        CHECK((read_le64(x87b) & 0xC000000000000000ULL) == integer_bit);
+        CHECK((read_le64(x87b) & 0x3FFFFFFFFFFFFFFFULL) == 1ULL);
+    }
+}
+
 int main(void)
 {
     test_basic_types();
@@ -1111,6 +1335,7 @@ int main(void)
     test_bitfield_layouts();
     test_bitfield_rw();
     test_long_double_conversion();
+    test_long_double_nan_contract();
 
     printf("abi_layout tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

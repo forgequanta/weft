@@ -56,7 +56,10 @@ if [ "${WEFT_NO_FORK:-0}" = "1" ]; then
     esac
 fi
 
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/weft-memory.XXXXXX")"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/weft-memory.XXXXXX")" || {
+    echo "[FAIL] memory.setup: mktemp failed under ${TMPDIR:-/tmp}" >&2
+    exit 1
+}
 cleanup() {
     rm -rf "$TMP_DIR"
 }

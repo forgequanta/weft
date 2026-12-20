@@ -7,6 +7,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "abi/frame.h"
+
 static void set_error(char *errbuf, size_t errlen, const char *fmt, ...)
 {
     if (errbuf != NULL && errlen > 0) {
@@ -45,62 +47,6 @@ static size_t stack_slot_align(size_t align)
     return align;
 }
 
-static size_t int_kind_bytes(weft_sig_kind kind)
-{
-    switch (kind) {
-    case WEFT_SIG_U8:
-    case WEFT_SIG_I8:
-        return 1;
-    case WEFT_SIG_U16:
-    case WEFT_SIG_I16:
-        return 2;
-    case WEFT_SIG_U32:
-    case WEFT_SIG_I32:
-        return 4;
-    case WEFT_SIG_U64:
-    case WEFT_SIG_I64:
-    case WEFT_SIG_PTR:
-        return 8;
-    default:
-        return 0;
-    }
-}
-
-static int int_kind_is_signed(weft_sig_kind kind)
-{
-    return kind == WEFT_SIG_I8 || kind == WEFT_SIG_I16 ||
-           kind == WEFT_SIG_I32 || kind == WEFT_SIG_I64;
-}
-
-static uint64_t normalize_int(weft_sig_kind kind, uint64_t raw)
-{
-    size_t bytes = int_kind_bytes(kind);
-    unsigned bits;
-    uint64_t mask, v;
-
-    if (bytes == 0 || bytes == 8)
-        return raw;
-    bits = (unsigned)(bytes * 8u);
-    mask = ((uint64_t)1 << bits) - 1u;
-    v = raw & mask;
-    if (int_kind_is_signed(kind) && (v & ((uint64_t)1 << (bits - 1u))))
-        v |= ~mask;
-    return v;
-}
-
-static int is_scalar_int_kind(weft_sig_kind kind)
-{
-    return int_kind_bytes(kind) != 0;
-}
-
-static uint64_t read_le64(const unsigned char *p)
-{
-    uint64_t v = 0;
-    int i;
-    for (i = 7; i >= 0; --i)
-        v = (v << 8) | p[i];
-    return v;
-}
 
 static void write_le(unsigned char *dst, uint64_t v, size_t n)
 {
@@ -493,206 +439,33 @@ void weft_va_list_builder_destroy(weft_va_list_builder *b)
     memset(b, 0, sizeof(*b));
 }
 
-/* ---- x86_64 call frame reader ---- */
+/* ---- unified frame view decoding ---- */
 
-typedef struct va_reader {
-    const weft_x64_call_frame *frame;
-    unsigned int_reg;
-    unsigned fp_reg;
-    size_t stack_off;
-} va_reader;
-
-static void reader_init(va_reader *r, const weft_x64_call_frame *frame,
-                        int skip_sret)
+static void view_from_call_frame(const weft_x64_call_frame *frame,
+                                 weft_frame_view *view)
 {
-    memset(r, 0, sizeof(*r));
-    r->frame = frame;
-    r->int_reg = skip_sret ? 1u : 0u;
+    memset(view, 0, sizeof(*view));
+    memcpy(view->iregs, frame->iregs, sizeof(view->iregs));
+    memcpy(view->xmm, frame->xmm, sizeof(view->xmm));
+    view->allow_va_list_ptr = 1;
+    view->stack_bounds_only_for_stack_args = 1;
+    if (frame->stack != NULL) {
+        uint64_t base = (uint64_t)(uintptr_t)frame->stack;
+        view->stack_addr = base;
+        view->stack_lo = base;
+        if ((uint64_t)frame->stack_size <= UINT64_MAX - base)
+            view->stack_hi = base + (uint64_t)frame->stack_size;
+    }
 }
 
-static int reader_stack(va_reader *r, size_t align, size_t size,
-                        unsigned char **out,
-                        char *errbuf, size_t errlen)
+int weft_vaargs_decode_plan_view(const weft_vaargs_plan *plan,
+                                 struct weft_frame_view *view,
+                                 weft_abi_value *out_args,
+                                 size_t out_capacity,
+                                 size_t *out_count,
+                                 int allocate_memory,
+                                 char *errbuf, size_t errlen)
 {
-    size_t offset = r->stack_off;
-    size_t slot;
-    size_t slot_align = align < 8 ? 8 : (align > 16 ? 16 : align);
-
-    if (align_up_size(offset, slot_align, &offset) != 0 ||
-        align_up_size(size, 8, &slot) != 0 ||
-        offset > SIZE_MAX - slot) {
-        set_error(errbuf, errlen, "va_reader: stack offset overflow");
-        return WEFT_ERR_INVALID;
-    }
-    if (r->frame->stack == NULL || offset + slot > r->frame->stack_size) {
-        set_error(errbuf, errlen,
-                  "va_reader: stack overflow (need %zu, have %zu)",
-                  offset + slot, r->frame->stack_size);
-        return WEFT_ERR_INVALID;
-    }
-    *out = r->frame->stack + offset;
-    r->stack_off = offset + slot;
-    return WEFT_OK;
-}
-
-static int reader_type(va_reader *r, const weft_sig_type *type,
-                       weft_abi_value *out,
-                       char *errbuf, size_t errlen);
-
-static int reader_aggregate(va_reader *r, const weft_sig_type *type,
-                            weft_abi_value *out,
-                            char *errbuf, size_t errlen)
-{
-    weft_x64_type_class cls;
-    unsigned char *p = NULL;
-    unsigned need_int = 0, need_sse = 0;
-    int i, rc;
-
-    rc = weft_x64_classify_type(type, &cls, errbuf, errlen);
-    if (rc != WEFT_OK)
-        return rc;
-    memset(out, 0, sizeof(*out));
-    if (cls.size == 0) {
-        out->kind = WEFT_ABI_VALUE_MEMORY;
-        out->size = 0;
-        out->ptr = NULL;
-        return WEFT_OK;
-    }
-    for (i = 0; i < cls.num_eightbytes && i < 2; ++i) {
-        if (cls.cls[i] == WEFT_X64_CLASS_X87 ||
-            cls.cls[i] == WEFT_X64_CLASS_X87UP) {
-            set_error(errbuf, errlen,
-                      "va_reader: aggregate containing long double is "
-                      "unsupported");
-            return WEFT_ERR_UNSUPPORTED;
-        }
-    }
-    if (!weft_x64_class_passed_in_memory(&cls)) {
-        for (i = 0; i < cls.num_eightbytes && i < 2; ++i) {
-            if (cls.cls[i] == WEFT_X64_CLASS_INTEGER)
-                ++need_int;
-            else if (cls.cls[i] == WEFT_X64_CLASS_SSE)
-                ++need_sse;
-        }
-        if (r->int_reg + need_int <= WEFT_X64_VA_GP_MAX &&
-            r->fp_reg + need_sse <= WEFT_X64_VA_FP_MAX) {
-            unsigned char tmp[16];
-            memset(tmp, 0, sizeof(tmp));
-            for (i = 0; i < cls.num_eightbytes && i < 2; ++i) {
-                uint64_t eight;
-                if (cls.cls[i] == WEFT_X64_CLASS_INTEGER) {
-                    eight = r->frame->iregs[r->int_reg++];
-                } else if (cls.cls[i] == WEFT_X64_CLASS_SSE) {
-                    eight = r->frame->xmm[r->fp_reg++][0];
-                } else {
-                    continue;
-                }
-                write_le(tmp + i * 8, eight, 8);
-            }
-            out->kind = WEFT_ABI_VALUE_MEMORY;
-            out->size = cls.size;
-            out->ptr = NULL;
-            memcpy(out->bytes, tmp,
-                   cls.size < 16 ? cls.size : 16);
-            return WEFT_OK;
-        }
-    }
-    rc = reader_stack(r, cls.align, cls.size, &p, errbuf, errlen);
-    if (rc != WEFT_OK)
-        return rc;
-    out->kind = WEFT_ABI_VALUE_MEMORY;
-    out->size = cls.size;
-    if (cls.size <= 16) {
-        memcpy(out->bytes, p, cls.size);
-        out->ptr = NULL;
-    } else {
-        out->ptr = p;
-        memcpy(out->bytes, p, 16);
-    }
-    return WEFT_OK;
-}
-
-static int reader_type(va_reader *r, const weft_sig_type *type,
-                       weft_abi_value *out,
-                       char *errbuf, size_t errlen)
-{
-    if (type == NULL) {
-        set_error(errbuf, errlen, "va_reader: NULL type");
-        return WEFT_ERR_INVALID;
-    }
-    memset(out, 0, sizeof(*out));
-    if (type->array_count == 0) {
-        set_error(errbuf, errlen, "va_reader: array_count must be positive");
-        return WEFT_ERR_INVALID;
-    }
-    if (type->kind == WEFT_SIG_VA_LIST) {
-        weft_sig_type ptr_type;
-        memset(&ptr_type, 0, sizeof(ptr_type));
-        ptr_type.kind = WEFT_SIG_PTR;
-        ptr_type.array_count = 1;
-        return reader_type(r, &ptr_type, out, errbuf, errlen);
-    }
-    if (type->kind == WEFT_SIG_VOID || type->kind == WEFT_SIG_VAARGS) {
-        set_error(errbuf, errlen,
-                  "va_reader: unsupported type '%s'",
-                  weft_sig_kind_name(type->kind));
-        return WEFT_ERR_UNSUPPORTED;
-    }
-
-    if (type->array_count == 1 && is_scalar_int_kind(type->kind)) {
-        unsigned char *p;
-        uint64_t raw;
-        if (r->int_reg < WEFT_X64_VA_GP_MAX) {
-            raw = r->frame->iregs[r->int_reg++];
-        } else {
-            int rc = reader_stack(r, 8, 8, &p, errbuf, errlen);
-            if (rc != WEFT_OK)
-                return rc;
-            raw = read_le64(p);
-        }
-        out->kind = WEFT_ABI_VALUE_INT;
-        out->u64 = normalize_int(type->kind, raw);
-        return WEFT_OK;
-    }
-    if (type->array_count == 1 &&
-        (type->kind == WEFT_SIG_F32 || type->kind == WEFT_SIG_F64)) {
-        uint64_t raw;
-        if (r->fp_reg < WEFT_X64_VA_FP_MAX) {
-            raw = r->frame->xmm[r->fp_reg++][0];
-        } else {
-            unsigned char *p;
-            int rc = reader_stack(r, 8, 8, &p, errbuf, errlen);
-            if (rc != WEFT_OK)
-                return rc;
-            raw = read_le64(p);
-        }
-        out->kind = type->kind == WEFT_SIG_F32 ? WEFT_ABI_VALUE_F32
-                                               : WEFT_ABI_VALUE_F64;
-        out->u64 = type->kind == WEFT_SIG_F32 ? (raw & 0xFFFFFFFFULL) : raw;
-        return WEFT_OK;
-    }
-    if (type->array_count == 1 && type->kind == WEFT_SIG_LONG_DOUBLE) {
-        unsigned char *p;
-        int rc = reader_stack(r, 16, 16, &p, errbuf, errlen);
-        if (rc != WEFT_OK)
-            return rc;
-        out->kind = WEFT_ABI_VALUE_LONG_DOUBLE;
-        memcpy(out->bytes, p, 16);
-        return WEFT_OK;
-    }
-    return reader_aggregate(r, type, out, errbuf, errlen);
-}
-
-/* ---- runtime plan / policy decoding ---- */
-
-int weft_vaargs_decode_plan(const weft_vaargs_plan *plan,
-                            const weft_x64_call_frame *guest_frame,
-                            weft_abi_value *out_args,
-                            size_t out_capacity,
-                            size_t *out_count,
-                            char *errbuf, size_t errlen)
-{
-    va_reader reader;
     weft_x64_type_class ret_cls;
     size_t total, i;
     int rc;
@@ -701,7 +474,7 @@ int weft_vaargs_decode_plan(const weft_vaargs_plan *plan,
         errbuf[0] = '\0';
     if (out_count != NULL)
         *out_count = 0;
-    if (plan == NULL || guest_frame == NULL || out_count == NULL ||
+    if (plan == NULL || view == NULL || out_count == NULL ||
         (out_capacity > 0 && out_args == NULL)) {
         set_error(errbuf, errlen, "vaargs_decode_plan: NULL argument");
         return WEFT_ERR_INVALID;
@@ -726,11 +499,14 @@ int weft_vaargs_decode_plan(const weft_vaargs_plan *plan,
     rc = weft_x64_classify_type(&plan->fixed->ret, &ret_cls, errbuf, errlen);
     if (rc != WEFT_OK)
         return rc;
-    reader_init(&reader, guest_frame, ret_cls.is_memory ? 1 : 0);
+    view->int_used = ret_cls.is_memory ? 1u : 0u;
+    view->sse_used = 0;
+    view->stack_off = 0;
+    view->allow_va_list_ptr = 1;
 
     for (i = 0; i < plan->frame_fixed_count; ++i) {
-        rc = reader_type(&reader, &plan->fixed->args[i], &out_args[i],
-                         errbuf, errlen);
+        rc = weft_frame_read_arg(view, &plan->fixed->args[i], &out_args[i],
+                                 allocate_memory, errbuf, errlen);
         if (rc != WEFT_OK)
             return rc;
     }
@@ -744,8 +520,7 @@ int weft_vaargs_decode_plan(const weft_vaargs_plan *plan,
                       "vaargs_decode_plan: A argument is not a va_list ptr");
             return WEFT_ERR_INVALID;
         }
-        rc = weft_va_list_x64_copy((const weft_va_list_x64 *)(uintptr_t)ptr,
-                                   &ap, errbuf, errlen);
+        rc = weft_frame_va_read(view, ptr, &ap, errbuf, errlen);
         if (rc != WEFT_OK)
             return rc;
         for (i = 0; i < plan->runtime->arg_count; ++i) {
@@ -754,9 +529,9 @@ int weft_vaargs_decode_plan(const weft_vaargs_plan *plan,
                                       errbuf, errlen);
             if (rc != WEFT_OK)
                 return rc;
-            rc = weft_va_list_x64_arg(&ap, &promoted,
-                                      &out_args[plan->frame_fixed_count + i],
-                                      errbuf, errlen);
+            rc = weft_frame_va_arg(view, &ap, &promoted,
+                                   &out_args[plan->frame_fixed_count + i],
+                                   allocate_memory, errbuf, errlen);
             if (rc != WEFT_OK)
                 return rc;
         }
@@ -767,9 +542,9 @@ int weft_vaargs_decode_plan(const weft_vaargs_plan *plan,
                                       errbuf, errlen);
             if (rc != WEFT_OK)
                 return rc;
-            rc = reader_type(&reader, &promoted,
-                             &out_args[plan->frame_fixed_count + i],
-                             errbuf, errlen);
+            rc = weft_frame_read_arg(view, &promoted,
+                                     &out_args[plan->frame_fixed_count + i],
+                                     allocate_memory, errbuf, errlen);
             if (rc != WEFT_OK)
                 return rc;
         }
@@ -778,14 +553,14 @@ int weft_vaargs_decode_plan(const weft_vaargs_plan *plan,
     return WEFT_OK;
 }
 
-int weft_vaargs_apply_policy(const weft_vaargs_plan *plan,
-                             const weft_x64_call_frame *guest_frame,
-                             weft_abi_value *out_args,
-                             size_t out_capacity,
-                             size_t *out_count,
-                             char *errbuf, size_t errlen)
+int weft_vaargs_apply_policy_view(const weft_vaargs_plan *plan,
+                                  struct weft_frame_view *view,
+                                  weft_abi_value *out_args,
+                                  size_t out_capacity,
+                                  size_t *out_count,
+                                  int allocate_memory,
+                                  char *errbuf, size_t errlen)
 {
-    va_reader reader;
     weft_x64_type_class ret_cls;
     size_t count = 0;
     size_t i;
@@ -795,7 +570,7 @@ int weft_vaargs_apply_policy(const weft_vaargs_plan *plan,
         errbuf[0] = '\0';
     if (out_count != NULL)
         *out_count = 0;
-    if (plan == NULL || guest_frame == NULL || out_count == NULL ||
+    if (plan == NULL || view == NULL || out_count == NULL ||
         (out_capacity > 0 && out_args == NULL)) {
         set_error(errbuf, errlen, "vaargs_apply_policy: NULL argument");
         return WEFT_ERR_INVALID;
@@ -819,11 +594,14 @@ int weft_vaargs_apply_policy(const weft_vaargs_plan *plan,
     rc = weft_x64_classify_type(&plan->fixed->ret, &ret_cls, errbuf, errlen);
     if (rc != WEFT_OK)
         return rc;
-    reader_init(&reader, guest_frame, ret_cls.is_memory ? 1 : 0);
+    view->int_used = ret_cls.is_memory ? 1u : 0u;
+    view->sse_used = 0;
+    view->stack_off = 0;
+    view->allow_va_list_ptr = 1;
 
     for (i = 0; i < plan->named_count; ++i) {
-        rc = reader_type(&reader, &plan->fixed->args[i], &out_args[count],
-                         errbuf, errlen);
+        rc = weft_frame_read_arg(view, &plan->fixed->args[i], &out_args[count],
+                                 allocate_memory, errbuf, errlen);
         if (rc != WEFT_OK)
             return rc;
         ++count;
@@ -847,7 +625,8 @@ int weft_vaargs_apply_policy(const weft_vaargs_plan *plan,
                           "capacity %zu", out_capacity);
                 return WEFT_ERR_INVALID;
             }
-            rc = reader_type(&reader, &ptr_type, &val, errbuf, errlen);
+            rc = weft_frame_read_arg(view, &ptr_type, &val, allocate_memory,
+                                     errbuf, errlen);
             if (rc != WEFT_OK)
                 return rc;
             if (val.kind != WEFT_ABI_VALUE_INT) {
@@ -865,4 +644,48 @@ int weft_vaargs_apply_policy(const weft_vaargs_plan *plan,
     }
     *out_count = count;
     return WEFT_OK;
+}
+
+/* ---- legacy direct-memory wrappers ---- */
+
+int weft_vaargs_decode_plan(const weft_vaargs_plan *plan,
+                            const weft_x64_call_frame *guest_frame,
+                            weft_abi_value *out_args,
+                            size_t out_capacity,
+                            size_t *out_count,
+                            char *errbuf, size_t errlen)
+{
+    weft_frame_view view;
+    if (guest_frame == NULL) {
+        if (errbuf != NULL && errlen > 0)
+            errbuf[0] = '\0';
+        if (out_count != NULL)
+            *out_count = 0;
+        set_error(errbuf, errlen, "vaargs_decode_plan: NULL argument");
+        return WEFT_ERR_INVALID;
+    }
+    view_from_call_frame(guest_frame, &view);
+    return weft_vaargs_decode_plan_view(plan, &view, out_args, out_capacity,
+                                        out_count, 0, errbuf, errlen);
+}
+
+int weft_vaargs_apply_policy(const weft_vaargs_plan *plan,
+                             const weft_x64_call_frame *guest_frame,
+                             weft_abi_value *out_args,
+                             size_t out_capacity,
+                             size_t *out_count,
+                             char *errbuf, size_t errlen)
+{
+    weft_frame_view view;
+    if (guest_frame == NULL) {
+        if (errbuf != NULL && errlen > 0)
+            errbuf[0] = '\0';
+        if (out_count != NULL)
+            *out_count = 0;
+        set_error(errbuf, errlen, "vaargs_apply_policy: NULL argument");
+        return WEFT_ERR_INVALID;
+    }
+    view_from_call_frame(guest_frame, &view);
+    return weft_vaargs_apply_policy_view(plan, &view, out_args, out_capacity,
+                                         out_count, 0, errbuf, errlen);
 }

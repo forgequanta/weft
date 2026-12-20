@@ -33,6 +33,9 @@ int weft_error_set(const weft_ctx *ctx, const char *fmt, ...)
     return status;
 }
 
+/* Fixed-string error entry: bounded copy into the thread-local slot only, with
+ * no formatting/locks/allocation, usable by async-signal-safe diagnostics.
+ * Formatted weft_error_set()/weft_error_set_v() remain for ordinary APIs. */
 int weft_error_set_text(const weft_ctx *ctx, const char *text)
 {
     return weft_dlapi_error_set_text(ctx, text);

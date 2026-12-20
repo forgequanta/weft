@@ -39,6 +39,16 @@ static size_t g_entry_count = 0;
 static size_t g_entry_cap = 0;
 static uint64_t g_next_id = 1;
 
+/* Snapshot of registered user callbacks taken after user prepare callbacks
+ * and before the fork lock is held across fork(). Parent/child callbacks use
+ * this snapshot without touching internal locks or walking mutable lists. */
+static fork_atfork_entry *g_atfork_snapshot = NULL;
+static size_t g_atfork_snapshot_count = 0;
+static pthread_once_t g_user_atfork_once = PTHREAD_ONCE_INIT;
+static pthread_once_t g_late_atfork_once = PTHREAD_ONCE_INIT;
+static int g_early_atfork_registered = 0;
+static int g_late_atfork_registered = 0;
+
 static int state_valid(const weft_fork_state *state)
 {
     return state != NULL && state->magic == WEFT_FORK_STATE_MAGIC &&
@@ -65,41 +75,167 @@ static void fork_state_child_locked(weft_fork_state *state)
     state->child_reset_count++;
 }
 
+static fork_atfork_entry *snapshot_entries_locked(size_t *out_count)
+{
+    fork_atfork_entry *copy = NULL;
+    size_t n = g_entry_count;
+    if (n > 0) {
+        copy = (fork_atfork_entry *)malloc(n * sizeof(*copy));
+        if (copy != NULL)
+            memcpy(copy, g_entries, n * sizeof(*copy));
+        else
+            n = 0;
+    }
+    if (out_count != NULL)
+        *out_count = n;
+    return copy;
+}
+
 static void fork_proxy_prepare(void)
 {
+    /* User prepare callbacks are handled by the separately registered user
+     * dispatcher (runs before this in reverse prepare order). Quiesce the
+     * fork registry across fork() and snapshot entries for parent/child. */
     fork_module_lock();
     for (weft_fork_state *s = g_states; s; s = s->next)
         s->fork_count++;
-    for (size_t i = g_entry_count; i > 0; i--) {
-        fork_atfork_entry *e = &g_entries[i - 1];
-        if (e->active && e->prepare)
-            e->prepare(e->user);
-    }
+    free(g_atfork_snapshot);
+    g_atfork_snapshot = snapshot_entries_locked(&g_atfork_snapshot_count);
+    /* g_fork_lock remains held until fork_proxy_parent/child runs. */
 }
 
 static void fork_proxy_parent(void)
 {
     pid_t pid = getpid();
+    fork_atfork_entry *snap = NULL;
+
+    /* g_fork_lock is held from prepare. */
     for (weft_fork_state *s = g_states; s; s = s->next)
         s->current_pid = pid;
-    for (size_t i = 0; i < g_entry_count; i++) {
-        fork_atfork_entry *e = &g_entries[i];
-        if (e->active && e->parent)
-            e->parent(e->user);
+    if (!g_early_atfork_registered && !g_late_atfork_registered) {
+        snap = g_atfork_snapshot;
+        g_atfork_snapshot = NULL;
+        g_atfork_snapshot_count = 0;
     }
     fork_module_unlock();
+    free(snap);
 }
 
 static void fork_proxy_child(void)
 {
+    fork_atfork_entry *snap = NULL;
+
+    /* The child is single-threaded and inherited prepare's locked mutex;
+     * reset it before user child callbacks can enter fork APIs. */
+    pthread_mutex_init(&g_fork_lock, NULL);
     for (weft_fork_state *s = g_states; s; s = s->next)
         fork_state_child_locked(s);
-    for (size_t i = 0; i < g_entry_count; i++) {
-        fork_atfork_entry *e = &g_entries[i];
+    if (!g_early_atfork_registered && !g_late_atfork_registered) {
+        snap = g_atfork_snapshot;
+        g_atfork_snapshot = NULL;
+        g_atfork_snapshot_count = 0;
+    }
+    free(snap);
+}
+
+static int fork_user_dispatch_active(int is_late)
+{
+    if (is_late)
+        return g_late_atfork_registered != 0;
+    /* Early dispatcher becomes inert once the late, post-engine dispatcher
+     * exists so user callbacks always run after internal lock resets. */
+    return g_early_atfork_registered != 0 &&
+           g_late_atfork_registered == 0;
+}
+
+static void fork_user_prepare_common(int is_late)
+{
+    fork_atfork_entry *snap;
+    size_t n = 0;
+    size_t i;
+
+    if (!fork_user_dispatch_active(is_late))
+        return;
+    fork_module_lock();
+    snap = snapshot_entries_locked(&n);
+    fork_module_unlock();
+    for (i = n; i > 0; i--) {
+        fork_atfork_entry *e = &snap[i - 1];
+        if (e->active && e->prepare)
+            e->prepare(e->user);
+    }
+    free(snap);
+}
+
+static void fork_user_parent_common(int is_late)
+{
+    fork_atfork_entry *snap = NULL;
+    size_t n = 0;
+    size_t i;
+
+    if (!fork_user_dispatch_active(is_late))
+        return;
+    fork_module_lock();
+    snap = g_atfork_snapshot;
+    n = g_atfork_snapshot_count;
+    g_atfork_snapshot = NULL;
+    g_atfork_snapshot_count = 0;
+    fork_module_unlock();
+    for (i = 0; i < n; i++) {
+        fork_atfork_entry *e = &snap[i];
+        if (e->active && e->parent)
+            e->parent(e->user);
+    }
+    free(snap);
+}
+
+static void fork_user_child_common(int is_late)
+{
+    fork_atfork_entry *snap = NULL;
+    size_t n = 0;
+    size_t i;
+
+    if (!fork_user_dispatch_active(is_late))
+        return;
+    /* Proxy child already reset g_fork_lock and states before this runs. */
+    pthread_mutex_lock(&g_fork_lock);
+    snap = g_atfork_snapshot;
+    n = g_atfork_snapshot_count;
+    g_atfork_snapshot = NULL;
+    g_atfork_snapshot_count = 0;
+    pthread_mutex_unlock(&g_fork_lock);
+    for (i = 0; i < n; i++) {
+        fork_atfork_entry *e = &snap[i];
         if (e->active && e->child)
             e->child(e->user);
     }
-    fork_module_unlock();
+    free(snap);
+}
+
+static void fork_user_prepare_early(void) { fork_user_prepare_common(0); }
+static void fork_user_parent_early(void) { fork_user_parent_common(0); }
+static void fork_user_child_early(void) { fork_user_child_common(0); }
+static void fork_user_prepare_late(void) { fork_user_prepare_common(1); }
+static void fork_user_parent_late(void) { fork_user_parent_common(1); }
+static void fork_user_child_late(void) { fork_user_child_common(1); }
+
+static void fork_user_atfork_init(void)
+{
+    g_early_atfork_registered = 1;
+    (void)pthread_atfork(fork_user_prepare_early, fork_user_parent_early,
+                         fork_user_child_early);
+}
+
+static void fork_user_atfork_late_init(void)
+{
+    g_late_atfork_registered = 1;
+    (void)pthread_atfork(fork_user_prepare_late, fork_user_parent_late,
+                         fork_user_child_late);
+}
+
+void weft_fork_register_late_atfork(void)
+{
+    (void)pthread_once(&g_late_atfork_once, fork_user_atfork_late_init);
 }
 
 static void fork_proxy_init(void)
@@ -409,6 +545,7 @@ int weft_fork_atfork_register(weft_fork_state *state,
     if (!state || (!prepare && !parent && !child))
         return WEFT_ERR_INVALID;
     ensure_proxy();
+    (void)pthread_once(&g_user_atfork_once, fork_user_atfork_init);
     fork_module_lock();
     if (!state_valid(state)) {
         fork_module_unlock();

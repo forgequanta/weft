@@ -315,6 +315,8 @@ static int child_park(const struct case_ctx *c)
 {
     weft_config cfg;
     memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = sizeof(cfg);
+    cfg.abi_version = WEFT_ABI_VERSION;
     cfg.dynarec = -1;
     cfg.exit_policy = WEFT_EXIT_PARK;
 
@@ -337,6 +339,8 @@ static int child_return_error(const struct case_ctx *c)
 {
     weft_config cfg;
     memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = sizeof(cfg);
+    cfg.abi_version = WEFT_ABI_VERSION;
     cfg.dynarec = -1;
     cfg.exit_policy = WEFT_EXIT_RETURN_ERROR;
     cfg.log_path = c->aux_log_path;
@@ -366,6 +370,206 @@ static int child_return_error(const struct case_ctx *c)
     return 0;
 }
 
+static int load_guest_policy(weft_exit_policy policy, weft_ctx **out_w,
+                             void **out_h)
+{
+    weft_config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = sizeof(cfg);
+    cfg.abi_version = WEFT_ABI_VERSION;
+    cfg.dynarec = -1;
+    cfg.exit_policy = policy;
+    return load_guest(&cfg, out_w, out_h);
+}
+
+/* Task 6.8: a TLS destructor registered by the guest DSO must execute before
+ * engine cleanup unmaps that DSO. */
+static int child_tls_dtor_before_dso_close(const struct case_ctx *c)
+{
+    weft_ctx *w = NULL;
+    void *h = NULL;
+
+    if (load_guest(NULL, &w, &h) != 0)
+        return 90;
+    void (*fn)(const char *) =
+        (void (*)(const char *))resolve_stub(w, h, "tls_register_dtor", "vFp");
+    if (!fn)
+        return 91;
+    fn(c->marker);
+    if (weft_unload(w) != WEFT_OK) {
+        fprintf(stderr, "weft_unload failed after TLS dtor registration\n");
+        return 94;
+    }
+    return 0;
+}
+
+/* Task 6.9: fini/destructor registers a TLS destructor for the same DSO; it
+ * must run after fini and before the ELF is unmapped, exactly once. */
+static int child_tls_dtor_registered_in_fini(const struct case_ctx *c)
+{
+    weft_ctx *w = NULL;
+    void *h = NULL;
+
+    if (load_guest(NULL, &w, &h) != 0)
+        return 90;
+    void (*fn)(const char *) = (void (*)(const char *))resolve_stub(
+        w, h, "tls_register_dtor_in_fini", "vFp");
+    if (!fn)
+        return 91;
+    fn(c->marker);
+    if (weft_unload(w) != WEFT_OK) {
+        fprintf(stderr, "weft_unload failed after fini TLS dtor registration\n");
+        return 94;
+    }
+    return 0;
+}
+
+static int child_exit_two_threads_race(const struct case_ctx *c)
+{
+    weft_ctx *w = NULL;
+    void *h = NULL;
+
+    if (load_guest(NULL, &w, &h) != 0)
+        return 90;
+    void (*fn)(int, const char *) = (void (*)(int, const char *))resolve_stub(
+        w, h, "exit_two_threads_race", "vFip");
+    if (!fn)
+        return 91;
+    fn(500, c->marker);
+    fprintf(stderr, "exit_two_threads_race unexpectedly returned\n");
+    return 92;
+}
+
+static int child_exit_register_threads(const struct case_ctx *c)
+{
+    weft_ctx *w = NULL;
+    void *h = NULL;
+
+    if (load_guest(NULL, &w, &h) != 0)
+        return 90;
+    void (*fn)(int, int, const char *) =
+        (void (*)(int, int, const char *))resolve_stub(
+            w, h, "exit_register_threads", "vFiip");
+    if (!fn)
+        return 91;
+    fn(8, 16, c->marker);
+    fprintf(stderr, "exit_register_threads unexpectedly returned\n");
+    return 92;
+}
+
+static int child_cxa_finalize_threads(const struct case_ctx *c)
+{
+    weft_ctx *w = NULL;
+    void *h = NULL;
+
+    if (load_guest(NULL, &w, &h) != 0)
+        return 90;
+    void (*fn)(int, int, const char *) =
+        (void (*)(int, int, const char *))resolve_stub(
+            w, h, "cxa_finalize_threads", "vFiip");
+    if (!fn)
+        return 91;
+    fn(8, 16, c->marker);
+    return 0;
+}
+
+static int child_cxa_finalize_while_register(const struct case_ctx *c)
+{
+    weft_ctx *w = NULL;
+    void *h = NULL;
+
+    if (load_guest(NULL, &w, &h) != 0)
+        return 90;
+    void (*fn)(int, int, const char *) =
+        (void (*)(int, int, const char *))resolve_stub(
+            w, h, "cxa_finalize_while_register", "vFiip");
+    if (!fn)
+        return 91;
+    fn(8, 16, c->marker);
+    return 0;
+}
+
+static int child_underscore_park(const struct case_ctx *c)
+{
+    weft_ctx *w = NULL;
+    void *h = NULL;
+
+    if (load_guest_policy(WEFT_EXIT_PARK, &w, &h) != 0)
+        return 90;
+    void (*fn)(int, const char *) =
+        (void (*)(int, const char *))resolve_stub(
+            w, h, "exit_underscore", "vFip");
+    if (!fn)
+        return 91;
+    fn(43, c->marker);
+    fprintf(stderr, "_exit unexpectedly returned under PARK\n");
+    return 92;
+}
+
+static int child_upper_park(const struct case_ctx *c)
+{
+    weft_ctx *w = NULL;
+    void *h = NULL;
+
+    if (load_guest_policy(WEFT_EXIT_PARK, &w, &h) != 0)
+        return 90;
+    void (*fn)(int, const char *) = (void (*)(int, const char *))resolve_stub(
+        w, h, "exit_upper", "vFip");
+    if (!fn)
+        return 91;
+    fn(44, c->marker);
+    fprintf(stderr, "_Exit unexpectedly returned under PARK\n");
+    return 92;
+}
+
+static int child_underscore_return_error(const struct case_ctx *c)
+{
+    weft_ctx *w = NULL;
+    void *h = NULL;
+
+    if (load_guest_policy(WEFT_EXIT_RETURN_ERROR, &w, &h) != 0)
+        return 90;
+    void (*fn)(int, const char *) =
+        (void (*)(int, const char *))resolve_stub(
+            w, h, "exit_underscore", "vFip");
+    if (!fn)
+        return 91;
+    fn(45, c->marker);
+    fprintf(stderr, "_exit unexpectedly returned under RETURN_ERROR\n");
+    return 92;
+}
+
+static int child_upper_return_error(const struct case_ctx *c)
+{
+    weft_ctx *w = NULL;
+    void *h = NULL;
+
+    if (load_guest_policy(WEFT_EXIT_RETURN_ERROR, &w, &h) != 0)
+        return 90;
+    void (*fn)(int, const char *) = (void (*)(int, const char *))resolve_stub(
+        w, h, "exit_upper", "vFip");
+    if (!fn)
+        return 91;
+    fn(46, c->marker);
+    fprintf(stderr, "_Exit unexpectedly returned under RETURN_ERROR\n");
+    return 92;
+}
+
+static int child_return_error_no_cleanup(const struct case_ctx *c)
+{
+    weft_ctx *w = NULL;
+    void *h = NULL;
+
+    if (load_guest_policy(WEFT_EXIT_RETURN_ERROR, &w, &h) != 0)
+        return 90;
+    void (*fn)(int, const char *) = (void (*)(int, const char *))resolve_stub(
+        w, h, "exit_atexit_then_mark", "vFip");
+    if (!fn)
+        return 91;
+    fn(42, c->marker);
+    return 0;
+}
+
 /* ---- parent-side case runner ---- */
 
 typedef int (*child_fn)(const struct case_ctx *);
@@ -378,15 +582,32 @@ struct wait_result {
     int term_sig;
 };
 
+static int env_case_timeout_ms(void)
+{
+    const char *env = getenv("WEFT_CASE_TIMEOUT");
+    if (env != NULL && env[0] != '\0') {
+        char *end = NULL;
+        long sec = strtol(env, &end, 10);
+        if (end != NULL && *end == '\0' && sec > 0 && sec <= 120)
+            return (int)(sec * 1000);
+    }
+    return 0;
+}
+
 static struct wait_result wait_child(pid_t pid, int timeout_ms)
 {
     struct wait_result r;
     memset(&r, 0, sizeof(r));
     int status = 0;
     int waited = 0;
+    int env_ms = env_case_timeout_ms();
+    if (env_ms > 0)
+        timeout_ms = env_ms;
     for (;;) {
         pid_t got = waitpid(pid, &status, WNOHANG);
         if (got == pid) {
+            if (WIFSIGNALED(status))
+                (void)kill(-pid, SIGKILL);
             if (WIFEXITED(status)) {
                 r.exited = 1;
                 r.exit_code = WEXITSTATUS(status);
@@ -402,8 +623,11 @@ static struct wait_result wait_child(pid_t pid, int timeout_ms)
             return r;
         }
         if (waited >= timeout_ms) {
-            kill(pid, SIGKILL);
-            waitpid(pid, &status, 0);
+            (void)kill(-pid, SIGKILL);
+            (void)kill(pid, SIGKILL);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+                ;
+            (void)kill(-pid, SIGKILL);
             r.timed_out = 1;
             if (WIFSIGNALED(status)) {
                 r.signaled = 1;
@@ -462,6 +686,7 @@ static void run_exit_case(const char *name, child_fn fn, int expected_code,
         return;
     }
     if (pid == 0) {
+        (void)setpgid(0, 0);
         int fd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd >= 0) {
             dup2(fd, STDOUT_FILENO);
@@ -476,6 +701,7 @@ static void run_exit_case(const char *name, child_fn fn, int expected_code,
         }
         _exit(rc & 0xff);
     }
+    (void)setpgid(pid, pid);
 
     struct wait_result wr = wait_child(pid, timeout_ms);
     if (wr.timed_out) {
@@ -492,7 +718,7 @@ static void run_exit_case(const char *name, child_fn fn, int expected_code,
         return;
     }
     if (marker_expect != NULL) {
-        char got[64];
+        char got[4096];
         int n = read_file(marker, got, sizeof(got));
         if (marker_expect[0] == '\0') {
             if (n > 0) {
@@ -536,6 +762,7 @@ static void run_park_case(const char *name)
         return;
     }
     if (pid == 0) {
+        (void)setpgid(0, 0);
         int fd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd >= 0) {
             dup2(fd, STDOUT_FILENO);
@@ -546,6 +773,7 @@ static void run_park_case(const char *name)
         int rc = child_park(&ctx);
         _exit(rc & 0xff);
     }
+    (void)setpgid(pid, pid);
 
     int armed = 0;
     for (int i = 0; i < 200; ++i) {
@@ -556,14 +784,17 @@ static void run_park_case(const char *name)
         int status = 0;
         pid_t r = waitpid(pid, &status, WNOHANG);
         if (r == pid) {
+            (void)kill(-pid, SIGKILL);
             CASE_FAIL(name, "child exited before park hang (status=0x%x)", status);
             return;
         }
         usleep(10000);
     }
     if (!armed) {
-        kill(pid, SIGKILL);
-        waitpid(pid, NULL, 0);
+        (void)kill(-pid, SIGKILL);
+        (void)kill(pid, SIGKILL);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR)
+            ;
         CASE_FAIL(name, "child did not reach PARK hang within 2s");
         return;
     }
@@ -571,6 +802,7 @@ static void run_park_case(const char *name)
     int status = 0;
     pid_t r = waitpid(pid, &status, WNOHANG);
     if (r == pid) {
+        (void)kill(-pid, SIGKILL);
         if (WIFSIGNALED(status))
             CASE_FAIL(name, "child died by signal %d instead of hanging",
                       WTERMSIG(status));
@@ -579,8 +811,10 @@ static void run_park_case(const char *name)
                       WEXITSTATUS(status));
         return;
     }
-    kill(pid, SIGKILL);
-    waitpid(pid, &status, 0);
+    (void)kill(-pid, SIGKILL);
+    (void)kill(pid, SIGKILL);
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+        ;
     CASE_PASS(name);
 }
 
@@ -610,6 +844,13 @@ int main(int argc, char **argv)
     }
     (void)no_fork; /* exit cases always need process isolation */
 
+    char reg_expected[129];
+    char finalize_expected[33];
+    memset(reg_expected, 'R', 128);
+    reg_expected[128] = '\0';
+    memset(finalize_expected, 'R', 32);
+    finalize_expected[32] = '\0';
+
     run_exit_case("exit.default_linux", child_call_exit, 42, NULL, 1, 8000);
     run_exit_case("exit.multithread", child_multithread_exit, 42, NULL, 1,
                   8000);
@@ -622,6 +863,28 @@ int main(int argc, char **argv)
                   8000);
     run_park_case("exit.park");
     run_exit_case("exit.return_error", child_return_error, 0, "R", 0, 8000);
+
+    /* Task 6.8 red contracts / regression guards. */
+    run_exit_case("exit.tls_dtor_before_dso_close",
+                  child_tls_dtor_before_dso_close, 0, "T", 1, 8000);
+    run_exit_case("exit.tls_dtor_registered_in_fini",
+                  child_tls_dtor_registered_in_fini, 0, "T", 1, 8000);
+    run_exit_case("exit.multithread_cleanup_race",
+                  child_exit_two_threads_race, 42, "SE", 1, 8000);
+    run_exit_case("exit.multithread_atexit_register",
+                  child_exit_register_threads, 42, reg_expected, 1, 8000);
+    run_exit_case("exit.cxa_finalize_multithread",
+                  child_cxa_finalize_threads, 0, finalize_expected, 1, 8000);
+    run_exit_case("exit.cxa_finalize_while_register",
+                  child_cxa_finalize_while_register, 0, reg_expected, 1, 8000);
+    run_exit_case("exit._exit_park", child_underscore_park, 43, "", 1, 8000);
+    run_exit_case("exit._Exit_park", child_upper_park, 44, "", 1, 8000);
+    run_exit_case("exit._exit_return_error", child_underscore_return_error, 45,
+                  "", 1, 8000);
+    run_exit_case("exit._Exit_return_error", child_upper_return_error, 46, "",
+                  1, 8000);
+    run_exit_case("exit.return_error_no_cleanup",
+                  child_return_error_no_cleanup, 0, "R", 1, 8000);
 
     printf("exit summary: %d failure(s)\n", g_failures);
     return g_failures == 0 ? 0 : 1;

@@ -20,6 +20,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,9 +33,118 @@
 #include <unistd.h>
 
 #include "weft.h"
+#include "signal/forward.h"
+#include "../../fixtures/mock_engine/mock_engine_test_helpers.h"
 
 static int g_pass = 0;
 static int g_fail = 0;
+static int g_skipped = 0;
+
+#ifndef WEFT_TEST_SKIP_RETURN_CODE
+#define WEFT_TEST_SKIP_RETURN_CODE 77
+#endif
+
+/*
+ * Task 6.3 red-test instrumentation.
+ *
+ * These interposers only count/fail while the corresponding test flag is set;
+ * all other libc calls are forwarded unchanged. They let the unit test observe
+ * whether the signal fast/error paths attempt an engine dlopen or call the
+ * non-async-signal-safe libc vsnprintf().
+ */
+static volatile int g_test_fail_engine_dlopen;
+static volatile int g_test_engine_dlopen_calls;
+static volatile int g_test_track_vsnprintf;
+static volatile int g_test_vsnprintf_calls;
+static void *(*g_test_real_dlopen)(const char *, int);
+static int (*g_test_real_vsnprintf)(char *, size_t, const char *, va_list);
+
+void *dlopen(const char *filename, int flags)
+{
+    if (g_test_fail_engine_dlopen && filename != NULL &&
+        strstr(filename, "libweft-engine.so") != NULL) {
+        __atomic_add_fetch(&g_test_engine_dlopen_calls, 1, __ATOMIC_RELAXED);
+        return NULL;
+    }
+    if (g_test_real_dlopen == NULL)
+        g_test_real_dlopen = (void *(*)(const char *, int))dlsym(
+            RTLD_NEXT, "dlopen");
+    if (g_test_real_dlopen == NULL)
+        return NULL;
+    return g_test_real_dlopen(filename, flags);
+}
+
+int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap)
+{
+    if (g_test_track_vsnprintf)
+        __atomic_add_fetch(&g_test_vsnprintf_calls, 1, __ATOMIC_RELAXED);
+    if (g_test_real_vsnprintf == NULL)
+        g_test_real_vsnprintf =
+            (int (*)(char *, size_t, const char *, va_list))dlsym(
+                RTLD_NEXT, "vsnprintf");
+    if (g_test_real_vsnprintf == NULL)
+        return 0;
+    return g_test_real_vsnprintf(buf, size, fmt, ap);
+}
+
+static int test_call_vsnprintf(char *buf, size_t size, const char *fmt, ...)
+{
+    va_list ap;
+    int rc;
+
+    va_start(ap, fmt);
+    rc = vsnprintf(buf, size, fmt, ap);
+    va_end(ap);
+    return rc;
+}
+
+static int test_force_no_engine(void)
+{
+    const char *v = getenv("WEFT_FORCE_NO_ENGINE");
+    return v != NULL && v[0] != '\0' && strcmp(v, "0") != 0;
+}
+
+static int test_force_no_zig(void)
+{
+    const char *v = getenv("WEFT_FORCE_NO_ZIG");
+    return v != NULL && v[0] != '\0' && strcmp(v, "0") != 0;
+}
+
+static int test_zig_available(void)
+{
+    if (test_force_no_zig())
+        return 0;
+    return system("command -v zig >/dev/null 2>&1") == 0;
+}
+
+static int test_engine_available(char *reason, size_t cap)
+{
+    const char *envp;
+    const char *cands[5];
+    int n = 0;
+
+    if (test_force_no_engine()) {
+        snprintf(reason, cap,
+                 "WEFT_FORCE_NO_ENGINE is set; engine integration not run");
+        return 0;
+    }
+    envp = getenv("WEFT_ENGINE_PATH");
+    if (envp != NULL && envp[0] != '\0')
+        cands[n++] = envp;
+    cands[n++] = "./libweft-engine.so";
+    cands[n++] = "build/libweft-engine.so";
+    cands[n++] = "libweft-engine.so";
+    cands[n] = NULL;
+    for (int i = 0; cands[i] != NULL; ++i) {
+        void *lib = dlopen(cands[i], RTLD_NOW | RTLD_LOCAL);
+        if (lib != NULL) {
+            dlclose(lib);
+            return 1;
+        }
+    }
+    snprintf(reason, cap, "libweft-engine.so not available (%s)", dlerror());
+    return 0;
+}
 
 #define CHECK(cond)                                                        \
     do {                                                                   \
@@ -116,6 +226,8 @@ static void default_cfg(weft_config *cfg)
     cfg->dynarec = -1;
     cfg->trace = 0;
     cfg->exit_policy = WEFT_EXIT_LINUX;
+    cfg->struct_size = sizeof(*cfg);
+    cfg->abi_version = WEFT_ABI_VERSION;
 }
 
 static int install_siginfo_handler(int sig, void (*fn)(int, siginfo_t *, void *))
@@ -143,16 +255,89 @@ static volatile sig_atomic_t g_term;
 static volatile sig_atomic_t g_segv_exit = 42;
 static weft_ctx *g_dispatch_ctx;
 
+static uintptr_t g_expected_ud2_pc;
+static volatile unsigned long *g_expected_ud2_sp;
+static const uint64_t k_expected_ud2_rax = 0x1122334455667788ULL;
+
+static uint64_t host_uc_pc(const ucontext_t *uc)
+{
+#if defined(__x86_64__)
+    return (uint64_t)uc->uc_mcontext.gregs[REG_RIP];
+#elif defined(__loongarch64) || defined(LA64)
+    return (uint64_t)uc->uc_mcontext.__pc;
+#else
+    return 0;
+#endif
+}
+
+static uint64_t host_uc_sp(const ucontext_t *uc)
+{
+#if defined(__x86_64__)
+    return (uint64_t)uc->uc_mcontext.gregs[REG_RSP];
+#elif defined(__loongarch64) || defined(LA64)
+    return (uint64_t)uc->uc_mcontext.__gregs[3];
+#else
+    return 0;
+#endif
+}
+
+static uint64_t host_uc_rax(const ucontext_t *uc)
+{
+#if defined(__x86_64__)
+    return (uint64_t)uc->uc_mcontext.gregs[REG_RAX];
+#elif defined(__loongarch64) || defined(LA64)
+    /* box64 LA64 dynarec mapping for guest RAX. */
+    return (uint64_t)uc->uc_mcontext.__gregs[12];
+#else
+    return 0;
+#endif
+}
+
 static void usr1_handler(int sig) { (void)sig; g_usr1++; }
 static void term_handler(int sig) { (void)sig; g_term++; }
 static void segv_exit_handler(int sig, siginfo_t *info, void *uc)
 {
-    (void)sig; (void)info; (void)uc;
+    (void)sig;
+    if (info == NULL || uc == NULL)
+        _exit(56);
     _exit((int)g_segv_exit);
 }
+
+/* Task 6.1: EmitSignal/chain_host must deliver a non-NULL ucontext to an
+ * SA_SIGINFO host handler with guest PC/SP/RAX state.  Exit codes distinguish
+ * valid context (60), NULL ucontext (61), bad siginfo (62), and bad
+ * PC/SP/RAX (63/64/65). */
+static void sigill_ucontext_handler(int sig, siginfo_t *info, void *uc)
+{
+    ucontext_t *ctx = (ucontext_t *)uc;
+    if (sig != SIGILL || info == NULL)
+        _exit(62);
+    if (ctx == NULL)
+        _exit(61);
+#if defined(__x86_64__) || defined(__loongarch64) || defined(LA64)
+    if (g_expected_ud2_pc != 0) {
+        uint64_t pc = host_uc_pc(ctx);
+        if (pc < (uint64_t)g_expected_ud2_pc ||
+            pc >= (uint64_t)g_expected_ud2_pc + 256u)
+            _exit(63);
+        if (g_expected_ud2_sp == NULL ||
+            host_uc_sp(ctx) != (uint64_t)*g_expected_ud2_sp)
+            _exit(64);
+        if (host_uc_rax(ctx) != k_expected_ud2_rax)
+            _exit(65);
+    }
+#endif
+    _exit(60);
+}
+
+static void trap_old_handler(int sig) { (void)sig; _exit(71); }
+static void trap_new_handler(int sig) { (void)sig; _exit(73); }
 static void segv_dispatch_handler(int sig, siginfo_t *info, void *vctx)
 {
-    int rc = g_api.handle_signal_fn(g_dispatch_ctx, sig, info, (ucontext_t *)vctx);
+    int rc;
+    if (info == NULL || vctx == NULL)
+        _exit(44);
+    rc = g_api.handle_signal_fn(g_dispatch_ctx, sig, info, (ucontext_t *)vctx);
     if (rc == WEFT_SIGNAL_HANDLED)
         _exit(46);
     if (rc == WEFT_SIGNAL_UNHANDLED)
@@ -266,6 +451,275 @@ static int child_restore_after_guest_sync_handler(void *arg)
                       cur.sa_sigaction == segv_exit_handler,
                   "host handler restored after guest sync handler and unload");
     return 0;
+}
+
+static int child_guest_async_handler_restored(void *arg)
+{
+    struct case_args *a = (struct case_args *)arg;
+    weft_config cfg;
+    weft_ctx *w;
+    void *h, *stub;
+    int (*fn)(void);
+    struct sigaction cur;
+    int ret;
+
+    g_usr1 = 0;
+    g_term = 0;
+    CHILD_REQUIRE(install_basic_handler(SIGUSR1, usr1_handler) == 0,
+                  "install host SIGUSR1");
+    CHILD_REQUIRE(install_basic_handler(SIGTERM, term_handler) == 0,
+                  "install host SIGTERM");
+
+    default_cfg(&cfg);
+    w = g_api.load(&cfg);
+    CHILD_REQUIRE(w != NULL, "weft_load");
+    h = g_api.dlopen_fn(w, a->guest, RTLD_NOW);
+    CHILD_REQUIRE(h != NULL, "dlopen guest");
+    stub = g_api.dlsym_sig_fn(w, h, "guest_install_usr1_leave_handler", "iFv");
+    CHILD_REQUIRE(stub != NULL, "dlsym guest_install_usr1_leave_handler");
+    memcpy(&fn, &stub, sizeof(fn));
+    ret = fn();
+    CHILD_REQUIRE(ret == 0, "guest sigaction(SIGUSR1) failed");
+
+    /* Ensure the guest really replaced the host disposition before unload. */
+    CHILD_REQUIRE(sigaction(SIGUSR1, NULL, &cur) == 0, "query SIGUSR1");
+    CHILD_REQUIRE(!((cur.sa_flags & SA_SIGINFO) == 0 &&
+                    cur.sa_handler == usr1_handler),
+                  "guest did not change SIGUSR1 disposition");
+
+    CHILD_REQUIRE(g_api.dlclose_fn(w, h) == WEFT_OK, "dlclose guest");
+    CHILD_REQUIRE(g_api.unload(w) == WEFT_OK, "unload");
+
+    CHILD_REQUIRE(sigaction(SIGUSR1, NULL, &cur) == 0, "query SIGUSR1 after");
+    CHILD_REQUIRE((cur.sa_flags & SA_SIGINFO) == 0 &&
+                      cur.sa_handler == usr1_handler,
+                  "host original SIGUSR1 handler was not restored after unload");
+    CHILD_REQUIRE(sigaction(SIGTERM, NULL, &cur) == 0,
+                  "query SIGTERM after");
+    CHILD_REQUIRE((cur.sa_flags & SA_SIGINFO) == 0 &&
+                      cur.sa_handler == term_handler,
+                  "untouched SIGTERM handler changed by unload");
+    raise(SIGUSR1);
+    raise(SIGTERM);
+    CHILD_REQUIRE(g_usr1 == 1 && g_term == 1,
+                  "host async handlers did not run after unload");
+    return 0;
+}
+
+static int child_emit_signal_common(void *arg, int host_dispatch)
+{
+    struct case_args *a = (struct case_args *)arg;
+    weft_config cfg;
+    weft_ctx *w;
+    void *h, *stub, *raw_ud2, *raw_rsp;
+    void (*fn)(void);
+
+    CHILD_REQUIRE(install_siginfo_handler(SIGILL, sigill_ucontext_handler) == 0,
+                  "install host SA_SIGINFO SIGILL handler");
+    default_cfg(&cfg);
+    cfg.dynarec = 0; /* interpreter UD2 path calls EmitSignal() */
+    cfg.host_dispatch_signal = host_dispatch;
+    cfg.log_path = a->log_path;
+    w = g_api.load(&cfg);
+    CHILD_REQUIRE(w != NULL, "weft_load");
+    h = g_api.dlopen_fn(w, a->guest, RTLD_NOW);
+    CHILD_REQUIRE(h != NULL, "dlopen guest");
+    raw_ud2 = g_api.dlsym_fn(w, h, "guest_exec_ud2");
+    raw_rsp = g_api.dlsym_fn(w, h, "guest_ud2_rsp");
+    CHILD_REQUIRE(raw_ud2 != NULL && raw_rsp != NULL,
+                  "dlsym raw guest_exec_ud2/guest_ud2_rsp");
+    g_expected_ud2_pc = (uintptr_t)raw_ud2;
+    g_expected_ud2_sp = (volatile unsigned long *)raw_rsp;
+    stub = g_api.dlsym_sig_fn(w, h, "guest_exec_ud2", "vFv");
+    CHILD_REQUIRE(stub != NULL, "dlsym guest_exec_ud2");
+    memcpy(&fn, &stub, sizeof(fn));
+    fn();
+    CHILD_REQUIRE(0, "guest_exec_ud2 returned without EmitSignal");
+    return 0;
+}
+
+static int child_guest_siginfo_null_restored(void *arg)
+{
+    struct case_args *a = (struct case_args *)arg;
+    weft_config cfg;
+    weft_ctx *w;
+    void *h, *stub;
+    int (*fn)(void);
+    struct sigaction cur;
+    int ret;
+
+    CHILD_REQUIRE(install_basic_handler(SIGUSR1, usr1_handler) == 0,
+                  "install host SIGUSR1");
+    default_cfg(&cfg);
+    w = g_api.load(&cfg);
+    CHILD_REQUIRE(w != NULL, "load default");
+    h = g_api.dlopen_fn(w, a->guest, RTLD_NOW);
+    CHILD_REQUIRE(h != NULL, "dlopen guest");
+    stub = g_api.dlsym_sig_fn(w, h, "guest_set_usr1_siginfo_null", "iFv");
+    CHILD_REQUIRE(stub != NULL, "dlsym guest_set_usr1_siginfo_null");
+    memcpy(&fn, &stub, sizeof(fn));
+    ret = fn();
+    CHILD_REQUIRE(ret == 0, "guest SA_SIGINFO+NULL sigaction failed");
+    CHILD_REQUIRE(sigaction(SIGUSR1, NULL, &cur) == 0,
+                  "query SIGUSR1");
+    CHILD_REQUIRE((cur.sa_flags & SA_SIGINFO) != 0 && cur.sa_sigaction == NULL,
+                  "guest SA_SIGINFO+NULL disposition not visible");
+    CHILD_REQUIRE(g_api.dlclose_fn(w, h) == WEFT_OK, "dlclose guest");
+    CHILD_REQUIRE(g_api.unload(w) == WEFT_OK, "unload");
+    CHILD_REQUIRE(sigaction(SIGUSR1, NULL, &cur) == 0,
+                  "query SIGUSR1 after unload");
+    CHILD_REQUIRE((cur.sa_flags & SA_SIGINFO) == 0 &&
+                      cur.sa_handler == usr1_handler,
+                  "SA_SIGINFO+NULL guest write did not restore host handler");
+    return 0;
+}
+
+static int child_host_flags_mask_preserved(void *arg)
+{
+    struct case_args *a = (struct case_args *)arg;
+    weft_config cfg;
+    weft_ctx *w;
+    void *h, *stub;
+    int (*fn)(void);
+    struct sigaction host_sa;
+    struct sigaction cur;
+    int ret;
+
+    struct sigaction segv_cur;
+    struct sigaction segv_edited;
+    struct sigaction segv_after;
+
+    CHILD_REQUIRE(install_basic_handler(SIGUSR1, usr1_handler) == 0,
+                  "install host SIGUSR1");
+    CHILD_REQUIRE(install_siginfo_handler(SIGSEGV, segv_exit_handler) == 0,
+                  "install host SIGSEGV");
+    default_cfg(&cfg);
+    w = g_api.load(&cfg);
+    CHILD_REQUIRE(w != NULL, "load default");
+    h = g_api.dlopen_fn(w, a->guest, RTLD_NOW);
+    CHILD_REQUIRE(h != NULL, "dlopen guest");
+    stub = g_api.dlsym_sig_fn(w, h, "guest_set_usr1_siginfo_null", "iFv");
+    CHILD_REQUIRE(stub != NULL, "dlsym guest_set_usr1_siginfo_null");
+    memcpy(&fn, &stub, sizeof(fn));
+    ret = fn();
+    CHILD_REQUIRE(ret == 0, "guest sigaction failed");
+
+    /* Host keeps the same Weft-written handler value (SA_SIGINFO+NULL) but
+     * changes flags and mask; unload must leave these host edits intact. */
+    memset(&host_sa, 0, sizeof(host_sa));
+    host_sa.sa_sigaction = NULL;
+    host_sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&host_sa.sa_mask);
+    sigaddset(&host_sa.sa_mask, SIGUSR2);
+    CHILD_REQUIRE(sigaction(SIGUSR1, &host_sa, NULL) == 0,
+                  "host re-install SIGUSR1");
+    CHILD_REQUIRE(sigaction(SIGUSR1, NULL, &cur) == 0,
+                  "query host-edited SIGUSR1");
+    CHILD_REQUIRE((cur.sa_flags & SA_SIGINFO) != 0 && cur.sa_sigaction == NULL &&
+                      (cur.sa_flags & SA_RESTART) != 0 &&
+                      sigismember(&cur.sa_mask, SIGUSR2) == 1,
+                  "host SIGUSR1 edit not visible before unload");
+
+    /* Same non-NULL handler pointer as the engine-installed one, but host
+     * changed flags/mask: old full-disposition mismatch must prevent restore. */
+    memset(&segv_cur, 0, sizeof(segv_cur));
+    CHILD_REQUIRE(sigaction(SIGSEGV, NULL, &segv_cur) == 0,
+                  "query engine SIGSEGV disposition");
+    CHILD_REQUIRE((segv_cur.sa_flags & SA_SIGINFO) != 0 &&
+                      segv_cur.sa_sigaction != NULL,
+                  "engine SIGSEGV handler not SA_SIGINFO");
+    segv_edited = segv_cur;
+    segv_edited.sa_flags &= ~SA_RESTART;
+    sigemptyset(&segv_edited.sa_mask);
+    sigaddset(&segv_edited.sa_mask, SIGUSR2);
+    CHILD_REQUIRE(sigaction(SIGSEGV, &segv_edited, NULL) == 0,
+                  "host edit engine SIGSEGV flags/mask");
+
+    CHILD_REQUIRE(g_api.dlclose_fn(w, h) == WEFT_OK, "dlclose guest");
+    CHILD_REQUIRE(g_api.unload(w) == WEFT_OK, "unload");
+    memset(&cur, 0, sizeof(cur));
+    CHILD_REQUIRE(sigaction(SIGUSR1, NULL, &cur) == 0,
+                  "query SIGUSR1 after unload");
+    CHILD_REQUIRE((cur.sa_flags & SA_SIGINFO) != 0 && cur.sa_sigaction == NULL &&
+                      (cur.sa_flags & SA_RESTART) != 0 &&
+                      sigismember(&cur.sa_mask, SIGUSR2) == 1,
+                  "unload overwrote host flags/mask change");
+    memset(&segv_after, 0, sizeof(segv_after));
+    CHILD_REQUIRE(sigaction(SIGSEGV, NULL, &segv_after) == 0,
+                  "query SIGSEGV after unload");
+    CHILD_REQUIRE((segv_after.sa_flags & SA_SIGINFO) != 0 &&
+                      segv_after.sa_sigaction == segv_cur.sa_sigaction &&
+                      (segv_after.sa_flags & SA_RESTART) == 0 &&
+                      sigismember(&segv_after.sa_mask, SIGUSR2) == 1,
+                  "unload overwrote host engine-handler flags/mask edit");
+    return 0;
+}
+
+static int child_host_dispatch_live_handler(void *arg)
+{
+    struct case_args *a = (struct case_args *)arg;
+    weft_config cfg;
+    weft_ctx *w;
+    void *h, *stub;
+    int (*prep_fn)(void);
+    void (*trap_fn)(void);
+    int ret;
+
+    CHILD_REQUIRE(install_basic_handler(SIGTRAP, trap_old_handler) == 0,
+                  "install old SIGTRAP handler");
+    default_cfg(&cfg);
+    cfg.host_dispatch_signal = 1;
+    cfg.dynarec = 0;
+    w = g_api.load(&cfg);
+    CHILD_REQUIRE(w != NULL, "load host_dispatch");
+    h = g_api.dlopen_fn(w, a->guest, RTLD_NOW);
+    CHILD_REQUIRE(h != NULL, "dlopen guest");
+    stub = g_api.dlsym_sig_fn(w, h, "guest_prepare_sigtrap_default", "iFv");
+    CHILD_REQUIRE(stub != NULL, "dlsym guest_prepare_sigtrap_default");
+    memcpy(&prep_fn, &stub, sizeof(prep_fn));
+    ret = prep_fn();
+    CHILD_REQUIRE(ret == 0, "guest SIGTRAP modify/restore failed");
+
+    CHILD_REQUIRE(install_basic_handler(SIGTRAP, trap_new_handler) == 0,
+                  "install new SIGTRAP handler");
+    stub = g_api.dlsym_sig_fn(w, h, "guest_exec_trap", "vFv");
+    CHILD_REQUIRE(stub != NULL, "dlsym guest_exec_trap");
+    memcpy(&trap_fn, &stub, sizeof(trap_fn));
+    trap_fn();
+    CHILD_REQUIRE(0, "guest_exec_trap returned without EmitSignal");
+    return 0;
+}
+
+static int child_guest_siginfo_handler_uc(void *arg)
+{
+    struct case_args *a = (struct case_args *)arg;
+    weft_config cfg;
+    weft_ctx *w;
+    void *h, *stub;
+    int (*fn)(void);
+
+    default_cfg(&cfg);
+    cfg.dynarec = 0; /* interpreter UD2 path builds guest ucontext */
+    w = g_api.load(&cfg);
+    CHILD_REQUIRE(w != NULL, "load default");
+    h = g_api.dlopen_fn(w, a->guest, RTLD_NOW);
+    CHILD_REQUIRE(h != NULL, "dlopen guest");
+    stub = g_api.dlsym_sig_fn(w, h, "guest_ud2_with_siginfo_handler", "iFv");
+    CHILD_REQUIRE(stub != NULL, "dlsym guest_ud2_with_siginfo_handler");
+    memcpy(&fn, &stub, sizeof(fn));
+    fn();
+    CHILD_REQUIRE(0, "guest_ud2_with_siginfo_handler returned without handler");
+    return 0;
+}
+
+static int child_emit_signal_default(void *arg)
+{
+    return child_emit_signal_common(arg, 0);
+}
+
+static int child_emit_signal_host_dispatch(void *arg)
+{
+    return child_emit_signal_common(arg, 1);
 }
 
 static int child_host_dispatch_mode(void *arg)
@@ -443,6 +897,55 @@ static int run_child_expect_result(int (*fn)(void *), void *arg,
     return WIFSIGNALED(status) && WTERMSIG(status) == expect_code ? 1 : 0;
 }
 
+static int run_child_expect_exit_diag(int (*fn)(void *), void *arg,
+                                      int expected_code, const char *label)
+{
+    pid_t pid;
+    int status = 0;
+    int rc;
+
+    fflush(stdout);
+    pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "FAIL %s: fork failed: %s\n", label,
+                strerror(errno));
+        return 0;
+    }
+    if (pid == 0) {
+        int r = fn(arg);
+        fflush(stdout);
+        _exit(r == 0 ? 0 : 1);
+    }
+    rc = wait_limited(pid, &status);
+    if (rc != 0) {
+        fprintf(stderr, "FAIL %s: child wait failed/timed out\n", label);
+        return 0;
+    }
+    if (WIFSIGNALED(status)) {
+        fprintf(stderr,
+                "FAIL %s: child killed by signal %d (%s), expected controlled "
+                "handler exit %d\n",
+                label, WTERMSIG(status), strsignal(WTERMSIG(status)),
+                expected_code);
+        return 0;
+    }
+    if (!WIFEXITED(status)) {
+        fprintf(stderr, "FAIL %s: child did not exit normally (status=0x%x)\n",
+                label, status);
+        return 0;
+    }
+    if (WEXITSTATUS(status) == expected_code)
+        return 1;
+    if (WEXITSTATUS(status) == 1) {
+        fprintf(stderr, "FAIL %s: child reported failure (exit 1)\n", label);
+        return 0;
+    }
+    fprintf(stderr,
+            "FAIL %s: child exit %d, expected controlled handler exit %d\n",
+            label, WEXITSTATUS(status), expected_code);
+    return 0;
+}
+
 static char *read_file(const char *path, size_t *out_len)
 {
     FILE *f = fopen(path, "rb");
@@ -516,6 +1019,399 @@ static void test_invalid_args(void)
     CHECK(weft_handle_signal(NULL, SIGSEGV, &si, NULL) == WEFT_SIGNAL_INVALID);
 }
 
+/* ------------------------------------------------------------------------- */
+/* Task 2.1 red contract (design D2): signal module uses centralized bridge  */
+/* ------------------------------------------------------------------------- */
+
+typedef weft_ctx *(*d2sig_load_fn)(const weft_config *);
+typedef int (*d2sig_unload_fn)(weft_ctx *);
+typedef int (*d2sig_handle_signal_fn)(weft_ctx *, int, siginfo_t *,
+                                      ucontext_t *);
+typedef const char *(*d2sig_dlerror_fn)(weft_ctx *);
+typedef int (*d2sig_counter_fn)(void);
+
+/*
+ * Scenario A: missing engine at weft_load fails, complete 13-symbol mock
+ * engine appears and retrying weft_load succeeds. After unlinking the engine
+ * file, the signal hook resolved at load time remains usable (no per-call
+ * dlopen / unified table).
+ */
+static int d2sig_child_signal_bridge_contract(const char *dir,
+                                              const char *engine_backup)
+{
+    char libpath[1200];
+    char engine_dest[1200];
+    void *lh;
+    d2sig_load_fn load_fn;
+    d2sig_unload_fn unload_fn;
+    d2sig_handle_signal_fn handle_fn;
+    d2sig_dlerror_fn dlerror_fn;
+    weft_ctx *w;
+    siginfo_t si;
+    ucontext_t uc;
+    int rc;
+
+    alarm(25);
+    snprintf(libpath, sizeof(libpath), "%s/libweft.so", dir);
+    snprintf(engine_dest, sizeof(engine_dest), "%s/libweft-engine.so", dir);
+    lh = dlopen(libpath, RTLD_NOW | RTLD_LOCAL);
+    if (lh == NULL) {
+        fprintf(stderr, "signal D2 child: dlopen %s failed: %s\n", libpath,
+                dlerror());
+        return 1;
+    }
+    load_fn = (d2sig_load_fn)dlsym(lh, "weft_load");
+    unload_fn = (d2sig_unload_fn)dlsym(lh, "weft_unload");
+    handle_fn = (d2sig_handle_signal_fn)dlsym(lh, "weft_handle_signal");
+    dlerror_fn = (d2sig_dlerror_fn)dlsym(lh, "weft_dlerror");
+    if (!load_fn || !unload_fn || !handle_fn || !dlerror_fn) {
+        fprintf(stderr, "signal D2 child: missing libweft API symbols\n");
+        return 2;
+    }
+    w = load_fn(NULL);
+    if (w != NULL) {
+        fprintf(stderr,
+                "signal D2 child: weft_load unexpectedly succeeded without "
+                "any engine library\n");
+        unload_fn(w);
+        return 3;
+    }
+    if (mock_copy_file(engine_backup, engine_dest) != 0) {
+        fprintf(stderr, "signal D2 child: cannot install full mock engine\n");
+        return 4;
+    }
+    w = load_fn(NULL);
+    if (w == NULL) {
+        fprintf(stderr,
+                "signal_forward D2 RED: weft_load did not retry after engine "
+                "library appeared: %s\n",
+                dlerror_fn(NULL) ? dlerror_fn(NULL) : "(no dlerror)");
+        return 10;
+    }
+    if (unlink(engine_dest) != 0) {
+        fprintf(stderr, "signal D2 child: cannot unlink engine: %s\n",
+                strerror(errno));
+        return 5;
+    }
+    memset(&si, 0, sizeof(si));
+    memset(&uc, 0, sizeof(uc));
+    si.si_signo = SIGSEGV;
+    rc = handle_fn(w, SIGSEGV, &si, &uc);
+    if (rc != WEFT_SIGNAL_HANDLED) {
+        const char *err = dlerror_fn(w);
+        fprintf(stderr,
+                "signal_forward D2 RED: signal hook was not preserved from "
+                "the unified load-time engine table after engine file "
+                "removal (rc=%d): %s\n",
+                rc, err ? err : "(no dlerror)");
+        unload_fn(w);
+        return 20;
+    }
+    if (unload_fn(w) != WEFT_OK) {
+        fprintf(stderr, "signal D2 child: weft_unload failed\n");
+        return 6;
+    }
+    dlclose(lh);
+    return 0;
+}
+
+/*
+ * Scenario B: partial engine missing weft_engine_call must be rejected by the
+ * full-table bridge at weft_load, and its weft_engine_handle_signal must not
+ * be invoked. Current implementation lets weft_load succeed with only
+ * init/cleanup/dlerror and then forward resolves/calls handle_signal.
+ */
+static int d2sig_child_incomplete_engine(const char *dir)
+{
+    char libpath[1200];
+    char engpath[1200];
+    void *lh;
+    void *eh;
+    d2sig_load_fn load_fn;
+    d2sig_unload_fn unload_fn;
+    d2sig_handle_signal_fn handle_fn;
+    d2sig_dlerror_fn dlerror_fn;
+    d2sig_counter_fn counter_fn = NULL;
+    weft_ctx *w;
+    siginfo_t si;
+    ucontext_t uc;
+    int rc;
+    int calls = -1;
+
+    alarm(25);
+    snprintf(libpath, sizeof(libpath), "%s/libweft.so", dir);
+    snprintf(engpath, sizeof(engpath), "%s/libweft-engine.so", dir);
+    lh = dlopen(libpath, RTLD_NOW | RTLD_LOCAL);
+    if (lh == NULL) {
+        fprintf(stderr, "signal incomplete child: dlopen %s failed: %s\n",
+                libpath, dlerror());
+        return 1;
+    }
+    load_fn = (d2sig_load_fn)dlsym(lh, "weft_load");
+    unload_fn = (d2sig_unload_fn)dlsym(lh, "weft_unload");
+    handle_fn = (d2sig_handle_signal_fn)dlsym(lh, "weft_handle_signal");
+    dlerror_fn = (d2sig_dlerror_fn)dlsym(lh, "weft_dlerror");
+    if (!load_fn || !unload_fn || !handle_fn || !dlerror_fn) {
+        fprintf(stderr,
+                "signal incomplete child: missing libweft API symbols\n");
+        return 2;
+    }
+
+    memset(&si, 0, sizeof(si));
+    memset(&uc, 0, sizeof(uc));
+    si.si_signo = SIGSEGV;
+    w = load_fn(NULL);
+    if (w != NULL) {
+        rc = handle_fn(w, SIGSEGV, &si, &uc);
+        fprintf(stderr,
+                "signal_forward D2 RED: incomplete mock engine missing "
+                "weft_engine_call was accepted at weft_load and "
+                "weft_handle_signal returned rc=%d instead of rejecting the "
+                "incomplete engine table\n", rc);
+        unload_fn(w);
+        return 30;
+    }
+
+    eh = dlopen(engpath, RTLD_NOW | RTLD_LOCAL);
+    if (eh != NULL) {
+        counter_fn =
+            (d2sig_counter_fn)dlsym(eh, "mock_engine_handle_signal_calls");
+        if (counter_fn != NULL)
+            calls = counter_fn();
+    }
+    if (calls > 0) {
+        fprintf(stderr,
+                "signal_forward D2 RED: mock weft_engine_handle_signal was "
+                "called %d time(s) despite incomplete engine table\n", calls);
+        if (eh)
+            dlclose(eh);
+        return 31;
+    }
+    {
+        const char *err = dlerror_fn(NULL);
+        if (err == NULL || err[0] == '\0') {
+            fprintf(stderr,
+                    "signal incomplete child: load failure had no diagnostic\n");
+            if (eh)
+                dlclose(eh);
+            return 32;
+        }
+    }
+    if (eh)
+        dlclose(eh);
+    dlclose(lh);
+    return 0;
+}
+
+static void test_d2_signal_engine_bridge_contract(void)
+{
+    char tmpdir[512];
+    char cache_dir[1200];
+    char incomplete_dir[1200];
+    char libweft_src[1024];
+    char engine_src[1200];
+    char engine_backup[1200];
+    char incomplete_so[1200];
+    char dest[1200];
+    const char *root = mock_repo_root();
+    pid_t pid;
+    int status;
+
+    if (!mock_make_tmpdir("weft_sig_d2", tmpdir, sizeof(tmpdir))) {
+        fprintf(stderr,
+                "signal D2 setup: cannot create temp dir under TMPDIR=%s\n",
+                getenv("TMPDIR") ? getenv("TMPDIR") : "(unset)");
+        CHECK(0);
+        return;
+    }
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", tmpdir);
+    snprintf(incomplete_dir, sizeof(incomplete_dir), "%s/incomplete", tmpdir);
+    if (mkdir(cache_dir, 0700) != 0 || mkdir(incomplete_dir, 0700) != 0) {
+        fprintf(stderr,
+                "signal D2 setup: mkdir failed under TMPDIR=%s: %s\n",
+                getenv("TMPDIR") ? getenv("TMPDIR") : "(unset)",
+                strerror(errno));
+        CHECK(0);
+        mock_remove_tree(tmpdir);
+        return;
+    }
+    if (!mock_find_build_file("libweft.so", libweft_src,
+                              sizeof(libweft_src))) {
+        fprintf(stderr, "signal D2 setup: libweft.so not found\n");
+        CHECK(0);
+        mock_remove_tree(tmpdir);
+        return;
+    }
+    snprintf(engine_src, sizeof(engine_src),
+             "%s/tests/fixtures/mock_engine/mock_engine.c", root);
+    snprintf(engine_backup, sizeof(engine_backup), "%s/full_engine.so", tmpdir);
+    snprintf(incomplete_so, sizeof(incomplete_so), "%s/incomplete_engine.so",
+             tmpdir);
+    if (mock_compile_shared(engine_src, engine_backup, "") != 0 ||
+        mock_compile_shared(engine_src, incomplete_so, "-DMOCK_OMIT_CALL") !=
+            0) {
+        fprintf(stderr,
+                "signal D2 setup: failed to compile mock engine fixtures\n");
+        CHECK(0);
+        mock_remove_tree(tmpdir);
+        return;
+    }
+    snprintf(dest, sizeof(dest), "%s/libweft.so", cache_dir);
+    if (mock_copy_file(libweft_src, dest) != 0) {
+        CHECK(0);
+        mock_remove_tree(tmpdir);
+        return;
+    }
+    snprintf(dest, sizeof(dest), "%s/libweft.so", incomplete_dir);
+    if (mock_copy_file(libweft_src, dest) != 0) {
+        CHECK(0);
+        mock_remove_tree(tmpdir);
+        return;
+    }
+    snprintf(dest, sizeof(dest), "%s/libweft-engine.so", incomplete_dir);
+    if (mock_copy_file(incomplete_so, dest) != 0) {
+        CHECK(0);
+        mock_remove_tree(tmpdir);
+        return;
+    }
+
+    fflush(NULL);
+    pid = fork();
+    if (pid == 0)
+        _exit(d2sig_child_signal_bridge_contract(cache_dir, engine_backup));
+    status = mock_wait_child(pid, 30000);
+    if (status == -2)
+        fprintf(stderr, "D2 signal bridge: child timed out\n");
+    else if (status >= 0 && WIFSIGNALED(status))
+        fprintf(stderr, "D2 signal bridge: child died by signal %d\n",
+                WTERMSIG(status));
+    CHECK(mock_status_ok(status));
+
+    fflush(NULL);
+    pid = fork();
+    if (pid == 0)
+        _exit(d2sig_child_incomplete_engine(incomplete_dir));
+    status = mock_wait_child(pid, 30000);
+    if (status == -2)
+        fprintf(stderr, "D2 signal incomplete: child timed out\n");
+    else if (status >= 0 && WIFSIGNALED(status))
+        fprintf(stderr, "D2 signal incomplete: child died by signal %d\n",
+                WTERMSIG(status));
+    CHECK(mock_status_ok(status));
+
+    mock_remove_tree(tmpdir);
+}
+
+/* ------------------------------------------------------------------ */
+/* Task 6.3 red contracts: signal fast-path async safety and          */
+/* pre-resolution/failure caching.                                    */
+/* ------------------------------------------------------------------ */
+
+static int child_resolve_failure_retry(void *arg)
+{
+    int r1, r2, c1, c2;
+
+    (void)arg;
+    g_test_engine_dlopen_calls = 0;
+    g_test_fail_engine_dlopen = 1;
+    r1 = weft_signal_forward_resolve();
+    c1 = __atomic_load_n(&g_test_engine_dlopen_calls, __ATOMIC_RELAXED);
+    r2 = weft_signal_forward_resolve();
+    c2 = __atomic_load_n(&g_test_engine_dlopen_calls, __ATOMIC_RELAXED);
+    g_test_fail_engine_dlopen = 0;
+
+    if (r1 != 0 || r2 != 0) {
+        fprintf(stderr,
+                "signal.resolve_failure_retry setup: resolve unexpectedly "
+                "returned %d/%d with no engine available\n", r1, r2);
+        return 1;
+    }
+    if (c1 <= 0) {
+        fprintf(stderr,
+                "signal.resolve_failure_retry setup: engine dlopen was not "
+                "attempted on the first resolve (c1=%d)\n", c1);
+        return 1;
+    }
+    if (c2 != c1) {
+        fprintf(stderr,
+                "RED signal.resolve_failure_retry: failed engine resolution "
+                "was retried on every call (dlopen attempts first=%d, "
+                "after second=%d)\n", c1, c2);
+        return 1;
+    }
+    return 0;
+}
+
+static int child_error_path_async_safety(void *arg)
+{
+    char warm[8];
+    siginfo_t si;
+    ucontext_t uc;
+    int rc, vsnprintf_calls, dlopen_calls;
+
+    (void)arg;
+    /* Resolve the real vsnprintf once before enabling the probe so lazy
+     * dynamic symbol resolution is not attributed to Weft. */
+    (void)test_call_vsnprintf(warm, sizeof(warm), "%d", 1);
+    memset(&si, 0, sizeof(si));
+    memset(&uc, 0, sizeof(uc));
+    si.si_signo = SIGSEGV;
+
+    g_test_engine_dlopen_calls = 0;
+    g_test_fail_engine_dlopen = 1;
+    g_test_vsnprintf_calls = 0;
+    g_test_track_vsnprintf = 1;
+    rc = weft_handle_signal(NULL, SIGSEGV, &si, &uc);
+    g_test_track_vsnprintf = 0;
+    vsnprintf_calls =
+        __atomic_load_n(&g_test_vsnprintf_calls, __ATOMIC_RELAXED);
+    dlopen_calls =
+        __atomic_load_n(&g_test_engine_dlopen_calls, __ATOMIC_RELAXED);
+    g_test_fail_engine_dlopen = 0;
+
+    if (rc != WEFT_SIGNAL_INVALID) {
+        fprintf(stderr,
+                "signal.error_path_async_safety setup: invalid call returned "
+                "%d (expected WEFT_SIGNAL_INVALID)\n", rc);
+        return 1;
+    }
+    if (dlopen_calls != 0) {
+        fprintf(stderr,
+                "RED signal.error_path_async_safety: invalid-argument signal "
+                "path attempted %d engine dlopen call(s)\n", dlopen_calls);
+        return 1;
+    }
+    if (vsnprintf_calls != 0) {
+        fprintf(stderr,
+                "RED signal.error_path_async_safety: invalid-argument signal "
+                "path called non-async-signal-safe vsnprintf %d time(s)\n",
+                vsnprintf_calls);
+        return 1;
+    }
+    return 0;
+}
+
+static void test_signal_fastpath_contract_63(void)
+{
+    int ok;
+
+    ok = run_child_expect_result(child_resolve_failure_retry, NULL, 0, 0);
+    if (!ok) {
+        fprintf(stderr,
+                "FAIL signal.resolve_failure_retry: red test failed (see "
+                "child diagnostic above)\n");
+    }
+    CHECK(ok == 1);
+
+    ok = run_child_expect_result(child_error_path_async_safety, NULL, 0, 0);
+    if (!ok) {
+        fprintf(stderr,
+                "FAIL signal.error_path_async_safety: red test failed (see "
+                "child diagnostic above)\n");
+    }
+    CHECK(ok == 1);
+}
+
 int main(void)
 {
     char tmp_template[] = "/tmp/weft-signal-unit.XXXXXX";
@@ -524,8 +1420,11 @@ int main(void)
     char cmd[2048];
     struct case_args args;
     int executable = 1;
+    char skip_reason[512];
 
     test_invalid_args();
+    test_signal_fastpath_contract_63();
+    test_d2_signal_engine_bridge_contract();
 
     if (!load_api()) {
         fprintf(stderr, "FAIL: cannot load libweft.so/A PI from build dir\n");
@@ -536,19 +1435,34 @@ int main(void)
         fprintf(stderr, "FAIL: mkdtemp: %s\n", strerror(errno));
         return 1;
     }
+    if (!test_engine_available(skip_reason, sizeof(skip_reason))) {
+        printf("[SKIP] signal.forward: %s\n", skip_reason);
+        g_skipped++;
+        executable = 0;
+    } else if (!test_zig_available()) {
+        printf("[SKIP] signal.forward: zig not available (set "
+               "WEFT_FORCE_NO_ZIG to force)\n");
+        g_skipped++;
+        executable = 0;
+    }
     snprintf(guest_src, sizeof(guest_src), "%s/guest_signal.c", tmpdir);
     snprintf(guest_so, sizeof(guest_so), "%s/guest_signal.so", tmpdir);
     snprintf(log_path, sizeof(log_path), "%s/crash.log", tmpdir);
     snprintf(raw_path, sizeof(raw_path), "%s/raw.txt", tmpdir);
+    if (executable) {
     {
         FILE *f = fopen(guest_src, "w");
         if (!f) {
             fprintf(stderr, "FAIL: cannot create guest source\n");
             return 1;
         }
-        fputs("#include <signal.h>\n"
+        fputs("#define _GNU_SOURCE\n"
+              "#include <errno.h>\n"
+              "#include <signal.h>\n"
               "#include <stdint.h>\n"
               "#include <string.h>\n"
+              "#include <ucontext.h>\n"
+              "#include <unistd.h>\n"
               "volatile uintptr_t guest_crash_target = 0x1000;\n"
               "__attribute__((noinline, visibility(\"default\")))\n"
               "void guest_crash_invalid_access(void) {\n"
@@ -563,6 +1477,89 @@ int main(void)
               "    sa.sa_handler = guest_segv_dummy;\n"
               "    sigemptyset(&sa.sa_mask);\n"
               "    return sigaction(SIGSEGV, &sa, 0);\n"
+              "}\n"
+              "static void guest_usr1_leave_dummy(int sig) { (void)sig; }\n"
+              "__attribute__((noinline, visibility(\"default\")))\n"
+              "int guest_install_usr1_leave_handler(void) {\n"
+              "    struct sigaction sa;\n"
+              "    memset(&sa, 0, sizeof(sa));\n"
+              "    sa.sa_handler = guest_usr1_leave_dummy;\n"
+              "    sigemptyset(&sa.sa_mask);\n"
+              "    return sigaction(SIGUSR1, &sa, 0);\n"
+              "}\n"
+              "volatile unsigned long guest_ud2_rsp;\n"
+              "__attribute__((noinline, visibility(\"default\")))\n"
+              "void guest_exec_ud2(void) {\n"
+              "    unsigned long sp;\n"
+              "    __asm__ __volatile__(\"mov %%rsp, %0\" : \"=r\"(sp));\n"
+              "    guest_ud2_rsp = sp;\n"
+              "    __asm__ __volatile__(\"movabs $0x1122334455667788, %%rax\\n\\tud2\"\n"
+              "                         ::: \"rax\", \"memory\");\n"
+              "}\n"
+              "__attribute__((noinline, visibility(\"default\")))\n"
+              "int guest_set_usr1_siginfo_null(void) {\n"
+              "    struct sigaction sa;\n"
+              "    memset(&sa, 0, sizeof(sa));\n"
+              "    sa.sa_sigaction = NULL;\n"
+              "    sa.sa_flags = SA_SIGINFO;\n"
+              "    sigemptyset(&sa.sa_mask);\n"
+              "    if (sigaction(SIGUSR1, &sa, NULL) != 0)\n"
+              "        return -errno;\n"
+              "    return 0;\n"
+              "}\n"
+              "static void guest_trap_dummy(int sig) { (void)sig; }\n"
+              "__attribute__((noinline, visibility(\"default\")))\n"
+              "int guest_prepare_sigtrap_default(void) {\n"
+              "    struct sigaction sa;\n"
+              "    struct sigaction def;\n"
+              "    memset(&sa, 0, sizeof(sa));\n"
+              "    sa.sa_handler = guest_trap_dummy;\n"
+              "    sigemptyset(&sa.sa_mask);\n"
+              "    if (sigaction(SIGTRAP, &sa, NULL) != 0)\n"
+              "        return -errno;\n"
+              "    memset(&def, 0, sizeof(def));\n"
+              "    def.sa_handler = SIG_DFL;\n"
+              "    sigemptyset(&def.sa_mask);\n"
+              "    if (sigaction(SIGTRAP, &def, NULL) != 0)\n"
+              "        return -errno;\n"
+              "    return 0;\n"
+              "}\n"
+              "__attribute__((noinline, visibility(\"default\")))\n"
+              "void guest_exec_trap(void) {\n"
+              "    __asm__ __volatile__(\"int $3\");\n"
+              "}\n"
+              "static void guest_siginfo_ill_handler(int sig, siginfo_t *info, void *uctx) {\n"
+              "    ucontext_t *uc;\n"
+              "    unsigned long pc;\n"
+              "    unsigned long sp;\n"
+              "    unsigned long lo;\n"
+              "    if (sig != SIGILL || info == NULL || uctx == NULL)\n"
+              "        _exit(78);\n"
+              "    uc = (ucontext_t *)uctx;\n"
+              "#if defined(__x86_64__)\n"
+              "    pc = (unsigned long)uc->uc_mcontext.gregs[REG_RIP];\n"
+              "    sp = (unsigned long)uc->uc_mcontext.gregs[REG_RSP];\n"
+              "#else\n"
+              "    pc = 0;\n"
+              "    sp = 0;\n"
+              "#endif\n"
+              "    lo = (unsigned long)(uintptr_t)&guest_exec_ud2;\n"
+              "    if (pc >= lo && pc < lo + 64 && sp != 0 &&\n"
+              "        sp == (unsigned long)guest_ud2_rsp)\n"
+              "        _exit(77);\n"
+              "    _exit(79);\n"
+              "}\n"
+              "__attribute__((noinline, visibility(\"default\")))\n"
+              "int guest_ud2_with_siginfo_handler(void) {\n"
+              "    struct sigaction sa;\n"
+              "    memset(&sa, 0, sizeof(sa));\n"
+              "    sa.sa_sigaction = guest_siginfo_ill_handler;\n"
+              "    sa.sa_flags = SA_SIGINFO;\n"
+              "    sigemptyset(&sa.sa_mask);\n"
+              "    if (sigaction(SIGILL, &sa, NULL) != 0)\n"
+              "        return -errno;\n"
+              "    guest_exec_ud2();\n"
+              "    return 0;\n"
               "}\n", f);
         fclose(f);
     }
@@ -570,8 +1567,10 @@ int main(void)
              "zig cc -target x86_64-linux-gnu -shared -fPIC -O2 -o '%s' '%s' 2>/dev/null",
              guest_so, guest_src);
     if (system(cmd) != 0) {
-        fprintf(stderr, "SKIP: zig cc unavailable for signal integration tests\n");
+        fprintf(stderr, "FAIL signal.forward: zig cc failed for signal integration fixture\n");
+        g_fail++;
         executable = 0;
+    }
     }
 
     if (executable) {
@@ -582,6 +1581,15 @@ int main(void)
         CHECK(run_child_expect_result(child_preserve_and_restore, &args, 0, 0) == 1);
         CHECK(run_child_expect_result(child_conditional_restore, &args, 0, 0) == 1);
         CHECK(run_child_expect_result(child_restore_after_guest_sync_handler, &args, 0, 0) == 1);
+        CHECK(run_child_expect_result(child_guest_async_handler_restored, &args, 0, 0) == 1);
+        CHECK(run_child_expect_result(child_guest_siginfo_null_restored, &args, 0, 0) == 1);
+        CHECK(run_child_expect_result(child_host_flags_mask_preserved, &args, 0, 0) == 1);
+        CHECK(run_child_expect_result(child_guest_siginfo_handler_uc, &args, 1, 77) == 1);
+        CHECK(run_child_expect_result(child_host_dispatch_live_handler, &args, 1, 73) == 1);
+        CHECK(run_child_expect_exit_diag(child_emit_signal_default, &args, 60,
+                                         "signal_forward.emit_signal_siginfo_uc_default") == 1);
+        CHECK(run_child_expect_exit_diag(child_emit_signal_host_dispatch, &args, 60,
+                                         "signal_forward.emit_signal_siginfo_uc_host_dispatch") == 1);
         CHECK(run_child_expect_result(child_host_dispatch_mode, &args, 1, 45) == 1);
         CHECK(run_child_expect_result(child_host_chain_host_fault, &args, 1, 48) == 1);
         CHECK(run_child_expect_result(child_host_chain_guest_crash, &args, 1, 42) == 1);
@@ -619,6 +1627,9 @@ int main(void)
         (void)system(rm_cmd);
     }
 
-    printf("signal forward tests: %d passed, %d failed\n", g_pass, g_fail);
-    return g_fail == 0 ? 0 : 1;
+    printf("signal forward tests: %d passed, %d failed, %d skipped\n", g_pass,
+           g_fail, g_skipped);
+    if (g_fail != 0)
+        return 1;
+    return g_skipped > 0 ? WEFT_TEST_SKIP_RETURN_CODE : 0;
 }

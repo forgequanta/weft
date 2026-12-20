@@ -64,7 +64,7 @@ if [ "${WEFT_NO_FORK:-0}" = "1" ]; then
 fi
 
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/weft-deps-check.XXXXXX")" || {
-    echo "[FAIL] deps_check.setup: mktemp failed"
+    echo "[FAIL] deps_check.setup: mktemp failed under ${TMPDIR:-/tmp}" >&2
     exit 1
 }
 cleanup() {

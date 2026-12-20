@@ -10,14 +10,25 @@
  *    GPR/stack overflow with include_terminator 0/1, error paths
  *  - integration with the 4.2 dispatcher entry points (token dispatch,
  *    return value writeback, unregister safety, reentrancy/concurrency)
+ *  - task 4.9 red contracts: libffi CIF rebuild baseline and host va_list
+ *    over-read guard-page probe (with platform layout assertions)
  */
+#define _GNU_SOURCE 1
+#include <dlfcn.h>
+#include <errno.h>
+#include <ffi.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "bridge/vaargs.h"
 #include "bridge/weft_bridge.h"
@@ -30,6 +41,170 @@
 
 static int g_pass = 0;
 static int g_fail = 0;
+
+#if defined(__loongarch__) || defined(__loongarch64)
+_Static_assert(sizeof(va_list) == 8,
+               "LoongArch64 host va_list must be pointer-sized");
+_Static_assert(_Alignof(va_list) == 8,
+               "LoongArch64 host va_list alignment must be 8");
+#endif
+
+/* ---- task 4.9: libffi CIF rebuild counter ---- */
+static _Atomic int g_ffi_prep_fixed_calls;
+static _Atomic int g_ffi_prep_var_calls;
+static _Atomic int g_ffi_prep_track;
+static pthread_once_t g_ffi_real_once = PTHREAD_ONCE_INIT;
+static ffi_status (*g_real_ffi_prep_cif)(ffi_cif *, ffi_abi, unsigned int,
+                                         ffi_type *, ffi_type **);
+static ffi_status (*g_real_ffi_prep_cif_var)(ffi_cif *, ffi_abi, unsigned int,
+                                             unsigned int, ffi_type *,
+                                             ffi_type **);
+
+static void resolve_real_ffi_prep(void)
+{
+    g_real_ffi_prep_cif =
+        (ffi_status (*)(ffi_cif *, ffi_abi, unsigned int, ffi_type *,
+                        ffi_type **))dlsym(RTLD_NEXT, "ffi_prep_cif");
+    g_real_ffi_prep_cif_var =
+        (ffi_status (*)(ffi_cif *, ffi_abi, unsigned int, unsigned int,
+                        ffi_type *, ffi_type **))dlsym(RTLD_NEXT,
+                                                       "ffi_prep_cif_var");
+}
+
+ffi_status ffi_prep_cif(ffi_cif *cif, ffi_abi abi, unsigned int nargs,
+                        ffi_type *rtype, ffi_type **atypes)
+{
+    pthread_once(&g_ffi_real_once, resolve_real_ffi_prep);
+    if (atomic_load_explicit(&g_ffi_prep_track, memory_order_relaxed))
+        atomic_fetch_add_explicit(&g_ffi_prep_fixed_calls, 1,
+                                  memory_order_relaxed);
+    if (g_real_ffi_prep_cif == NULL)
+        return FFI_BAD_ABI;
+    return g_real_ffi_prep_cif(cif, abi, nargs, rtype, atypes);
+}
+
+ffi_status ffi_prep_cif_var(ffi_cif *cif, ffi_abi abi,
+                            unsigned int nfixedargs, unsigned int ntotalargs,
+                            ffi_type *rtype, ffi_type **atypes)
+{
+    pthread_once(&g_ffi_real_once, resolve_real_ffi_prep);
+    if (atomic_load_explicit(&g_ffi_prep_track, memory_order_relaxed))
+        atomic_fetch_add_explicit(&g_ffi_prep_var_calls, 1,
+                                  memory_order_relaxed);
+    if (g_real_ffi_prep_cif_var == NULL)
+        return FFI_BAD_ABI;
+    return g_real_ffi_prep_cif_var(cif, abi, nfixedargs, ntotalargs, rtype,
+                                   atypes);
+}
+
+/* ---- task 4.9: host va_list guard-page allocator interposer ---- */
+extern void *__libc_calloc(size_t nmemb, size_t size);
+extern void __libc_free(void *ptr);
+
+typedef struct va_guard_rec {
+    void *ptr;
+    void *base;
+    size_t map_len;
+    size_t size;
+} va_guard_rec;
+
+#define VA_GUARD_MAX 64
+static va_guard_rec g_va_guards[VA_GUARD_MAX];
+static int g_va_guard_enabled;
+static int g_va_guard_hits;
+static int *g_va_guard_shared_hits;
+static size_t g_va_guard_page;
+
+static void va_guard_forget(void *ptr)
+{
+    int i;
+    for (i = 0; i < VA_GUARD_MAX; i++) {
+        if (g_va_guards[i].ptr == ptr) {
+            if (g_va_guards[i].base != NULL &&
+                g_va_guards[i].map_len != 0)
+                munmap(g_va_guards[i].base, g_va_guards[i].map_len);
+            g_va_guards[i].ptr = NULL;
+            g_va_guards[i].base = NULL;
+            g_va_guards[i].map_len = 0;
+            g_va_guards[i].size = 0;
+            return;
+        }
+    }
+}
+
+void *calloc(size_t nmemb, size_t size)
+{
+    size_t total = 0;
+    int i;
+
+    /* Intercept small 8-byte-multiple allocations while guard tracking is on
+     * so build_host_va_list's allocation (declared slots + sentinel slot) is
+     * placed directly before a PROT_NONE guard page. Other small allocations
+     * may also be intercepted, so the host probe associates its va_list
+     * pointer with the exact intercepted record/size before trusting it. */
+    if (g_va_guard_enabled &&
+        !__builtin_mul_overflow(nmemb, size, &total) && total > 0 &&
+        total <= 128u && (total % 8u) == 0u) {
+        void *base;
+        void *ptr;
+        size_t page = g_va_guard_page;
+        if (page == 0) {
+            long ps = sysconf(_SC_PAGESIZE);
+            page = ps > 0 ? (size_t)ps : 4096u;
+            g_va_guard_page = page;
+        }
+        base = mmap(NULL, page * 2u, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (base != MAP_FAILED) {
+            if (mprotect((char *)base + page, page, PROT_NONE) == 0) {
+                ptr = (char *)base + page - total;
+                for (i = 0; i < VA_GUARD_MAX; i++) {
+                    if (g_va_guards[i].ptr == NULL) {
+                        g_va_guards[i].ptr = ptr;
+                        g_va_guards[i].base = base;
+                        g_va_guards[i].map_len = page * 2u;
+                        g_va_guards[i].size = total;
+                        g_va_guard_hits++;
+                        if (g_va_guard_shared_hits != NULL)
+                            __atomic_fetch_add(g_va_guard_shared_hits, 1,
+                                               __ATOMIC_RELAXED);
+                        return ptr;
+                    }
+                }
+            }
+            munmap(base, page * 2u);
+        }
+    }
+    return __libc_calloc(nmemb, size);
+}
+
+static int va_guard_match_ptr(const void *ptr, size_t *size_out)
+{
+    int i;
+
+    for (i = 0; i < VA_GUARD_MAX; i++) {
+        if (g_va_guards[i].ptr == ptr) {
+            if (size_out != NULL)
+                *size_out = g_va_guards[i].size;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void free(void *ptr)
+{
+    int i;
+    if (ptr != NULL) {
+        for (i = 0; i < VA_GUARD_MAX; i++) {
+            if (g_va_guards[i].ptr == ptr) {
+                va_guard_forget(ptr);
+                return;
+            }
+        }
+    }
+    __libc_free(ptr);
+}
 
 #define CHECK(cond)                                                        \
     do {                                                                   \
@@ -172,6 +347,33 @@ static int build_va_call(test_call *tc, const char *fixed_sig_str,
     return WEFT_OK;
 }
 
+static int build_fixed_call(test_call *tc, const char *sig_str,
+                            const weft_abi_value *args, size_t arg_count)
+{
+    weft_sig_parsed *sig = NULL;
+    char err[256];
+    int rc;
+
+    err[0] = '\0';
+    rc = weft_sig_parse(sig_str, &sig, err, sizeof(err));
+    if (rc != WEFT_OK) {
+        fprintf(stderr, "parse \"%s\" failed: %s\n", sig_str, err);
+        return rc;
+    }
+    memset(tc, 0, sizeof(*tc));
+    tc->packed.stack = tc->stack_mem + 16;
+    tc->packed.stack_size = sizeof(tc->stack_mem) - 16;
+    rc = weft_x64_pack_call(sig, args, NULL, 0, &tc->packed, err,
+                            sizeof(err));
+    weft_sig_free(sig);
+    if (rc != WEFT_OK) {
+        fprintf(stderr, "x64_pack_call \"%s\" failed: %s\n", sig_str, err);
+        return rc;
+    }
+    bridge_from_packed(tc);
+    return WEFT_OK;
+}
+
 static int dispatch_call(weft_registry *reg, uint32_t token, test_call *tc,
                          weft_bridge_frame *out, char *errbuf, size_t errlen)
 {
@@ -203,6 +405,14 @@ static int host_unused(void)
 {
     g_host_unused_calls++;
     return -1;
+}
+
+static int g_host_fixed3_calls;
+
+static int host_fixed3(int a, int b, int c)
+{
+    g_host_fixed3_calls++;
+    return a + b * 10 + c * 100;
 }
 
 static int host_va3(int f1, int f2, int v1, int v2, int v3)
@@ -273,6 +483,63 @@ static int host_va_tagged(const char *tag, va_list ap)
     if (tag == NULL)
         return -1;
     return (int)strlen(tag) * 100 + a * 10 + b;
+}
+
+/* Task 4.9/4.11 probe: deliberately reads one va_arg beyond the declared
+ * runtime signature count. build_host_va_list allocates n declared slots plus
+ * one sentinel slot directly before the guard page, so the extra int read
+ * consumes the sentinel instead of out-of-bounds memory. The probe records the
+ * exact guard allocation matched to its va_list pointer and the raw sentinel
+ * slot bytes so the test cannot pass on unrelated guarded allocations. */
+static int g_host_overread_calls;
+static int g_host_overread_declared;
+static int g_host_overread_extra;
+static uint64_t g_host_overread_sentinel_raw;
+static int g_host_overread_guard_match;
+static size_t g_host_overread_guard_size;
+
+static int host_va_overread(const char *tag, va_list ap)
+{
+    int a;
+    int b;
+
+    g_host_overread_sentinel_raw = 0;
+    g_host_overread_guard_match = 0;
+    g_host_overread_guard_size = 0;
+#if defined(__loongarch__) || defined(__loongarch64)
+    if (g_va_guard_enabled) {
+        const unsigned char *slots = (const unsigned char *)(uintptr_t)ap;
+        size_t gsize = 0;
+        if (va_guard_match_ptr(slots, &gsize)) {
+            g_host_overread_guard_match = 1;
+            g_host_overread_guard_size = gsize;
+            if (gsize >= 16u)
+                memcpy(&g_host_overread_sentinel_raw, slots + 8u, 8u);
+        }
+    }
+#endif
+    a = va_arg(ap, int);
+    b = va_arg(ap, int);
+    g_host_overread_calls++;
+    g_host_overread_declared = a;
+    g_host_overread_extra = b;
+    if (tag == NULL)
+        return -1;
+    return a;
+}
+
+static int expected_va_list_sentinel_int(void)
+{
+    unsigned char b[8];
+    uint32_t u = 0;
+    uint64_t v = WEFT_HOST_VA_LIST_SENTINEL;
+    int i;
+
+    for (i = 0; i < 8; i++)
+        b[i] = (unsigned char)((v >> (8u * i)) & 0xFFu);
+    for (i = 0; i < 4; i++)
+        u |= ((uint32_t)b[i]) << (8u * i);
+    return (int)u;
 }
 
 static int host_policy_inc1(int tag, ...)
@@ -389,6 +656,16 @@ static void cb_tag(void *ctx, char *out_sig)
     if (ctx != NULL && strcmp((const char *)ctx, "TAG") == 0) {
         g_cb_fmt_ok = 1;
         strcpy(out_sig, "iFii");
+    } else {
+        out_sig[0] = '\0';
+    }
+}
+
+static void cb_overread(void *ctx, char *out_sig)
+{
+    g_sig_calls++;
+    if (ctx != NULL && strcmp((const char *)ctx, "OVR") == 0) {
+        strcpy(out_sig, "iFi");
     } else {
         out_sig[0] = '\0';
     }
@@ -874,6 +1151,8 @@ static void test_vaargs_policy(void)
                                             WEFT_REG_KIND_FUNC, &inc1_ent),
                  WEFT_OK);
         inc1_token = atomic_load(&inc1_ent->token);
+        weft_registry_entry_release(inc1_ent);
+        inc1_ent = NULL;
         fargs[0] = val_int(77);
         CHECK_RC(build_va_call(&tc, "iFiV", fargs, no_null_types, no_null_vals,
                                10, NULL, 0),
@@ -906,27 +1185,43 @@ static void test_vaargs_policy(void)
                  WEFT_VAARGS_NONE, 'p', 0, NULL),
              WEFT_ERR_INVALID);
 
-    /* Syntactically valid but unsupported policy type 'i': the 4.1 registry
-     * accepts it, and 4.4 dispatch rejects it before calling host. */
+    /* Task 3.2 red contract (LIF-20): NULL_TERMINATED only supports 'p'.
+     * Unsupported element types must be rejected at registration time and
+     * must not publish a registry entry or a bridge. */
     {
         const weft_reg_entry *bad = NULL;
-        uint32_t bad_token;
-        CHECK_RC(weft_hostfunc_register_with_vaargs_policy(
-                     reg, (const void *)&host_unused, "pol_bad_type_i", "iFiV",
-                     WEFT_VAARGS_NULL_TERMINATED, 'i', 1, &bad),
-                 WEFT_OK);
-        bad_token = atomic_load(&bad->token);
-        fargs[0] = val_int(10);
-        ptypes[0] = mk_type(WEFT_SIG_PTR);
-        pvals[0] = val_int(0);
-        CHECK_RC(build_va_call(&tc, "iFiV", fargs, ptypes, pvals, 1, NULL, 0),
-                 WEFT_OK);
-        g_host_unused_calls = 0;
-        err[0] = '\0';
-        CHECK_RC(dispatch_call(reg, bad_token, &tc, &out, err, sizeof(err)),
-                 WEFT_ERR_UNSUPPORTED);
-        CHECK(err[0] != '\0');
-        CHECK(g_host_unused_calls == 0);
+        int rc = weft_hostfunc_register_with_vaargs_policy(
+            reg, (const void *)&host_unused, "pol_bad_type_i", "iFiV",
+            WEFT_VAARGS_NULL_TERMINATED, 'i', 1, &bad);
+        CHECK(rc == WEFT_ERR_UNSUPPORTED || rc == WEFT_ERR_INVALID);
+        CHECK(bad == NULL);
+        if (rc == WEFT_OK)
+            fprintf(stderr,
+                    "RED 3.2 LIF-20: registry/API accepted "
+                    "NULL_TERMINATED vaargs_type='i' at registration\n");
+        CHECK(weft_registry_find_by_name(reg, "pol_bad_type_i",
+                                         WEFT_REG_KIND_ANY, &bad) ==
+              WEFT_ERR_NOT_FOUND);
+        CHECK(weft_registry_find_by_name_ex(reg, "pol_bad_type_i",
+                                            WEFT_REG_KIND_ANY, 1, &bad) ==
+              WEFT_ERR_NOT_FOUND);
+        CHECK(weft_registry_find_by_entry(reg, (const void *)&host_unused,
+                                          "iFiV", &bad) == WEFT_ERR_NOT_FOUND);
+        {
+            weft_reg_entry *direct = NULL;
+            rc = weft_registry_register_func_with_vaargs_policy(
+                reg, (const void *)&host_unused, "pol_bad_type_i_direct",
+                "iFiV", WEFT_VAARGS_NULL_TERMINATED, 'i', 1, &direct);
+            CHECK(rc == WEFT_ERR_UNSUPPORTED || rc == WEFT_ERR_INVALID);
+            CHECK(direct == NULL);
+            CHECK(weft_registry_find_by_name(reg,
+                                             "pol_bad_type_i_direct",
+                                             WEFT_REG_KIND_ANY, &bad) ==
+                  WEFT_ERR_NOT_FOUND);
+            CHECK(weft_registry_find_by_name_ex(
+                      reg, "pol_bad_type_i_direct", WEFT_REG_KIND_ANY, 1,
+                      &bad) == WEFT_ERR_NOT_FOUND);
+        }
     }
 
     weft_registry_destroy(reg);
@@ -1072,6 +1367,58 @@ static void *va_thread_worker(void *p)
     return NULL;
 }
 
+/* Task 3.2 red contract (ABI-08): the legacy direct bridge path must reject a
+ * runtime signature callback that returns a trailing 'V' instead of silently
+ * truncating the argument list via weft_sig_parse(). */
+static void test_runtime_signature_tail_v_rejected_direct(void)
+{
+    weft_registry *reg = NULL;
+    const weft_reg_entry *ent = NULL;
+    const weft_sig_parsed *parsed;
+    test_call tc;
+    weft_bridge_frame out;
+    char err[256];
+    weft_abi_value fargs[2];
+    weft_sig_type vtypes[2];
+    weft_abi_value vvals[2];
+    int rc;
+
+    CHECK_RC(weft_registry_create(&reg), WEFT_OK);
+    if (reg == NULL)
+        return;
+    CHECK_RC(weft_hostfunc_register_with_callback(
+                 reg, (const void *)&host_va3, "va_tail_v_direct", "iFiiV",
+                 (const void *)&cb_bad_v, "vFpp", &ent),
+             WEFT_OK);
+    if (ent == NULL || ent->parsed == NULL) {
+        weft_registry_destroy(reg);
+        return;
+    }
+    parsed = ent->parsed;
+    g_host_va3_calls = 0;
+    g_sig_calls = 0;
+    fargs[0] = val_int(1);
+    fargs[1] = val_int(2);
+    vtypes[0] = mk_type(WEFT_SIG_I32);
+    vtypes[1] = mk_type(WEFT_SIG_I32);
+    vvals[0] = val_int(3);
+    vvals[1] = val_int(4);
+    CHECK_RC(build_va_call(&tc, "iFiiV", fargs, vtypes, vvals, 2, NULL, 0),
+             WEFT_OK);
+    memset(&out, 0, sizeof(out));
+    err[0] = '\0';
+    rc = weft_bridge_call_direct((const void *)&host_va3, parsed, ent,
+                                 &tc.frame, &out, err, sizeof(err));
+    CHECK(rc != WEFT_OK);
+    if (rc == WEFT_OK)
+        fprintf(stderr,
+                "RED 3.2 ABI-08: direct bridge accepted runtime signature "
+                "\"iFiiV\" with trailing V (host calls=%d)\n",
+                g_host_va3_calls);
+    CHECK(g_host_va3_calls == 0);
+    weft_registry_destroy(reg);
+}
+
 static void test_concurrency(void)
 {
     weft_registry *reg = NULL;
@@ -1110,13 +1457,360 @@ static void test_concurrency(void)
     weft_registry_destroy(reg);
 }
 
+/* ---- 6. task 4.9: CIF rebuild baseline ---- */
+
+static void test_cif_cache_baseline(void)
+{
+    weft_registry *reg = NULL;
+    const weft_reg_entry *ent = NULL;
+    test_call tc;
+    weft_bridge_frame out;
+    char err[256];
+    uint32_t token;
+    weft_abi_value args[3];
+    weft_abi_value fargs[2];
+    weft_sig_type vtypes[3];
+    weft_abi_value vvals[3];
+    weft_va_list_builder b;
+    weft_sig_parsed *builder_fixed = NULL;
+    weft_sig_type ptypes[2];
+    weft_abi_value pvals[2];
+    int i;
+    int fixed_delta;
+    int var_delta;
+
+    CHECK_RC(weft_registry_create(&reg), WEFT_OK);
+    if (reg == NULL)
+        return;
+
+    /* Fixed callback iFiii: warmup once, then count ffi_prep_cif over 32
+     * repeated dispatches of the same registered entry. */
+    CHECK_RC(weft_hostfunc_register(reg, (const void *)&host_fixed3, "fixed3",
+                                    "iFiii", &ent),
+             WEFT_OK);
+    token = atomic_load(&ent->token);
+    args[0] = val_int(1);
+    args[1] = val_int(2);
+    args[2] = val_int(3);
+    CHECK_RC(build_fixed_call(&tc, "iFiii", args, 3), WEFT_OK);
+    g_host_fixed3_calls = 0;
+    err[0] = '\0';
+    CHECK_RC(dispatch_call(reg, token, &tc, &out, err, sizeof(err)), WEFT_OK);
+    CHECK(out_rax_i32(&out) == 321 && g_host_fixed3_calls == 1);
+
+    atomic_store(&g_ffi_prep_fixed_calls, 0);
+    atomic_store(&g_ffi_prep_var_calls, 0);
+    atomic_store(&g_ffi_prep_track, 1);
+    for (i = 0; i < 32; i++) {
+        err[0] = '\0';
+        if (dispatch_call(reg, token, &tc, &out, err, sizeof(err)) != WEFT_OK ||
+            out_rax_i32(&out) != 321) {
+            g_fail++;
+            fprintf(stderr, "FAIL fixed callback dispatch %d failed: %s\n", i,
+                    err);
+            break;
+        }
+    }
+    atomic_store(&g_ffi_prep_track, 0);
+    fixed_delta = atomic_load(&g_ffi_prep_fixed_calls);
+    var_delta = atomic_load(&g_ffi_prep_var_calls);
+    if (fixed_delta > 1)
+        fprintf(stderr,
+                "RED 4.9 CIF: fixed callback iFiii rebuilt ffi_prep_cif %d "
+                "times over 32 dispatches\n",
+                fixed_delta);
+    CHECK(fixed_delta <= 1);
+    CHECK(var_delta <= 1);
+
+    /* Runtime V-tail callback: each dispatch invokes the runtime signature
+     * callback (fixed vFpp CIF) and the host variadic CIF. Both must be
+     * cached after warmup rather than rebuilt on every dispatch. */
+    CHECK_RC(weft_hostfunc_register_with_callback(
+                 reg, (const void *)&host_va3, "va3_cif", "iFiiV",
+                 (const void *)&cb_rt3, "vFpp", &ent),
+             WEFT_OK);
+    token = atomic_load(&ent->token);
+    g_expect_ctx = 2;
+    fargs[0] = val_int(1);
+    fargs[1] = val_int(2);
+    for (i = 0; i < 3; i++) {
+        vtypes[i] = mk_type(WEFT_SIG_I32);
+        vvals[i] = val_int((uint64_t)(3 + i));
+    }
+    CHECK_RC(build_va_call(&tc, "iFiiV", fargs, vtypes, vvals, 3, NULL, 0),
+             WEFT_OK);
+    g_host_va3_calls = 0;
+    err[0] = '\0';
+    CHECK_RC(dispatch_call(reg, token, &tc, &out, err, sizeof(err)), WEFT_OK);
+    CHECK(out_rax_i32(&out) == 54321 && g_host_va3_calls == 1);
+
+    atomic_store(&g_ffi_prep_fixed_calls, 0);
+    atomic_store(&g_ffi_prep_var_calls, 0);
+    atomic_store(&g_ffi_prep_track, 1);
+    for (i = 0; i < 32; i++) {
+        err[0] = '\0';
+        if (dispatch_call(reg, token, &tc, &out, err, sizeof(err)) != WEFT_OK ||
+            out_rax_i32(&out) != 54321) {
+            g_fail++;
+            fprintf(stderr, "FAIL runtime callback dispatch %d failed: %s\n", i,
+                    err);
+            break;
+        }
+    }
+    atomic_store(&g_ffi_prep_track, 0);
+    fixed_delta = atomic_load(&g_ffi_prep_fixed_calls);
+    var_delta = atomic_load(&g_ffi_prep_var_calls);
+    if (fixed_delta > 1 || var_delta > 1)
+        fprintf(stderr,
+                "RED 4.9 CIF: runtime V callback rebuilt CIFs over 32 "
+                "dispatches (ffi_prep_cif=%d, ffi_prep_cif_var=%d)\n",
+                fixed_delta, var_delta);
+    CHECK(fixed_delta <= 1);
+    CHECK(var_delta <= 1);
+
+    /* Runtime A-tail callback: both the vFpp runtime-signature CIF and the
+     * host va_list CIF are rebuilt on every dispatch without caching. */
+    CHECK_RC(weft_hostfunc_register_with_callback_arg(
+                 reg, (const void *)&host_va_tagged, "va_tagged_cif", "iFpA",
+                 (const void *)&cb_tag, "vFpp", 0, &ent),
+             WEFT_OK);
+    token = atomic_load(&ent->token);
+    parse_ok("vFv", &builder_fixed);
+    ptypes[0] = mk_type(WEFT_SIG_I32);
+    ptypes[1] = mk_type(WEFT_SIG_I32);
+    pvals[0] = val_int(4);
+    pvals[1] = val_int(5);
+    memset(&b, 0, sizeof(b));
+    CHECK_RC(weft_va_list_x64_build(builder_fixed, NULL, ptypes, pvals, 2, &b,
+                                    err, sizeof(err)),
+             WEFT_OK);
+    weft_sig_free(builder_fixed);
+    fargs[0] = val_ptr("TAG");
+    fargs[1] = val_int((uint64_t)(uintptr_t)&b.list);
+    CHECK_RC(build_va_call(&tc, "iFpA", fargs, NULL, NULL, 0, NULL, 0),
+             WEFT_OK);
+    g_host_tagged_calls = 0;
+    err[0] = '\0';
+    CHECK_RC(dispatch_call(reg, token, &tc, &out, err, sizeof(err)), WEFT_OK);
+    CHECK(out_rax_i32(&out) == 345 && g_host_tagged_calls == 1);
+
+    atomic_store(&g_ffi_prep_fixed_calls, 0);
+    atomic_store(&g_ffi_prep_var_calls, 0);
+    atomic_store(&g_ffi_prep_track, 1);
+    for (i = 0; i < 32; i++) {
+        err[0] = '\0';
+        if (dispatch_call(reg, token, &tc, &out, err, sizeof(err)) != WEFT_OK ||
+            out_rax_i32(&out) != 345) {
+            g_fail++;
+            fprintf(stderr, "FAIL runtime A-tail dispatch %d failed: %s\n", i,
+                    err);
+            break;
+        }
+    }
+    atomic_store(&g_ffi_prep_track, 0);
+    fixed_delta = atomic_load(&g_ffi_prep_fixed_calls);
+    var_delta = atomic_load(&g_ffi_prep_var_calls);
+    if (fixed_delta > 1 || var_delta > 1)
+        fprintf(stderr,
+                "RED 4.9 CIF: runtime A-tail callback rebuilt CIFs over 32 "
+                "dispatches (ffi_prep_cif=%d, ffi_prep_cif_var=%d)\n",
+                fixed_delta, var_delta);
+    CHECK(fixed_delta <= 1);
+    CHECK(var_delta <= 1);
+    weft_va_list_builder_destroy(&b);
+
+    weft_registry_destroy(reg);
+}
+
+/* ---- 7. task 4.9: host va_list over-read guard probe ---- */
+
+typedef struct overread_result {
+    int rc;
+    int calls;
+    int declared;
+    int extra;
+    int guard_hits;
+    uint64_t sentinel_raw;
+    int guard_match;
+    size_t guard_size;
+    char err[128];
+} overread_result;
+
+static void test_host_va_list_overread_guard(void)
+{
+    weft_registry *reg = NULL;
+    const weft_reg_entry *ent = NULL;
+    test_call tc;
+    char err[256];
+    uint32_t token;
+    weft_va_list_builder b;
+    weft_abi_value fargs[2];
+    weft_sig_parsed *builder_fixed = NULL;
+    weft_sig_type ptypes[1];
+    weft_abi_value pvals[1];
+    int fds[2];
+    pid_t pid;
+    int status = 0;
+    overread_result res;
+    ssize_t rd;
+    int *shared_hits = NULL;
+
+    CHECK_RC(weft_registry_create(&reg), WEFT_OK);
+    if (reg == NULL)
+        return;
+    CHECK_RC(weft_hostfunc_register_with_callback_arg(
+                 reg, (const void *)&host_va_overread, "va_overread", "iFpA",
+                 (const void *)&cb_overread, "vFpp", 0, &ent),
+             WEFT_OK);
+    if (ent == NULL) {
+        weft_registry_destroy(reg);
+        return;
+    }
+    token = atomic_load(&ent->token);
+
+    parse_ok("vFv", &builder_fixed);
+    ptypes[0] = mk_type(WEFT_SIG_I32);
+    pvals[0] = val_int(7);
+    memset(&b, 0, sizeof(b));
+    CHECK_RC(weft_va_list_x64_build(builder_fixed, NULL, ptypes, pvals, 1, &b,
+                                    err, sizeof(err)),
+             WEFT_OK);
+    weft_sig_free(builder_fixed);
+
+    fargs[0] = val_ptr("OVR");
+    fargs[1] = val_int((uint64_t)(uintptr_t)&b.list);
+    CHECK_RC(build_va_call(&tc, "iFpA", fargs, NULL, NULL, 0, NULL, 0),
+             WEFT_OK);
+
+    shared_hits = (int *)mmap(NULL, sizeof(int), PROT_READ | PROT_WRITE,
+                              MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (shared_hits == MAP_FAILED)
+        shared_hits = NULL;
+    if (shared_hits == NULL || pipe(fds) != 0) {
+        CHECK(0);
+        if (shared_hits != NULL)
+            munmap(shared_hits, sizeof(int));
+        weft_va_list_builder_destroy(&b);
+        weft_registry_destroy(reg);
+        return;
+    }
+    *shared_hits = 0;
+    g_va_guard_shared_hits = shared_hits;
+    pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        weft_bridge_frame out;
+        overread_result child_res;
+        ssize_t wr;
+
+        close(fds[0]);
+        alarm(10);
+        memset(&out, 0, sizeof(out));
+        memset(&child_res, 0, sizeof(child_res));
+        g_host_overread_calls = 0;
+        g_host_overread_declared = -1;
+        g_host_overread_extra = -1;
+        g_host_overread_sentinel_raw = 0;
+        g_host_overread_guard_match = 0;
+        g_host_overread_guard_size = 0;
+        g_va_guard_hits = 0;
+        g_va_guard_enabled = 1;
+        child_res.rc =
+            dispatch_call(reg, token, &tc, &out, child_res.err,
+                          sizeof(child_res.err));
+        g_va_guard_enabled = 0;
+        child_res.calls = g_host_overread_calls;
+        child_res.declared = g_host_overread_declared;
+        child_res.extra = g_host_overread_extra;
+        child_res.guard_hits = *shared_hits;
+        child_res.sentinel_raw = g_host_overread_sentinel_raw;
+        child_res.guard_match = g_host_overread_guard_match;
+        child_res.guard_size = g_host_overread_guard_size;
+        wr = write(fds[1], &child_res, sizeof(child_res));
+        (void)wr;
+        close(fds[1]);
+        _exit(0);
+    }
+    close(fds[1]);
+    memset(&res, 0, sizeof(res));
+    rd = read(fds[0], &res, sizeof(res));
+    close(fds[0]);
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+        ;
+    if (WIFSIGNALED(status)) {
+        fprintf(stderr,
+                "FAIL 4.11 va_list: host va_list over-read crashed child with "
+                "signal %d (declared 1 int, host reads 2; guard_hits=%d; "
+                "expected sentinel slot inside build_host_va_list buffer)\n",
+                WTERMSIG(status), *shared_hits);
+        CHECK(*shared_hits >= 1);
+        CHECK(0);
+    } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
+               rd != (ssize_t)sizeof(res)) {
+        fprintf(stderr,
+                "FAIL 4.11 va_list over-read probe child exit=0x%x rd=%zd "
+                "guard_hits=%d\n",
+                status, (long)rd, *shared_hits);
+        CHECK(0);
+    } else if (res.rc == WEFT_OK) {
+        CHECK(res.guard_hits >= 1);
+        CHECK(*shared_hits >= 1);
+        CHECK(res.guard_match == 1);
+        CHECK(res.guard_size == 16u);
+        CHECK(res.sentinel_raw == WEFT_HOST_VA_LIST_SENTINEL);
+        CHECK(res.extra == expected_va_list_sentinel_int());
+        if (res.guard_hits < 1)
+            fprintf(stderr,
+                    "FAIL 4.11 va_list: guard interposer intercepted no small "
+                    "allocation; over-read probe did not exercise guard page\n");
+        if (res.guard_match != 1 || res.guard_size != 16u)
+            fprintf(stderr,
+                    "FAIL 4.11 va_list: va_list pointer did not match the "
+                    "build_host_va_list guard allocation "
+                    "(match=%d size=%zu hits=%d)\n",
+                    res.guard_match, res.guard_size, res.guard_hits);
+        if (res.sentinel_raw != WEFT_HOST_VA_LIST_SENTINEL ||
+            res.extra != expected_va_list_sentinel_int())
+            fprintf(stderr,
+                    "FAIL 4.11 va_list: sentinel mismatch raw=%llx extra=%x "
+                    "expected_raw=%llx expected_extra=%x\n",
+                    (unsigned long long)res.sentinel_raw,
+                    (unsigned)res.extra,
+                    (unsigned long long)WEFT_HOST_VA_LIST_SENTINEL,
+                    (unsigned)expected_va_list_sentinel_int());
+        CHECK(res.calls == 1);
+        CHECK(res.declared == 7);
+        if (res.calls != 1 || res.declared != 7)
+            fprintf(stderr,
+                    "FAIL 4.11 va_list: host called with wrong declared arg "
+                    "(calls=%d declared=%d extra=%d guard_hits=%d)\n",
+                    res.calls, res.declared, res.extra, res.guard_hits);
+    } else {
+        CHECK(res.guard_hits >= 1);
+        CHECK(*shared_hits >= 1);
+        if (res.guard_hits < 1)
+            fprintf(stderr,
+                    "FAIL 4.11 va_list: guard interposer intercepted no small "
+                    "allocation on safe-error path\n");
+        CHECK(res.calls == 0);
+        CHECK(res.err[0] != '\0');
+    }
+    g_va_guard_shared_hits = NULL;
+    munmap(shared_hits, sizeof(int));
+    weft_va_list_builder_destroy(&b);
+    weft_registry_destroy(reg);
+}
+
 int main(void)
 {
     test_with_callback();
     test_with_callback_arg_a();
     test_vaargs_policy();
     test_dispatch_integration_errors();
+    test_runtime_signature_tail_v_rejected_direct();
     test_concurrency();
+    test_cif_cache_baseline();
+    test_host_va_list_overread_guard();
 
     if (g_fail != 0) {
         fprintf(stderr, "bridge vaargs tests: %d passed, %d failed\n", g_pass,

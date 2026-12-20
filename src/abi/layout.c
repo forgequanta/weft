@@ -310,6 +310,38 @@ int weft_abi_layout_desc(const weft_abi_desc *desc,
             fl->bit_width = fd->bit_width;
             fl->storage_size = unit_size;
 
+            if (fd->bit_width == 0) {
+                if (desc->is_union) {
+                    /* Zero-width bit-fields are layout barriers in structs but
+                     * do not contribute size or alignment to a union. */
+                    fl->offset = 0;
+                    fl->bit_offset = 0;
+                    fl->size = 0;
+                    fl->align = 1;
+                    fl->storage_offset = 0;
+                    fl->storage_size = 0;
+                    continue;
+                }
+                {
+                    size_t aligned;
+                    /* Zero-width barrier: advance to underlying storage
+                     * boundary, do not contribute to aggregate alignment. */
+                    if (align_up_size(bitpos, unit_bits, &aligned) != 0) {
+                        set_error(errbuf, errlen, WEFT_ERR_INVALID,
+                                  "layout: bit-field offset overflow");
+                        rc = WEFT_ERR_INVALID;
+                        goto fail;
+                    }
+                    bitpos = aligned;
+                    fl->bit_offset = bitpos;
+                    fl->offset = bitpos / 8u;
+                    fl->size = 0;
+                    fl->align = 1;
+                    fl->storage_offset = (bitpos / unit_bits) * unit_size;
+                    continue;
+                }
+            }
+
             if (desc->is_union) {
                 fl->offset = 0;
                 fl->bit_offset = 0;
@@ -330,25 +362,6 @@ int weft_abi_layout_desc(const weft_abi_desc *desc,
                     if (actual > union_size)
                         union_size = actual;
                 }
-                continue;
-            }
-
-            if (fd->bit_width == 0) {
-                size_t aligned;
-                /* Zero-width barrier: advance to underlying storage boundary,
-                 * do not contribute to aggregate alignment. */
-                if (align_up_size(bitpos, unit_bits, &aligned) != 0) {
-                    set_error(errbuf, errlen, WEFT_ERR_INVALID,
-                              "layout: bit-field offset overflow");
-                    rc = WEFT_ERR_INVALID;
-                    goto fail;
-                }
-                bitpos = aligned;
-                fl->bit_offset = bitpos;
-                fl->offset = bitpos / 8u;
-                fl->size = 0;
-                fl->align = 1;
-                fl->storage_offset = (bitpos / unit_bits) * unit_size;
                 continue;
             }
 
@@ -826,9 +839,21 @@ int weft_long_double_binary128_to_x87(const unsigned char binary128[16],
             write_x87(x87, (uint16_t)((sign << 15) | 0x7FFFu),
                       0x8000000000000000ULL);
         } else {
+            /* Map binary128 quiet (fraction bit 111) to x87 bit 62 and keep
+             * payload bits 110..49 in bits 61..0. Never force quiet: sNaN must
+             * stay signaling, and qNaN/payload must round-trip symmetrically. */
+            int quiet = (int)((frac >> 111) & 1);
             uint64_t payload = (uint64_t)(frac >> 49) & 0x3FFFFFFFFFFFFFFFULL;
-            write_x87(x87, (uint16_t)((sign << 15) | 0x7FFFu),
-                      0xC000000000000000ULL | payload);
+            uint64_t sig = 0x8000000000000000ULL |
+                           ((uint64_t)quiet << 62) | payload;
+            /* Fold any discarded low 49 payload bits into a sticky bit, and
+             * keep a sticky payload bit if the high payload was empty so a
+             * signaling NaN cannot degenerate into infinity. */
+            if ((frac & ((((__uint128_t)1) << 49) - 1)) != 0)
+                sig |= 1ULL;
+            if ((sig & 0x7FFFFFFFFFFFFFFFULL) == 0)
+                sig |= 1ULL;
+            write_x87(x87, (uint16_t)((sign << 15) | 0x7FFFu), sig);
         }
         return WEFT_OK;
     }

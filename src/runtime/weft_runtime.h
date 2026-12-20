@@ -11,10 +11,13 @@
  * src/runtime/context.c and src/runtime/error.c.
  *
  * Ownership / lifetime notes:
- *   - weft_ctx handles are reference-counted; each weft_load() returns a
- *     distinct handle that shares one process-wide engine core. The engine is
- *     initialized on the first load and cleaned up when the last live handle
- *     is unloaded.
+ *   - weft_ctx is a process-global singleton handle with reference counting:
+ *     repeated weft_load() calls with identical normalized configuration
+ *     return the same pointer and increment the engine reference count; the
+ *     engine is initialized on the first load and cleaned up when the last
+ *     reference is unloaded. The single persistent handle address is reused
+ *     after reload (live==0 marks stale; reloaded pointer is the new instance);
+ *     this is an explicit contract, not a generation-token/ABA guarantee.
  *   - weft_ctx->library_paths / log_path / engine_config string pointers are
  *     owned copies; callers may free or mutate the weft_config strings passed
  *     to weft_load() as soon as it returns.
@@ -48,15 +51,38 @@ struct weft_ctx {
     weft_engine *engine;
     weft_config config;
     weft_engine_config engine_config;
+    weft_engine_memory_ops memory_ops;
     char *library_paths;
     char *log_path;
     weft_log *log;
     uint64_t generation;
-    int live;
+    /* Atomic combined lifecycle state: bit0=live, bit1=closing,
+     * bits2.. = active operation reference count. Accessed with __atomic
+     * builtins so the signal fast path can pin lock-free. */
+    uint32_t state;
     weft_fork_state fork_state;
     int fork_state_initialized;
-    struct weft_ctx *next_live;
 };
+
+/* Task 2.6 lifecycle/activity helpers (context.c). */
+int weft_runtime_ctx_pin(weft_ctx *w);
+int weft_runtime_ctx_pin_callback(weft_ctx *w);
+void weft_runtime_ctx_unpin(weft_ctx *w);
+int weft_runtime_call_enter_callback(weft_ctx *w);
+int weft_runtime_ctx_is_closing(const weft_ctx *w);
+unsigned int weft_runtime_ctx_active_count(const weft_ctx *w);
+
+/* Debug lock-order helpers (runtime_api.c): levels are ascending
+ * state(10) -> module(30) -> registry(40). Engine hooks/guest/user callbacks
+ * must be invoked with depth == 0. */
+#define WEFT_LOCK_LEVEL_STATE 10
+#define WEFT_LOCK_LEVEL_MODULE 30
+#define WEFT_LOCK_LEVEL_REGISTRY 40
+void weft_runtime_lock_order_enter(int level);
+void weft_runtime_lock_order_leave(void);
+int weft_runtime_lock_order_depth(void);
+int weft_runtime_lock_order_require_none(const char *where);
+void weft_runtime_lock_order_after_fork(void);
 
 /* ------------------------------------------------------------------------- */
 /* Runtime integration / teardown coordination (src/api/runtime_api.c)       */
@@ -67,7 +93,10 @@ struct weft_ctx {
  * callback/loader/signature/dl_api per-context state and the fork state.
  * Both are idempotent and safe on partially initialized contexts. */
 int weft_runtime_ctx_setup(weft_ctx *w);
-void weft_runtime_ctx_teardown(weft_ctx *w);
+int weft_runtime_ctx_teardown(weft_ctx *w);
+/* True in a fork child that inherited an interrupted initialization/unload
+ * cleanup and must fail Weft lifecycle operations safely (context.c). */
+int weft_runtime_in_torn_child(void);
 
 /* Nested host->guest call guard + active guest worker accounting. enter()
  * returns WEFT_ERR_BUSY with a diagnostic error on the context when the

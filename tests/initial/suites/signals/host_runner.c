@@ -56,6 +56,44 @@ static volatile sig_atomic_t g_segv_exit_code = 42;
 static weft_ctx *g_dispatch_ctx;
 static volatile sig_atomic_t g_dispatch_host_called;
 
+static uintptr_t g_expected_ud2_pc;
+static volatile unsigned long *g_expected_ud2_sp;
+static const uint64_t k_expected_ud2_rax = 0x1122334455667788ULL;
+
+static uint64_t host_uc_pc(const ucontext_t *uc)
+{
+#if defined(__x86_64__)
+    return (uint64_t)uc->uc_mcontext.gregs[REG_RIP];
+#elif defined(__loongarch64) || defined(LA64)
+    return (uint64_t)uc->uc_mcontext.__pc;
+#else
+    return 0;
+#endif
+}
+
+static uint64_t host_uc_sp(const ucontext_t *uc)
+{
+#if defined(__x86_64__)
+    return (uint64_t)uc->uc_mcontext.gregs[REG_RSP];
+#elif defined(__loongarch64) || defined(LA64)
+    return (uint64_t)uc->uc_mcontext.__gregs[3];
+#else
+    return 0;
+#endif
+}
+
+static uint64_t host_uc_rax(const ucontext_t *uc)
+{
+#if defined(__x86_64__)
+    return (uint64_t)uc->uc_mcontext.gregs[REG_RAX];
+#elif defined(__loongarch64) || defined(LA64)
+    /* box64 LA64 dynarec mapping for guest RAX. */
+    return (uint64_t)uc->uc_mcontext.__gregs[12];
+#else
+    return 0;
+#endif
+}
+
 static const char *err_or_unknown(weft_ctx *w)
 {
     const char *e = weft_dlerror(w);
@@ -77,9 +115,47 @@ static void term_handler(int sig)
 static void exit_segv_handler(int sig, siginfo_t *info, void *uc)
 {
     (void)sig;
-    (void)info;
-    (void)uc;
+    if (info == NULL || uc == NULL)
+        _exit(56);
     _exit((int)g_segv_exit_code);
+}
+
+/* Task 6.1: SA_SIGINFO ucontext contract for EmitSignal.  Exit 60 when valid,
+ * 61 on NULL ucontext, 62 on invalid siginfo, 63/64/65 when PC/SP/RAX do not
+ * carry the guest fault context. */
+static void sigill_ucontext_handler(int sig, siginfo_t *info, void *uc)
+{
+    ucontext_t *ctx = (ucontext_t *)uc;
+    if (sig != SIGILL || info == NULL)
+        _exit(62);
+    if (ctx == NULL)
+        _exit(61);
+#if defined(__x86_64__) || defined(__loongarch64) || defined(LA64)
+    if (g_expected_ud2_pc != 0) {
+        uint64_t pc = host_uc_pc(ctx);
+        if (pc < (uint64_t)g_expected_ud2_pc ||
+            pc >= (uint64_t)g_expected_ud2_pc + 256u)
+            _exit(63);
+        if (g_expected_ud2_sp == NULL ||
+            host_uc_sp(ctx) != (uint64_t)*g_expected_ud2_sp)
+            _exit(64);
+        if (host_uc_rax(ctx) != k_expected_ud2_rax)
+            _exit(65);
+    }
+#endif
+    _exit(60);
+}
+
+static void trap_old_handler(int sig)
+{
+    (void)sig;
+    _exit(71);
+}
+
+static void trap_new_handler(int sig)
+{
+    (void)sig;
+    _exit(73);
 }
 
 static void dispatch_segv_handler(int sig, siginfo_t *info, void *vctx)
@@ -87,6 +163,8 @@ static void dispatch_segv_handler(int sig, siginfo_t *info, void *vctx)
     int rc;
 
     g_dispatch_host_called = 1;
+    if (info == NULL || vctx == NULL)
+        _exit(44);
     rc = weft_handle_signal(g_dispatch_ctx, sig, info, (ucontext_t *)vctx);
     if (rc == WEFT_SIGNAL_HANDLED)
         _exit(46);
@@ -124,6 +202,8 @@ static void make_default_config(weft_config *cfg)
     cfg->dynarec = -1;
     cfg->trace = 0;
     cfg->exit_policy = WEFT_EXIT_LINUX;
+    cfg->struct_size = sizeof(*cfg);
+    cfg->abi_version = WEFT_ABI_VERSION;
 }
 
 static void write_raw_address(const char *path, const void *addr)
@@ -212,6 +292,340 @@ static int child_host_handlers_preserved(struct test_env *env)
                   (int)g_usr1_count, (int)g_term_count);
 
     return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Task 6.1: guest-modified async handler must be restored on unload, */
+/* and an untouched SIGTERM disposition must remain unchanged.        */
+/* ------------------------------------------------------------------ */
+static int child_guest_async_handler_restored(struct test_env *env)
+{
+    const char *name = "signals.guest_async_handler_restored";
+    weft_config cfg;
+    weft_ctx *w;
+    void *h;
+    void *stub;
+    int (*fn)(void);
+    struct sigaction cur;
+    int ret;
+
+    g_usr1_count = 0;
+    g_term_count = 0;
+    CHILD_REQUIRE(install_basic_handler(SIGUSR1, usr1_handler) == 0, name,
+                  "failed to install host SIGUSR1 handler: %s",
+                  strerror(errno));
+    CHILD_REQUIRE(install_basic_handler(SIGTERM, term_handler) == 0, name,
+                  "failed to install host SIGTERM handler: %s",
+                  strerror(errno));
+
+    make_default_config(&cfg);
+    w = weft_load(&cfg);
+    CHILD_REQUIRE(w != NULL, name, "weft_load returned NULL");
+
+    h = weft_dlopen(w, env->guest_path, RTLD_NOW);
+    CHILD_REQUIRE(h != NULL, name, "weft_dlopen(%s) failed: %s",
+                  env->guest_path, err_or_unknown(w));
+    stub = weft_dlsym_with_signature(w, h, "guest_install_usr1_leave_handler",
+                                     "iFv");
+    CHILD_REQUIRE(stub != NULL, name,
+                  "weft_dlsym_with_signature(guest_install_usr1_leave_handler) failed: %s",
+                  err_or_unknown(w));
+    memcpy(&fn, &stub, sizeof(fn));
+    ret = fn();
+    CHILD_REQUIRE(ret == 0, name,
+                  "guest sigaction(SIGUSR1) failed with %d", ret);
+
+    CHILD_REQUIRE(sigaction(SIGUSR1, NULL, &cur) == 0, name,
+                  "sigaction query SIGUSR1 failed: %s", strerror(errno));
+    CHILD_REQUIRE(!((cur.sa_flags & SA_SIGINFO) == 0 &&
+                    cur.sa_handler == usr1_handler),
+                  name, "guest did not replace SIGUSR1 disposition");
+
+    CHILD_REQUIRE(weft_dlclose(w, h) == WEFT_OK, name, "weft_dlclose failed");
+    CHILD_REQUIRE(weft_unload(w) == WEFT_OK, name, "weft_unload failed");
+
+    CHILD_REQUIRE(sigaction(SIGUSR1, NULL, &cur) == 0, name,
+                  "sigaction query SIGUSR1 after unload failed: %s",
+                  strerror(errno));
+    CHILD_REQUIRE((cur.sa_flags & SA_SIGINFO) == 0 &&
+                      cur.sa_handler == usr1_handler,
+                  name,
+                  "host original SIGUSR1 handler was not restored after unload "
+                  "(handler=%p flags=0x%x)",
+                  (void *)cur.sa_handler, cur.sa_flags);
+    CHILD_REQUIRE(sigaction(SIGTERM, NULL, &cur) == 0, name,
+                  "sigaction query SIGTERM after unload failed: %s",
+                  strerror(errno));
+    CHILD_REQUIRE((cur.sa_flags & SA_SIGINFO) == 0 &&
+                      cur.sa_handler == term_handler,
+                  name,
+                  "untouched SIGTERM handler changed by load/unload "
+                  "(handler=%p flags=0x%x, expected %p)",
+                  (void *)cur.sa_handler, cur.sa_flags,
+                  (void *)term_handler);
+
+    raise(SIGUSR1);
+    raise(SIGTERM);
+    CHILD_REQUIRE(g_usr1_count == 1 && g_term_count == 1, name,
+                  "host handlers after unload: usr1=%d term=%d, expected 1/1",
+                  (int)g_usr1_count, (int)g_term_count);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Task 6.1: EmitSignal(SIGILL) + host SA_SIGINFO handler (default and */
+/* host_dispatch modes).  Default currently passes NULL ucontext;      */
+/* host_dispatch currently bypasses host handler via SIG_DFL+raise.    */
+/* ------------------------------------------------------------------ */
+static int child_emit_signal_common(struct test_env *env, int host_dispatch,
+                                    const char *name)
+{
+    weft_config cfg;
+    weft_ctx *w;
+    void *h;
+    void *stub;
+    void *raw_ud2;
+    void *raw_rsp;
+    void (*fn)(void);
+
+    CHILD_REQUIRE(install_siginfo_handler(SIGILL, sigill_ucontext_handler) == 0,
+                  name, "failed to install host SIGILL handler: %s",
+                  strerror(errno));
+
+    make_default_config(&cfg);
+    cfg.dynarec = 0; /* interpreter UD2 path calls EmitSignal() */
+    cfg.host_dispatch_signal = host_dispatch;
+    cfg.log_path = env->log_path;
+    w = weft_load(&cfg);
+    CHILD_REQUIRE(w != NULL, name, "weft_load returned NULL");
+
+    h = weft_dlopen(w, env->guest_path, RTLD_NOW);
+    CHILD_REQUIRE(h != NULL, name, "weft_dlopen(%s) failed: %s",
+                  env->guest_path, err_or_unknown(w));
+    raw_ud2 = weft_dlsym(w, h, "guest_exec_ud2");
+    raw_rsp = weft_dlsym(w, h, "guest_ud2_rsp");
+    CHILD_REQUIRE(raw_ud2 != NULL && raw_rsp != NULL, name,
+                  "weft_dlsym raw guest_exec_ud2/guest_ud2_rsp failed");
+    g_expected_ud2_pc = (uintptr_t)raw_ud2;
+    g_expected_ud2_sp = (volatile unsigned long *)raw_rsp;
+    stub = weft_dlsym_with_signature(w, h, "guest_exec_ud2", "vFv");
+    CHILD_REQUIRE(stub != NULL, name,
+                  "weft_dlsym_with_signature(guest_exec_ud2) failed: %s",
+                  err_or_unknown(w));
+    memcpy(&fn, &stub, sizeof(fn));
+    fn();
+    CHILD_FAIL(name, "guest_exec_ud2 returned without raising EmitSignal");
+    return 0;
+}
+
+static int child_guest_siginfo_null_restored(struct test_env *env)
+{
+    const char *name = "signals.guest_siginfo_null_restored";
+    weft_config cfg;
+    weft_ctx *w;
+    void *h;
+    void *stub;
+    int (*fn)(void);
+    struct sigaction cur;
+    int ret;
+
+    CHILD_REQUIRE(install_basic_handler(SIGUSR1, usr1_handler) == 0, name,
+                  "install host SIGUSR1 handler: %s", strerror(errno));
+    make_default_config(&cfg);
+    w = weft_load(&cfg);
+    CHILD_REQUIRE(w != NULL, name, "weft_load returned NULL");
+    h = weft_dlopen(w, env->guest_path, RTLD_NOW);
+    CHILD_REQUIRE(h != NULL, name, "weft_dlopen failed: %s", err_or_unknown(w));
+    stub = weft_dlsym_with_signature(w, h, "guest_set_usr1_siginfo_null",
+                                     "iFv");
+    CHILD_REQUIRE(stub != NULL, name, "dlsym sigaction-null helper failed: %s",
+                  err_or_unknown(w));
+    memcpy(&fn, &stub, sizeof(fn));
+    ret = fn();
+    CHILD_REQUIRE(ret == 0, name, "guest SA_SIGINFO+NULL sigaction failed: %d",
+                  ret);
+    CHILD_REQUIRE(sigaction(SIGUSR1, NULL, &cur) == 0, name,
+                  "query SIGUSR1: %s", strerror(errno));
+    CHILD_REQUIRE((cur.sa_flags & SA_SIGINFO) != 0 && cur.sa_sigaction == NULL,
+                  name, "guest SA_SIGINFO+NULL disposition not visible "
+                        "(flags=0x%x handler=%p)",
+                  cur.sa_flags, (void *)cur.sa_sigaction);
+    CHILD_REQUIRE(weft_dlclose(w, h) == WEFT_OK, name, "dlclose failed");
+    CHILD_REQUIRE(weft_unload(w) == WEFT_OK, name, "unload failed");
+    CHILD_REQUIRE(sigaction(SIGUSR1, NULL, &cur) == 0, name,
+                  "query SIGUSR1 after unload: %s", strerror(errno));
+    CHILD_REQUIRE((cur.sa_flags & SA_SIGINFO) == 0 &&
+                      cur.sa_handler == usr1_handler,
+                  name, "SA_SIGINFO+NULL guest write did not restore host "
+                        "handler (flags=0x%x handler=%p)",
+                  cur.sa_flags, (void *)cur.sa_handler);
+    return 0;
+}
+
+static int child_host_flags_mask_preserved(struct test_env *env)
+{
+    const char *name = "signals.host_flags_mask_preserved";
+    weft_config cfg;
+    weft_ctx *w;
+    void *h;
+    void *stub;
+    int (*fn)(void);
+    struct sigaction host_sa;
+    struct sigaction cur;
+    struct sigaction segv_cur;
+    struct sigaction segv_edited;
+    struct sigaction segv_after;
+    int ret;
+
+    CHILD_REQUIRE(install_basic_handler(SIGUSR1, usr1_handler) == 0, name,
+                  "install host SIGUSR1 handler: %s", strerror(errno));
+    CHILD_REQUIRE(install_siginfo_handler(SIGSEGV, exit_segv_handler) == 0,
+                  name, "install host SIGSEGV handler: %s", strerror(errno));
+    make_default_config(&cfg);
+    w = weft_load(&cfg);
+    CHILD_REQUIRE(w != NULL, name, "weft_load returned NULL");
+    h = weft_dlopen(w, env->guest_path, RTLD_NOW);
+    CHILD_REQUIRE(h != NULL, name, "weft_dlopen failed: %s", err_or_unknown(w));
+    stub = weft_dlsym_with_signature(w, h, "guest_set_usr1_siginfo_null",
+                                     "iFv");
+    CHILD_REQUIRE(stub != NULL, name, "dlsym guest_set_usr1_siginfo_null failed");
+    memcpy(&fn, &stub, sizeof(fn));
+    ret = fn();
+    CHILD_REQUIRE(ret == 0, name, "guest sigaction failed: %d", ret);
+
+    /* Host keeps the same Weft-written handler value (SA_SIGINFO+NULL) but
+     * changes flags and mask; unload must leave these host edits intact. */
+    memset(&host_sa, 0, sizeof(host_sa));
+    host_sa.sa_sigaction = NULL;
+    host_sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&host_sa.sa_mask);
+    sigaddset(&host_sa.sa_mask, SIGUSR2);
+    CHILD_REQUIRE(sigaction(SIGUSR1, &host_sa, NULL) == 0, name,
+                  "host re-install SIGUSR1: %s", strerror(errno));
+    memset(&cur, 0, sizeof(cur));
+    CHILD_REQUIRE(sigaction(SIGUSR1, NULL, &cur) == 0, name,
+                  "query host-edited SIGUSR1");
+    CHILD_REQUIRE((cur.sa_flags & SA_SIGINFO) != 0 && cur.sa_sigaction == NULL &&
+                      (cur.sa_flags & SA_RESTART) != 0 &&
+                      sigismember(&cur.sa_mask, SIGUSR2) == 1,
+                  name, "host SIGUSR1 edit not visible before unload");
+
+    /* Same non-NULL engine handler pointer, host edits flags/mask: unload must
+     * not treat it as unchanged and restore the original host disposition. */
+    memset(&segv_cur, 0, sizeof(segv_cur));
+    CHILD_REQUIRE(sigaction(SIGSEGV, NULL, &segv_cur) == 0, name,
+                  "query engine SIGSEGV disposition");
+    CHILD_REQUIRE((segv_cur.sa_flags & SA_SIGINFO) != 0 &&
+                      segv_cur.sa_sigaction != NULL,
+                  name, "engine SIGSEGV handler not SA_SIGINFO");
+    segv_edited = segv_cur;
+    segv_edited.sa_flags &= ~SA_RESTART;
+    sigemptyset(&segv_edited.sa_mask);
+    sigaddset(&segv_edited.sa_mask, SIGUSR2);
+    CHILD_REQUIRE(sigaction(SIGSEGV, &segv_edited, NULL) == 0, name,
+                  "host edit engine SIGSEGV flags/mask");
+
+    CHILD_REQUIRE(weft_dlclose(w, h) == WEFT_OK, name, "dlclose failed");
+    CHILD_REQUIRE(weft_unload(w) == WEFT_OK, name, "unload failed");
+    memset(&cur, 0, sizeof(cur));
+    CHILD_REQUIRE(sigaction(SIGUSR1, NULL, &cur) == 0, name,
+                  "query SIGUSR1 after unload: %s", strerror(errno));
+    CHILD_REQUIRE((cur.sa_flags & SA_SIGINFO) != 0 && cur.sa_sigaction == NULL &&
+                      (cur.sa_flags & SA_RESTART) != 0 &&
+                      sigismember(&cur.sa_mask, SIGUSR2) == 1,
+                  name, "unload overwrote host flags/mask change "
+                        "(flags=0x%x handler=%p)",
+                  cur.sa_flags, (void *)cur.sa_sigaction);
+    memset(&segv_after, 0, sizeof(segv_after));
+    CHILD_REQUIRE(sigaction(SIGSEGV, NULL, &segv_after) == 0, name,
+                  "query SIGSEGV after unload: %s", strerror(errno));
+    CHILD_REQUIRE((segv_after.sa_flags & SA_SIGINFO) != 0 &&
+                      segv_after.sa_sigaction == segv_cur.sa_sigaction &&
+                      (segv_after.sa_flags & SA_RESTART) == 0 &&
+                      sigismember(&segv_after.sa_mask, SIGUSR2) == 1,
+                  name, "unload overwrote host engine-handler flags/mask edit");
+    return 0;
+}
+
+static int child_host_dispatch_live_handler(struct test_env *env)
+{
+    const char *name = "signals.host_dispatch_live_handler";
+    weft_config cfg;
+    weft_ctx *w;
+    void *h;
+    void *stub;
+    int (*prep_fn)(void);
+    void (*trap_fn)(void);
+    int ret;
+
+    CHILD_REQUIRE(install_basic_handler(SIGTRAP, trap_old_handler) == 0, name,
+                  "install old SIGTRAP handler: %s", strerror(errno));
+    make_default_config(&cfg);
+    cfg.host_dispatch_signal = 1;
+    cfg.dynarec = 0;
+    w = weft_load(&cfg);
+    CHILD_REQUIRE(w != NULL, name, "weft_load returned NULL");
+    h = weft_dlopen(w, env->guest_path, RTLD_NOW);
+    CHILD_REQUIRE(h != NULL, name, "weft_dlopen failed: %s", err_or_unknown(w));
+    stub = weft_dlsym_with_signature(w, h, "guest_prepare_sigtrap_default",
+                                     "iFv");
+    CHILD_REQUIRE(stub != NULL, name,
+                  "dlsym guest_prepare_sigtrap_default failed: %s",
+                  err_or_unknown(w));
+    memcpy(&prep_fn, &stub, sizeof(prep_fn));
+    ret = prep_fn();
+    CHILD_REQUIRE(ret == 0, name, "guest SIGTRAP modify/restore failed: %d",
+                  ret);
+
+    /* Host replaces the handler after guest's modification saved the original;
+     * host_dispatch chain fallback must query and invoke this new handler. */
+    CHILD_REQUIRE(install_basic_handler(SIGTRAP, trap_new_handler) == 0, name,
+                  "install new SIGTRAP handler: %s", strerror(errno));
+    stub = weft_dlsym_with_signature(w, h, "guest_exec_trap", "vFv");
+    CHILD_REQUIRE(stub != NULL, name, "dlsym guest_exec_trap failed: %s",
+                  err_or_unknown(w));
+    memcpy(&trap_fn, &stub, sizeof(trap_fn));
+    trap_fn();
+    CHILD_FAIL(name, "guest_exec_trap returned without EmitSignal");
+    return 0;
+}
+
+static int child_guest_siginfo_handler_uc(struct test_env *env)
+{
+    const char *name = "signals.guest_siginfo_handler_uc";
+    weft_config cfg;
+    weft_ctx *w;
+    void *h;
+    void *stub;
+    int (*fn)(void);
+
+    make_default_config(&cfg);
+    cfg.dynarec = 0; /* interpreter UD2 path builds guest ucontext */
+    w = weft_load(&cfg);
+    CHILD_REQUIRE(w != NULL, name, "weft_load returned NULL");
+    h = weft_dlopen(w, env->guest_path, RTLD_NOW);
+    CHILD_REQUIRE(h != NULL, name, "weft_dlopen failed: %s", err_or_unknown(w));
+    stub = weft_dlsym_with_signature(w, h, "guest_ud2_with_siginfo_handler",
+                                     "iFv");
+    CHILD_REQUIRE(stub != NULL, name,
+                  "dlsym guest_ud2_with_siginfo_handler failed: %s",
+                  err_or_unknown(w));
+    memcpy(&fn, &stub, sizeof(fn));
+    fn();
+    CHILD_FAIL(name, "guest_ud2_with_siginfo_handler returned without handler");
+    return 0;
+}
+
+static int child_emit_signal_default(struct test_env *env)
+{
+    return child_emit_signal_common(env, 0,
+                                    "signals.emit_signal_siginfo_uc_default");
+}
+
+static int child_emit_signal_host_dispatch(struct test_env *env)
+{
+    return child_emit_signal_common(
+        env, 1, "signals.emit_signal_siginfo_uc_host_dispatch");
 }
 
 /* ------------------------------------------------------------------ */
@@ -504,6 +918,17 @@ static int child_crash_log(struct test_env *env)
     CHILD_REQUIRE(stub != NULL, name,
                   "weft_dlsym_with_signature(guest_crash_invalid_access) failed: %s",
                   err_or_unknown(w));
+    CHILD_REQUIRE(raw != stub, name,
+                  "weft_dlsym raw address %p must differ from callable host stub %p",
+                  raw, stub);
+    {
+        Dl_info dli;
+        memset(&dli, 0, sizeof(dli));
+        CHILD_REQUIRE(dladdr(raw, &dli) == 0, name,
+                      "weft_dlsym raw address %p resolves to host symbol %s; "
+                      "raw guest address must not be directly callable from the host",
+                      raw, dli.dli_fname ? dli.dli_fname : "(unknown)");
+    }
 
     memcpy(&fn, &stub, sizeof(fn));
     fn();
@@ -528,8 +953,11 @@ static int wait_child_timeout(pid_t pid, int *status, int timeout_s)
 
     for (;;) {
         pid_t r = waitpid(pid, status, WNOHANG);
-        if (r == pid)
+        if (r == pid) {
+            if (WIFSIGNALED(*status))
+                (void)kill(-pid, SIGKILL);
             return 0;
+        }
         if (r < 0) {
             if (errno == EINTR)
                 continue;
@@ -539,8 +967,11 @@ static int wait_child_timeout(pid_t pid, int *status, int timeout_s)
         if ((now.tv_sec - start.tv_sec) +
                 (now.tv_nsec - start.tv_nsec) / 1000000000.0 >=
             (double)timeout_s) {
-            kill(pid, SIGKILL);
-            waitpid(pid, status, 0);
+            (void)kill(-pid, SIGKILL);
+            (void)kill(pid, SIGKILL);
+            while (waitpid(pid, status, 0) < 0 && errno == EINTR)
+                ;
+            (void)kill(-pid, SIGKILL);
             return 1;
         }
         nanosleep(&pause_ts, NULL);
@@ -550,6 +981,12 @@ static int wait_child_timeout(pid_t pid, int *status, int timeout_s)
 static int case_timeout_seconds(void)
 {
     const char *env = getenv("WEFT_SIGNALS_CASE_TIMEOUT");
+    if (env != NULL && env[0] != '\0') {
+        int v = atoi(env);
+        if (v > 0 && v <= 120)
+            return v;
+    }
+    env = getenv("WEFT_CASE_TIMEOUT");
     if (env != NULL && env[0] != '\0') {
         int v = atoi(env);
         if (v > 0 && v <= 120)
@@ -582,10 +1019,12 @@ static int run_normal_case(const char *name,
         return 1;
     }
     if (pid == 0) {
+        (void)setpgid(0, 0);
         rc = body(env);
         fflush(stdout);
         _exit(rc);
     }
+    (void)setpgid(pid, pid);
 
     rc = wait_child_timeout(pid, &status, case_timeout_seconds());
     if (rc == 1) {
@@ -646,10 +1085,12 @@ static int run_expect_exit_case(const char *name,
         return 1;
     }
     if (pid == 0) {
+        (void)setpgid(0, 0);
         rc = body(env);
         fflush(stdout);
         _exit(rc);
     }
+    (void)setpgid(pid, pid);
 
     rc = wait_child_timeout(pid, &status, case_timeout_seconds());
     if (rc == 1) {
@@ -755,8 +1196,7 @@ static int log_has_symbol_or_offset(const char *log)
 {
     if (strstr(log, "guest_crash_invalid_access") != NULL)
         return 1;
-    if (strstr(log, "offset") != NULL || strstr(log, "Offset") != NULL ||
-        strstr(log, "OFFSET") != NULL)
+    if (strcasestr(log, "offset") != NULL)
         return 1;
     if (strstr(log, "+0x") != NULL || strstr(log, "+0X") != NULL)
         return 1;
@@ -796,10 +1236,12 @@ static int run_crash_log_case(const char *name,
             return 1;
         }
         if (pid == 0) {
+            (void)setpgid(0, 0);
             rc = body(env);
             fflush(stdout);
             _exit(rc);
         }
+        (void)setpgid(pid, pid);
 
         rc = wait_child_timeout(pid, &status, case_timeout_seconds());
         if (rc == 1) {
@@ -837,7 +1279,7 @@ static int run_crash_log_case(const char *name,
     }
 
     if (!child_crashed && !no_fork)
-        return failed ? 1 : 1;
+        return 1;
 
     log = read_whole_file(env->log_path, &log_len);
     if (log == NULL) {
@@ -945,6 +1387,34 @@ int main(int argc, char **argv)
 
     failures += run_normal_case("signals.host_sigusr1_sigterm_preserved",
                                 child_host_handlers_preserved, &env, no_fork);
+
+    failures += run_normal_case("signals.guest_async_handler_restored",
+                                child_guest_async_handler_restored, &env,
+                                no_fork);
+
+    failures += run_normal_case("signals.guest_siginfo_null_restored",
+                                child_guest_siginfo_null_restored, &env,
+                                no_fork);
+
+    failures += run_normal_case("signals.host_flags_mask_preserved",
+                                child_host_flags_mask_preserved, &env,
+                                no_fork);
+
+    failures += run_expect_exit_case("signals.guest_siginfo_handler_uc",
+                                     child_guest_siginfo_handler_uc, &env,
+                                     no_fork, 77);
+
+    failures += run_expect_exit_case("signals.host_dispatch_live_handler",
+                                     child_host_dispatch_live_handler, &env,
+                                     no_fork, 73);
+
+    failures += run_expect_exit_case("signals.emit_signal_siginfo_uc_default",
+                                     child_emit_signal_default, &env, no_fork,
+                                     60);
+
+    failures += run_expect_exit_case(
+        "signals.emit_signal_siginfo_uc_host_dispatch",
+        child_emit_signal_host_dispatch, &env, no_fork, 60);
 
     failures += run_expect_exit_case("signals.host_sigsegv_chain",
                                      child_sigsegv_chain, &env, no_fork, 42);

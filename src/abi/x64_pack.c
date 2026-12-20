@@ -1,5 +1,6 @@
 /* x86_64 SysV register/stack argument packing and return unpacking (3.3). */
 #include "abi/classify.h"
+#include "abi/frame.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -13,24 +14,6 @@ static void set_error(char *errbuf, size_t errlen, const char *fmt, ...)
         vsnprintf(errbuf, errlen, fmt, ap);
         va_end(ap);
     }
-}
-
-static int align_up(size_t value, size_t align, size_t *out)
-{
-    size_t rem;
-    if (align == 0) {
-        *out = value;
-        return 0;
-    }
-    rem = value % align;
-    if (rem == 0) {
-        *out = value;
-        return 0;
-    }
-    if (value > SIZE_MAX - (align - rem))
-        return 1;
-    *out = value + align - rem;
-    return 0;
 }
 
 static uint64_t read_le64(const unsigned char *p)
@@ -49,116 +32,30 @@ static void write_le_upto(unsigned char *dst, uint64_t v, size_t n)
         dst[i] = (unsigned char)((v >> (8u * i)) & 0xFFu);
 }
 
-static size_t int_kind_bytes(weft_sig_kind kind)
+static int is_integer_kind(weft_sig_kind kind)
 {
     switch (kind) {
     case WEFT_SIG_U8:
     case WEFT_SIG_I8:
-        return 1;
     case WEFT_SIG_U16:
     case WEFT_SIG_I16:
-        return 2;
     case WEFT_SIG_U32:
     case WEFT_SIG_I32:
-        return 4;
     case WEFT_SIG_U64:
     case WEFT_SIG_I64:
     case WEFT_SIG_PTR:
-        return 8;
+        return 1;
     default:
         return 0;
     }
-}
-
-static int int_kind_is_signed(weft_sig_kind kind)
-{
-    return kind == WEFT_SIG_I8 || kind == WEFT_SIG_I16 ||
-           kind == WEFT_SIG_I32 || kind == WEFT_SIG_I64;
-}
-
-static uint64_t width_mask(unsigned bits)
-{
-    if (bits == 0)
-        return 0;
-    if (bits >= 64)
-        return UINT64_MAX;
-    return ((uint64_t)1 << bits) - 1u;
-}
-
-/* Argument normalization matching x86_64 compilers: sub-32-bit signed values
- * are sign-extended to 32 bits (upper 32 zero due to 32-bit register writes);
- * unsigned values are zero-extended to 32 bits; 64-bit values pass through. */
-static uint64_t normalize_arg_int(weft_sig_kind kind, uint64_t raw)
-{
-    size_t bytes = int_kind_bytes(kind);
-    unsigned bits;
-    uint64_t mask, v;
-
-    if (bytes == 0)
-        return raw;
-    bits = (unsigned)(bytes * 8u);
-    mask = width_mask(bits);
-    v = raw & mask;
-    if (int_kind_is_signed(kind) && bits < 64) {
-        if (v & ((uint64_t)1 << (bits - 1u)))
-            v |= ~mask;
-    }
-    if (bits <= 32)
-        v &= 0xFFFFFFFFULL;
-    return v;
-}
-
-/* Return normalization: signed small integers sign-extend to 64 bits,
- * unsigned zero-extend; 64-bit values keep all bits. */
-static uint64_t normalize_return_int(weft_sig_kind kind, uint64_t raw)
-{
-    size_t bytes = int_kind_bytes(kind);
-    unsigned bits;
-    uint64_t mask, v;
-
-    if (bytes == 0)
-        return raw;
-    bits = (unsigned)(bytes * 8u);
-    mask = width_mask(bits);
-    v = raw & mask;
-    if (int_kind_is_signed(kind) && bits < 64) {
-        if (v & ((uint64_t)1 << (bits - 1u)))
-            v |= ~mask;
-    }
-    return v;
-}
-
-static int is_integer_kind(weft_sig_kind kind)
-{
-    return int_kind_bytes(kind) != 0;
 }
 
 static int stack_push(weft_x64_call_frame *frame, size_t *cursor,
                       size_t align, const void *src, size_t len,
                       char *errbuf, size_t errlen)
 {
-    size_t slot_align, offset, slot;
-
-    if (len == 0)
-        return WEFT_OK;
-    slot_align = align < 8 ? 8 : (align > 16 ? 16 : align);
-    if (align_up(*cursor, slot_align, &offset) != 0 ||
-        align_up(len, 8, &slot) != 0 ||
-        offset > SIZE_MAX - slot) {
-        set_error(errbuf, errlen, "x64_pack: stack offset overflow");
-        return WEFT_ERR_INVALID;
-    }
-    if (offset + slot > frame->stack_size || frame->stack == NULL) {
-        set_error(errbuf, errlen,
-                  "x64_pack: stack buffer too small (need %zu, have %zu)",
-                  offset + slot, frame->stack_size);
-        return WEFT_ERR_INVALID;
-    }
-    memset(frame->stack + offset, 0, slot);
-    if (src != NULL)
-        memcpy(frame->stack + offset, src, len);
-    *cursor = offset + slot;
-    return WEFT_OK;
+    return weft_frame_write_stack_buf(frame->stack, frame->stack_size, cursor,
+                                      align, src, len, errbuf, errlen);
 }
 
 static int pack_scalar_on_stack(weft_x64_call_frame *frame, size_t *cursor,
@@ -172,7 +69,7 @@ static int pack_scalar_on_stack(weft_x64_call_frame *frame, size_t *cursor,
 
     memset(sb, 0, sizeof(sb));
     if (is_integer_kind(type->kind)) {
-        v = normalize_arg_int(type->kind, val->u64);
+        v = weft_abi_register_int(type->kind, val->u64);
         write_le_upto(sb, v, cls->size);
     } else if (type->kind == WEFT_SIG_F32) {
         write_le_upto(sb, val->u64 & 0xFFFFFFFFULL, 4);
@@ -368,7 +265,7 @@ int weft_x64_pack_call(const weft_sig_parsed *sig,
 
         if (is_integer_kind(type->kind)) {
             frame->iregs[int_used++] =
-                normalize_arg_int(type->kind, val->u64);
+                weft_abi_register_int(type->kind, val->u64);
         } else if (type->kind == WEFT_SIG_F32) {
             frame->xmm[sse_used][0] = val->u64 & 0xFFFFFFFFULL;
             frame->xmm[sse_used][1] = 0;
@@ -438,7 +335,7 @@ int weft_x64_unpack_return(const weft_sig_type *ret_type,
 
     if (is_integer_kind(ret_type->kind)) {
         out->kind = WEFT_ABI_VALUE_INT;
-        out->u64 = normalize_return_int(ret_type->kind, frame->rax);
+        out->u64 = weft_abi_normalize_int(ret_type->kind, frame->rax);
         return WEFT_OK;
     }
     if (ret_type->kind == WEFT_SIG_F32) {
@@ -539,7 +436,7 @@ size_t weft_x64_stack_alloc_size(const weft_x64_call_frame *frame)
     size_t out;
     if (frame == NULL)
         return 0;
-    if (align_up(frame->stack_used, 16, &out) != 0)
+    if (weft_frame_align_up(frame->stack_used, 16, &out) != 0)
         return frame->stack_used;
     return out;
 }

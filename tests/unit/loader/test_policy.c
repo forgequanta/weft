@@ -22,17 +22,6 @@ static int g_checks = 0;
         }                                                                      \
     } while (0)
 
-#define CHECK_STR_CONTAINS(haystack, needle)                                   \
-    do {                                                                       \
-        g_checks++;                                                            \
-        if ((haystack) == NULL || strstr((haystack), (needle)) == NULL) {      \
-            g_failures++;                                                      \
-            fprintf(stderr, "%s:%d: expected '%s' to contain '%s' (got: %s)\n",\
-                    __FILE__, __LINE__, (haystack) ? (haystack) : "<null>",    \
-                    (needle), (haystack) ? (haystack) : "<null>");             \
-        }                                                                      \
-    } while (0)
-
 static int write_file(const char *path, const char *content)
 {
     FILE *f = fopen(path, "w");
@@ -49,163 +38,94 @@ static int init_default_policy(weft_loader_policy *p)
     return weft_loader_policy_init(p);
 }
 
-static void test_forced_lists_priority(void)
+static void test_system_default_classification(void)
 {
-    weft_loader_policy p;
-    char err[256];
-    int fallback = -1;
-
-    memset(&p, 0, sizeof(p));
-    p.forced_wrapped = " libapp.so:libother.so.3 , libspecial.so ";
-    p.forced_emulated = "libc.so.6:libm.so";
-    p.allow_wrapped_fallback_emulated = 0;
-    CHECK(weft_loader_policy_init(&p) == WEFT_OK);
-
-    /* forced_wrapped wins over default application emulated classification */
-    err[0] = '\0';
-    CHECK(weft_loader_decide(&p, "/opt/app/libapp.so.1", &fallback, err,
-                             sizeof(err)) == WEFT_LOAD_DECISION_WRAPPED);
-    CHECK(fallback == 0);
-    CHECK(err[0] == '\0');
-
-    CHECK(weft_loader_decide(&p, "libapp.so.7", NULL, err, sizeof(err)) ==
-          WEFT_LOAD_DECISION_WRAPPED);
-    CHECK(weft_loader_decide(&p, "/x/libother.so.3.1", NULL, err,
-                             sizeof(err)) == WEFT_LOAD_DECISION_WRAPPED);
-    CHECK(weft_loader_decide(&p, "libspecial.so", NULL, err, sizeof(err)) ==
-          WEFT_LOAD_DECISION_WRAPPED);
-
-    /* forced_emulated wins over default system wrapped classification */
-    CHECK(weft_loader_decide(&p, "libc.so.6", &fallback, err, sizeof(err)) ==
-          WEFT_LOAD_DECISION_EMULATED);
-    CHECK(fallback == 0);
-    CHECK(weft_loader_decide(&p, "/lib64/libm.so.6", NULL, err,
-                             sizeof(err)) == WEFT_LOAD_DECISION_EMULATED);
-
-    /* version boundary: libother.so.3 does not match libother.so.30 */
-    CHECK(weft_loader_decide(&p, "libother.so.30", NULL, err, sizeof(err)) ==
-          WEFT_LOAD_DECISION_EMULATED);
-
-    /* unlisted application library still defaults to emulated */
-    CHECK(weft_loader_decide(&p, "libthirdparty.so.2", NULL, err,
-                             sizeof(err)) == WEFT_LOAD_DECISION_EMULATED);
-
-    weft_loader_policy_free(&p);
-}
-
-static void test_system_defaults_and_optional_libs(void)
-{
-    static const char *const wrapped_system[] = {
+    static const char *const wrapped[] = {
         "libc.so.6",          "libm.so.6",          "libpthread.so.0",
-        "libdl.so.2",         "librt.so.1",         "libgcc_s.so.1",
-        "ld-linux-x86-64.so.2", "libstdc++.so.6",   "libresolv.so.2",
-        "libutil.so.1",
+        "libdl.so.2",         "librt.so.1",         "ld-linux-x86-64.so.2",
+        "libresolv.so.2",     "libutil.so.1",       "libanl.so.1",
+        "libcrypt.so.1",      "libnsl.so.1",        "libmvec.so.1",
+        "libatomic.so.1",     "libbsd.so.0",        "libX11.so.6",
+        "libXext.so.6",       "libX11-xcb.so.1",    "libXtst.so.6",
+        "libXt.so.6",         "libXcomposite.so.1", "libXdamage.so.1",
+        "libXmu.so.6",        "libSM.so.6",         "libICE.so.6",
+        "libxcb-shape.so.0",  "libxcb-randr.so.0",  "libpulse-mainloop-glib.so.0",
+        "libGL.so.1",         "libGLX.so.0",        "libEGL.so.1",
+        "libGLESv2.so.2",     "libasound.so.2",
     };
-    static const char *const wrapped_optional_defaults[] = {
-        "libX11.so.6", "libGL.so.1", "libEGL.so.1", "libasound.so.2",
+    static const char *const emulated[] = {
+        "libstdc++.so.6",     "libgcc_s.so.1",      "libfoo.so.1",
+        "libcurl.so.4",       "libffi.so.6",        "libssl.so.3",
+        "/opt/app/libbrowserengine-x86_64.so",
+        "/usr/lib/x86_64-linux-gnu/libstdc++.so.6",
     };
     weft_loader_policy p;
     char err[256];
     size_t i;
 
     CHECK(init_default_policy(&p) == WEFT_OK);
-
-    for (i = 0; i < sizeof(wrapped_system) / sizeof(wrapped_system[0]); i++) {
+    for (i = 0; i < sizeof(wrapped) / sizeof(wrapped[0]); i++) {
+        int fallback = -1;
         err[0] = '\0';
-        CHECK(weft_loader_decide(&p, wrapped_system[i], NULL, err,
+        CHECK(weft_loader_decide(&p, wrapped[i], &fallback, err,
                                  sizeof(err)) == WEFT_LOAD_DECISION_WRAPPED);
-        CHECK(weft_loader_decide(&p, wrapped_system[i], NULL, err,
-                                 sizeof(err)) != WEFT_LOAD_DECISION_ERROR);
+        CHECK(fallback == 0);
+        CHECK(err[0] == '\0');
     }
-
+    for (i = 0; i < sizeof(emulated) / sizeof(emulated[0]); i++) {
+        err[0] = '\0';
+        CHECK(weft_loader_decide(&p, emulated[i], NULL, err, sizeof(err)) ==
+              WEFT_LOAD_DECISION_EMULATED);
+    }
+    /* Explicit absolute paths do not bypass policy classification. */
+    CHECK(weft_loader_decide(&p, "/tmp/fake/libcrypt.so.1", NULL, err,
+                             sizeof(err)) == WEFT_LOAD_DECISION_WRAPPED);
+    CHECK(weft_loader_decide(&p, "/tmp/fake/libstdc++.so.6", NULL, err,
+                             sizeof(err)) == WEFT_LOAD_DECISION_EMULATED);
     /* full path uses basename */
     CHECK(weft_loader_decide(&p, "/usr/lib/x86_64-linux-gnu/libc.so.6", NULL,
                              err, sizeof(err)) == WEFT_LOAD_DECISION_WRAPPED);
-
-    /* default application x86 library is emulated */
-    CHECK(weft_loader_decide(&p, "/opt/app/libbrowserengine-x86_64.so", NULL,
-                             err, sizeof(err)) == WEFT_LOAD_DECISION_EMULATED);
-    CHECK(weft_loader_decide(&p, "libfoo.so.1", NULL, err, sizeof(err)) ==
-          WEFT_LOAD_DECISION_EMULATED);
-    CHECK(weft_loader_decide(&p, "libfoo.so.1.2.3", NULL, err, sizeof(err)) ==
-          WEFT_LOAD_DECISION_EMULATED);
-    CHECK(weft_loader_decide(&p, "libcurl.so.4", NULL, err, sizeof(err)) ==
-          WEFT_LOAD_DECISION_EMULATED);
-
-    /* X11/GL/ALSA default to wrapped and are configurable */
-    for (i = 0; i < sizeof(wrapped_optional_defaults) /
-                        sizeof(wrapped_optional_defaults[0]);
-         i++) {
-        CHECK(weft_loader_decide(&p, wrapped_optional_defaults[i], NULL, err,
-                                 sizeof(err)) == WEFT_LOAD_DECISION_WRAPPED);
-    }
-
-    weft_loader_policy_free(&p);
-
-    /* optional_emulated overrides default wrapped X11/GL/ALSA choices */
-    memset(&p, 0, sizeof(p));
-    p.optional_emulated = "libGL.so, libasound.so.2";
-    p.optional_wrapped = "libcustom.so";
-    CHECK(weft_loader_policy_init(&p) == WEFT_OK);
-    CHECK(weft_loader_decide(&p, "libGL.so.1", NULL, err, sizeof(err)) ==
-          WEFT_LOAD_DECISION_EMULATED);
-    CHECK(weft_loader_decide(&p, "libasound.so.2", NULL, err, sizeof(err)) ==
-          WEFT_LOAD_DECISION_EMULATED);
-    CHECK(weft_loader_decide(&p, "libX11.so.6", NULL, err, sizeof(err)) ==
-          WEFT_LOAD_DECISION_WRAPPED);
-    CHECK(weft_loader_decide(&p, "libcustom.so.4", NULL, err, sizeof(err)) ==
-          WEFT_LOAD_DECISION_WRAPPED);
-    weft_loader_policy_free(&p);
-
-    /* forced_emulated can also override X11/GL/ALSA */
-    memset(&p, 0, sizeof(p));
-    p.forced_emulated = "libX11.so.6";
-    CHECK(weft_loader_policy_init(&p) == WEFT_OK);
-    CHECK(weft_loader_decide(&p, "libX11.so.6", NULL, err, sizeof(err)) ==
-          WEFT_LOAD_DECISION_EMULATED);
-    CHECK(weft_loader_decide(&p, "/usr/lib/libX11.so.6", NULL, err,
-                             sizeof(err)) == WEFT_LOAD_DECISION_EMULATED);
     weft_loader_policy_free(&p);
 }
 
-static void test_wrapped_symbol_fallback(void)
+static void test_token_boundaries(void)
 {
     weft_loader_policy p;
     char err[256];
-    int fallback = -1;
 
-    /* fallback disabled: explicit readable error */
-    memset(&p, 0, sizeof(p));
-    p.allow_wrapped_fallback_emulated = 0;
-    CHECK(weft_loader_policy_init(&p) == WEFT_OK);
-    CHECK(weft_loader_decide(&p, "libc.so.6", &fallback, err, sizeof(err)) ==
-          WEFT_LOAD_DECISION_WRAPPED);
-    CHECK(fallback == 0);
-    err[0] = '\0';
-    CHECK(weft_loader_symbol_missing(&p, "libc.so.6", "weft_missing_symbol",
-                                     err, sizeof(err)) ==
-          WEFT_LOADER_FALLBACK_ERROR);
-    CHECK_STR_CONTAINS(err, "weft_missing_symbol");
-    CHECK_STR_CONTAINS(err, "libc.so.6");
-    weft_loader_policy_free(&p);
+    CHECK(init_default_policy(&p) == WEFT_OK);
 
-    /* fallback enabled: signal emulated fallback is allowed */
-    memset(&p, 0, sizeof(p));
-    p.allow_wrapped_fallback_emulated = 1;
-    CHECK(weft_loader_policy_init(&p) == WEFT_OK);
-    err[0] = '\0';
-    CHECK(weft_loader_decide(&p, "libc.so.6", &fallback, err, sizeof(err)) ==
+    /* Versionless tokens match .so and .so.<digits>; not similar stems. */
+    CHECK(weft_loader_decide(&p, "libc.so", NULL, err, sizeof(err)) ==
           WEFT_LOAD_DECISION_WRAPPED);
-    CHECK(fallback == 1);
-    err[0] = '\0';
-    CHECK(weft_loader_symbol_missing(&p, "libc.so.6", "weft_missing_symbol",
-                                     err, sizeof(err)) ==
-          WEFT_LOADER_FALLBACK_EMULATED);
-    /* emulated library has no wrapped symbol table to miss */
-    CHECK(weft_loader_symbol_missing(&p, "libapp.so.1", "some_symbol", err,
-                                     sizeof(err)) ==
-          WEFT_LOADER_FALLBACK_ERROR);
-    CHECK_STR_CONTAINS(err, "libapp.so.1");
+    CHECK(weft_loader_decide(&p, "libc.so.6.0.1", NULL, err, sizeof(err)) ==
+          WEFT_LOAD_DECISION_WRAPPED);
+    CHECK(weft_loader_decide(&p, "libc.sox.1", NULL, err, sizeof(err)) ==
+          WEFT_LOAD_DECISION_EMULATED);
+    CHECK(weft_loader_decide(&p, "libcrypt.so.1", NULL, err, sizeof(err)) ==
+          WEFT_LOAD_DECISION_WRAPPED);
+    CHECK(weft_loader_decide(&p, "libGL.so.1", NULL, err, sizeof(err)) ==
+          WEFT_LOAD_DECISION_WRAPPED);
+    CHECK(weft_loader_decide(&p, "libGLX.so.0", NULL, err, sizeof(err)) ==
+          WEFT_LOAD_DECISION_WRAPPED);
+    CHECK(weft_loader_decide(&p, "libGLESv2.so.2", NULL, err, sizeof(err)) ==
+          WEFT_LOAD_DECISION_WRAPPED);
+    CHECK(weft_loader_decide(&p, "libfoo.dylib", NULL, err, sizeof(err)) ==
+          WEFT_LOAD_DECISION_EMULATED);
+    CHECK(weft_loader_decide(&p, "libfoo.so.", NULL, err, sizeof(err)) ==
+          WEFT_LOAD_DECISION_EMULATED);
+    CHECK(weft_loader_decide(&p, "libc.so.6.bad", NULL, err, sizeof(err)) ==
+          WEFT_LOAD_DECISION_EMULATED);
+    CHECK(weft_loader_decide(&p, "libc.so.6x", NULL, err, sizeof(err)) ==
+          WEFT_LOAD_DECISION_EMULATED);
+    CHECK(weft_loader_decide(&p, "libc", NULL, err, sizeof(err)) ==
+          WEFT_LOAD_DECISION_EMULATED);
+    CHECK(weft_loader_decide(&p, "libxcb-shape.so.0.bad", NULL, err,
+                             sizeof(err)) == WEFT_LOAD_DECISION_EMULATED);
+    /* trailing whitespace around input is tolerated */
+    CHECK(weft_loader_decide(&p, "  libc.so.6  ", NULL, err, sizeof(err)) ==
+          WEFT_LOAD_DECISION_WRAPPED);
+
     weft_loader_policy_free(&p);
 }
 
@@ -222,10 +142,6 @@ static void test_invalid_inputs_and_errors(void)
     CHECK(weft_loader_decide(NULL, "libc.so.6", &fallback, err, sizeof(err)) ==
           WEFT_LOAD_DECISION_ERROR);
     CHECK(fallback == 0);
-    CHECK(err[0] != '\0');
-    CHECK(weft_loader_symbol_missing(NULL, "libc.so.6", "foo", err,
-                                     sizeof(err)) ==
-          WEFT_LOADER_FALLBACK_ERROR);
     CHECK(err[0] != '\0');
 
     CHECK(init_default_policy(&p) == WEFT_OK);
@@ -272,12 +188,6 @@ static void test_invalid_inputs_and_errors(void)
     CHECK(strlen(err) < 8);
     CHECK(err[0] != '\0');
 
-    /* symbol_missing invalid args */
-    err[0] = '\0';
-    CHECK(weft_loader_symbol_missing(&p, "libc.so.6", NULL, err, sizeof(err)) ==
-          WEFT_LOADER_FALLBACK_ERROR);
-    CHECK(err[0] != '\0');
-
     weft_loader_policy_free(&p);
 
     /* Uninitialized policy is rejected safely */
@@ -287,23 +197,59 @@ static void test_invalid_inputs_and_errors(void)
           WEFT_LOAD_DECISION_ERROR);
     CHECK(err[0] != '\0');
 
-    /* Conflicting forced entries are invalid configuration */
-    memset(&p, 0, sizeof(p));
-    p.forced_wrapped = "libfoo.so";
-    p.forced_emulated = "libfoo.so.1";
-    CHECK(weft_loader_policy_init(&p) == WEFT_ERR_CONFLICT);
-    weft_loader_policy_free(&p);
-
-    /* Paths are not valid library names in forced lists */
-    memset(&p, 0, sizeof(p));
-    p.forced_wrapped = "/usr/lib/libfoo.so";
-    CHECK(weft_loader_policy_init(&p) == WEFT_ERR_INVALID);
-    weft_loader_policy_free(&p);
-
     /* free is idempotent */
     CHECK(init_default_policy(&p) == WEFT_OK);
     weft_loader_policy_free(&p);
     weft_loader_policy_free(&p);
+}
+
+static void test_policy_lifecycle_paths(void)
+{
+    weft_loader_policy p;
+    char *orig_paths = strdup(" /tmp/first : /tmp/second ");
+    char err[256];
+
+    CHECK(orig_paths != NULL);
+    if (!orig_paths)
+        return;
+
+    memset(&p, 0, sizeof(p));
+    p.library_paths = orig_paths;
+    CHECK(weft_loader_policy_init(&p) == WEFT_OK);
+    /* Public field now refers to a policy-owned copy. */
+    CHECK(p.library_paths != orig_paths);
+    CHECK(strcmp(p.library_paths, " /tmp/first : /tmp/second ") == 0);
+    CHECK(weft_loader_decide(&p, "libc.so.6", NULL, err, sizeof(err)) ==
+          WEFT_LOAD_DECISION_WRAPPED);
+
+    /* Caller releases original string immediately after init. */
+    free(orig_paths);
+    orig_paths = NULL;
+
+    /* Re-init without touching public field must not touch freed original. */
+    CHECK(weft_loader_policy_init(&p) == WEFT_OK);
+    CHECK(strcmp(p.library_paths, " /tmp/first : /tmp/second ") == 0);
+    CHECK(weft_loader_decide(&p, "libstdc++.so.6", NULL, err, sizeof(err)) ==
+          WEFT_LOAD_DECISION_EMULATED);
+
+    /* Re-init after replacing public field swaps owned copies. */
+    p.library_paths = "/tmp/new : /tmp/newer";
+    CHECK(weft_loader_policy_init(&p) == WEFT_OK);
+    CHECK(strcmp(p.library_paths, "/tmp/new : /tmp/newer") == 0);
+    CHECK(weft_loader_decide(&p, "libc.so.6", NULL, err, sizeof(err)) ==
+          WEFT_LOAD_DECISION_WRAPPED);
+
+    /* Clearing library_paths and re-initing removes the owned copy. */
+    p.library_paths = NULL;
+    CHECK(weft_loader_policy_init(&p) == WEFT_OK);
+    CHECK(p.library_paths == NULL);
+    CHECK(weft_loader_decide(&p, "libc.so.6", NULL, err, sizeof(err)) ==
+          WEFT_LOAD_DECISION_WRAPPED);
+
+    weft_loader_policy_free(&p);
+    CHECK(p.library_paths == NULL);
+    CHECK(p.paths_owned == NULL);
+    CHECK(p.initialized == 0);
 }
 
 static void test_explicit_search_paths_only(void)
@@ -368,6 +314,26 @@ static void test_explicit_search_paths_only(void)
     CHECK(weft_loader_find_library(dir, "libonly.so.1", NULL, out,
                                    sizeof(out)) == WEFT_OK);
     CHECK(strcmp(out, lib_path) == 0);
+
+    /* Exact version token selection: libfoo.so.1.bad must never satisfy a
+     * request for libfoo.so.1, and a malformed-only directory has no match. */
+    {
+        char versioned[512];
+        char bad[512];
+        snprintf(versioned, sizeof(versioned), "%s/libfoo.so.1", dir);
+        snprintf(bad, sizeof(bad), "%s/libfoo.so.1.bad", dir);
+        CHECK(write_file(bad, "x") == 0);
+        out[0] = '\0';
+        CHECK(weft_loader_find_library(dir, "libfoo.so.1", NULL, out,
+                                       sizeof(out)) == WEFT_ERR_NOT_FOUND);
+        CHECK(write_file(versioned, "x") == 0);
+        out[0] = '\0';
+        CHECK(weft_loader_find_library(dir, "libfoo.so.1", NULL, out,
+                                       sizeof(out)) == WEFT_OK);
+        CHECK(strcmp(out, versioned) == 0);
+        unlink(versioned);
+        unlink(bad);
+    }
 
     /* Colon separated paths with whitespace trimming and missing dirs. */
     {
@@ -493,188 +459,13 @@ static void test_explicit_search_paths_only(void)
     rmdir(dir);
 }
 
-static void test_odd_names_and_independence(void)
-{
-    weft_loader_policy p;
-    char err[256];
-
-    CHECK(init_default_policy(&p) == WEFT_OK);
-
-    /* Unknown extension / odd version suffixes still classify deterministically */
-    CHECK(weft_loader_decide(&p, "libfoo.dylib", NULL, err, sizeof(err)) ==
-          WEFT_LOAD_DECISION_EMULATED);
-    CHECK(weft_loader_decide(&p, "libfoo.so.", NULL, err, sizeof(err)) ==
-          WEFT_LOAD_DECISION_EMULATED);
-    CHECK(weft_loader_decide(&p, "libfoo.so.1.2.3", NULL, err, sizeof(err)) ==
-          WEFT_LOAD_DECISION_EMULATED);
-    /* "libc.sox" must not match system libc */
-    CHECK(weft_loader_decide(&p, "libc.sox.1", NULL, err, sizeof(err)) ==
-          WEFT_LOAD_DECISION_EMULATED);
-    /* trailing whitespace around input is tolerated */
-    CHECK(weft_loader_decide(&p, "  libc.so.6  ", NULL, err, sizeof(err)) ==
-          WEFT_LOAD_DECISION_WRAPPED);
-
-    /* Bare stem token "libfoo" matches libfoo.so[.version] exactly, not
-     * longer stems such as libfoobar or malformed extensions. */
-    {
-        weft_loader_policy stem;
-        memset(&stem, 0, sizeof(stem));
-        stem.forced_wrapped = "libfoo";
-        CHECK(weft_loader_policy_init(&stem) == WEFT_OK);
-        CHECK(weft_loader_decide(&stem, "libfoo.so", NULL, err,
-                                 sizeof(err)) == WEFT_LOAD_DECISION_WRAPPED);
-        CHECK(weft_loader_decide(&stem, "libfoo.so.1", NULL, err,
-                                 sizeof(err)) == WEFT_LOAD_DECISION_WRAPPED);
-        CHECK(weft_loader_decide(&stem, "/opt/x/libfoo.so.2.3", NULL, err,
-                                 sizeof(err)) == WEFT_LOAD_DECISION_WRAPPED);
-        CHECK(weft_loader_decide(&stem, "libfoobar.so.1", NULL, err,
-                                 sizeof(err)) == WEFT_LOAD_DECISION_EMULATED);
-        CHECK(weft_loader_decide(&stem, "libfoo.sox.1", NULL, err,
-                                 sizeof(err)) == WEFT_LOAD_DECISION_EMULATED);
-        CHECK(weft_loader_decide(&stem, "libfoo", NULL, err, sizeof(err)) ==
-              WEFT_LOAD_DECISION_WRAPPED);
-        weft_loader_policy_free(&stem);
-    }
-
-    /* Two policies are independent. */
-    {
-        weft_loader_policy p2;
-        memset(&p2, 0, sizeof(p2));
-        p2.forced_emulated = "libc.so.6";
-        CHECK(weft_loader_policy_init(&p2) == WEFT_OK);
-        CHECK(weft_loader_decide(&p2, "libc.so.6", NULL, err, sizeof(err)) ==
-              WEFT_LOAD_DECISION_EMULATED);
-        CHECK(weft_loader_decide(&p, "libc.so.6", NULL, err, sizeof(err)) ==
-              WEFT_LOAD_DECISION_WRAPPED);
-        weft_loader_policy_free(&p2);
-    }
-
-    weft_loader_policy_free(&p);
-}
-
-static void test_reinit_owned_and_failure_rollback(void)
-{
-    weft_loader_policy p;
-    char err[256];
-    char *orig_paths = strdup(" /tmp/first : /tmp/second ");
-    char *orig_emulated = strdup("libc.so.6");
-    char *orig_optional = strdup("libopt.so");
-
-    CHECK(orig_paths != NULL && orig_emulated != NULL && orig_optional != NULL);
-    if (!orig_paths || !orig_emulated || !orig_optional) {
-        free(orig_paths);
-        free(orig_emulated);
-        free(orig_optional);
-        return;
-    }
-
-    memset(&p, 0, sizeof(p));
-    p.library_paths = orig_paths;
-    p.forced_emulated = orig_emulated;
-    p.optional_wrapped = orig_optional;
-    p.allow_wrapped_fallback_emulated = 1;
-    CHECK(weft_loader_policy_init(&p) == WEFT_OK);
-    /* Public fields now refer to policy-owned copies. */
-    CHECK(p.library_paths != orig_paths);
-    CHECK(p.forced_emulated != orig_emulated);
-    CHECK(p.optional_wrapped != orig_optional);
-    CHECK(strcmp(p.library_paths, " /tmp/first : /tmp/second ") == 0);
-    CHECK(strcmp(p.forced_emulated, "libc.so.6") == 0);
-    CHECK(strcmp(p.optional_wrapped, "libopt.so") == 0);
-    CHECK(weft_loader_decide(&p, "libc.so.6", NULL, err, sizeof(err)) ==
-          WEFT_LOAD_DECISION_EMULATED);
-    CHECK(weft_loader_decide(&p, "libopt.so.2", NULL, err, sizeof(err)) ==
-          WEFT_LOAD_DECISION_WRAPPED);
-
-    /* Caller releases original strings immediately after init. */
-    free(orig_paths);
-    free(orig_emulated);
-    free(orig_optional);
-    orig_paths = orig_emulated = orig_optional = NULL;
-
-    /* Re-init without touching public fields must not touch freed originals. */
-    CHECK(weft_loader_policy_init(&p) == WEFT_OK);
-    CHECK(strcmp(p.library_paths, " /tmp/first : /tmp/second ") == 0);
-    CHECK(strcmp(p.forced_emulated, "libc.so.6") == 0);
-    CHECK(strcmp(p.optional_wrapped, "libopt.so") == 0);
-    CHECK(weft_loader_decide(&p, "libc.so.6", NULL, err, sizeof(err)) ==
-          WEFT_LOAD_DECISION_EMULATED);
-    CHECK(weft_loader_decide(&p, "libopt.so.2", NULL, err, sizeof(err)) ==
-          WEFT_LOAD_DECISION_WRAPPED);
-
-    /* Failed re-init (conflict) keeps the old configuration live and valid. */
-    p.forced_wrapped = "libc.so.6";
-    CHECK(weft_loader_policy_init(&p) == WEFT_ERR_CONFLICT);
-    CHECK(strcmp(p.library_paths, " /tmp/first : /tmp/second ") == 0);
-    CHECK(strcmp(p.forced_emulated, "libc.so.6") == 0);
-    CHECK(strcmp(p.optional_wrapped, "libopt.so") == 0);
-    CHECK(weft_loader_decide(&p, "libc.so.6", NULL, err, sizeof(err)) ==
-          WEFT_LOAD_DECISION_EMULATED);
-    CHECK(weft_loader_decide(&p, "libopt.so.2", NULL, err, sizeof(err)) ==
-          WEFT_LOAD_DECISION_WRAPPED);
-
-    /* Failed re-init (invalid forced path) also keeps old state untouched. */
-    p.forced_wrapped = "/bad/path/libfoo.so";
-    CHECK(weft_loader_policy_init(&p) == WEFT_ERR_INVALID);
-    CHECK(strcmp(p.forced_emulated, "libc.so.6") == 0);
-    CHECK(weft_loader_decide(&p, "libopt.so.2", NULL, err, sizeof(err)) ==
-          WEFT_LOAD_DECISION_WRAPPED);
-
-    /* Successful re-init after replacing public fields swaps owned copies. */
-    p.forced_wrapped = NULL;
-    p.library_paths = "/tmp/new : /tmp/newer";
-    CHECK(weft_loader_policy_init(&p) == WEFT_OK);
-    CHECK(strcmp(p.library_paths, "/tmp/new : /tmp/newer") == 0);
-    CHECK(weft_loader_decide(&p, "libc.so.6", NULL, err, sizeof(err)) ==
-          WEFT_LOAD_DECISION_EMULATED);
-
-    /* Clearing a public field and re-initing removes that option. */
-    p.optional_wrapped = NULL;
-    CHECK(weft_loader_policy_init(&p) == WEFT_OK);
-    CHECK(weft_loader_decide(&p, "libopt.so.2", NULL, err, sizeof(err)) ==
-          WEFT_LOAD_DECISION_EMULATED);
-
-    weft_loader_policy_free(&p);
-    /* Public fields that aliased owned copies are cleared by free(). */
-    CHECK(p.library_paths == NULL);
-    CHECK(p.forced_emulated == NULL);
-    CHECK(p.optional_wrapped == NULL);
-}
-
-static void test_duplicate_entries_and_reinit(void)
-{
-    weft_loader_policy p;
-    char err[256];
-
-    /* Duplicate non-conflicting entries are harmless. */
-    memset(&p, 0, sizeof(p));
-    p.forced_wrapped = "libfoo.so:libfoo.so.1:libfoo.so";
-    p.forced_emulated = "libbar.so:libbar.so";
-    CHECK(weft_loader_policy_init(&p) == WEFT_OK);
-    CHECK(weft_loader_decide(&p, "libfoo.so.1", NULL, err, sizeof(err)) ==
-          WEFT_LOAD_DECISION_WRAPPED);
-    CHECK(weft_loader_decide(&p, "libbar.so.2", NULL, err, sizeof(err)) ==
-          WEFT_LOAD_DECISION_EMULATED);
-
-    /* Reinitializing an already initialized policy is supported. */
-    p.forced_wrapped = NULL;
-    p.forced_emulated = NULL;
-    CHECK(weft_loader_policy_init(&p) == WEFT_OK);
-    CHECK(weft_loader_decide(&p, "libfoo.so.1", NULL, err, sizeof(err)) ==
-          WEFT_LOAD_DECISION_EMULATED);
-    weft_loader_policy_free(&p);
-}
-
 int main(void)
 {
-    test_forced_lists_priority();
-    test_system_defaults_and_optional_libs();
-    test_wrapped_symbol_fallback();
+    test_system_default_classification();
+    test_token_boundaries();
     test_invalid_inputs_and_errors();
+    test_policy_lifecycle_paths();
     test_explicit_search_paths_only();
-    test_odd_names_and_independence();
-    test_duplicate_entries_and_reinit();
-    test_reinit_owned_and_failure_rollback();
 
     if (g_failures) {
         fprintf(stderr, "loader_policy: %d/%d checks FAILED\n", g_failures,

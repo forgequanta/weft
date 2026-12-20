@@ -19,6 +19,7 @@ if(NOT WEFT_FFI_INCLUDE_DIR)
 endif()
 
 include(cmake/WeftSources.cmake)
+include(cmake/WeftEngine.cmake)
 
 # Public headers are available to all weft targets and tests.
 add_library(weft_core STATIC $<TARGET_OBJECTS:weft_objects>)
@@ -41,6 +42,9 @@ target_include_directories(weft PRIVATE
 target_link_libraries(weft PRIVATE
     "${WEFT_FFI_LIBRARY}" Threads::Threads ${CMAKE_DL_LIBS} m)
 target_link_options(weft PRIVATE -Wl,--no-as-needed)
+# libweft.so loads libweft-engine.so from $ORIGIN at runtime; make the engine
+# build an explicit dependency of the public library.
+add_dependencies(weft weft-engine)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/weft.map")
     target_link_options(weft PRIVATE
         "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/weft.map")
@@ -50,4 +54,7 @@ endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/WeftTests.cmake")
     include(cmake/WeftTests.cmake)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/WeftSanitizers.cmake")
+    include(cmake/WeftSanitizers.cmake)
 endif()

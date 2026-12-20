@@ -10,6 +10,10 @@
 extern "C" {
 #endif
 
+/* Sentinel value stored in the extra slot after the declared LoongArch64 host
+ * va_list image slots (internal/test-shared contract; not a public ABI). */
+#define WEFT_HOST_VA_LIST_SENTINEL UINT64_C(0x53454E54494E454C)
+
 /*
  * Variadic hostfunc dispatch extension (task 4.4).
  *
@@ -30,12 +34,10 @@ extern "C" {
  *    registers/stack until NULL; include_terminator includes/excludes the
  *    NULL sentinel in the host variadic call list.
  *
- * Direct guest stack access window used by the 3.5 frame decoder when
- * bridge frame memory hooks are not supplied. Callers with fake guest
- * stacks must provide at least this many accessible bytes starting at
- * [rsp+8].
+ * Stack arguments and A-tail va_list/register-save/overflow slots are read
+ * lazily through bridge frame mem hooks or validated against stack_lo/hi
+ * bounds (see src/abi/frame.c); no fixed 4096-byte stack window is assumed.
  */
-#define WEFT_BRIDGE_VAARGS_STACK_WINDOW 4096u
 
 /* Delegate fixed entries to 4.2; handle variadic/A entries here. */
 int weft_bridge_vaargs_call_entry(const weft_reg_entry *entry,

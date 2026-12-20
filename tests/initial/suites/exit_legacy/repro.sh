@@ -10,10 +10,16 @@
 # in the log (or a visible signal/timeout).
 #
 # Success semantics:
-#   - Default: return 0 only when a defect attempt is reproduced (visible
-#     signal/non-42 exit/nonzero exit/timeout, OR exit 42 accompanied by the
-#     box64 "Sigfault/Segbus while quitting" hidden-crash marker). Return
-#     non-zero if every attempt exits 42 cleanly (not reproduced -> FAIL).
+#   - Default: return 0 only when a defect attempt is reproduced with one of
+#     the exact expected legacy-baseline outcomes:
+#       * crash: SIGSEGV (shell rc 139) or SIGBUS (shell rc 135);
+#       * hidden-crash: exit code 42 accompanied by the box64
+#         "Sigfault/Segbus while quitting" marker;
+#       * timeout: rc 124/137 after the runner reached guest_exit(42)
+#         (SIGALRM/external timeout while workers race teardown).
+#     Clean exit 42, rc 7 ("guest_exit returned"), unexpected signals, or any
+#     other non-42 exit (e.g. harness/usage error) are NOT reproduced.
+#     Return non-zero unless every attempt is clean/unexpected (not reproduced).
 #   - --no-crash: observation mode, single attempt. It never prints [PASS].
 #     If crash evidence is observed it prints [OBS] and returns 0; if no crash
 #     is observed it prints [FAIL] and returns non-zero (no false PASS).
@@ -102,7 +108,10 @@ case "$ITERS" in ''|*[!0-9]*|0) echo "[FAIL] repro: invalid --iters: $ITERS" >&2
 case "$TIMEOUT_SEC" in ''|*[!0-9]*|0) echo "[FAIL] repro: invalid --timeout: $TIMEOUT_SEC" >&2; exit 2;; esac
 
 mkdir -p "$OUT_DIR" || exit 1
-WORK_DIR="$(mktemp -d "$OUT_DIR/work.XXXXXX")" || exit 1
+WORK_DIR="$(mktemp -d "$OUT_DIR/work.XXXXXX")" || {
+    echo "[FAIL] repro.setup: mktemp failed under $OUT_DIR" >&2
+    exit 1
+}
 cleanup() {
     rm -rf "$WORK_DIR"
 }
@@ -188,9 +197,17 @@ run_attempt() {
         hidden=1
     fi
 
-    if [ "$rc" -eq 124 ]; then
-        ATTEMPT_KIND="timeout"
-        ATTEMPT_DETAIL="timeout after ${TIMEOUT_SEC}s (or external ${ext_timeout}s)"
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+        if grep -q '^\[TIMEOUT\]' "$log"; then
+            ATTEMPT_KIND="timeout"
+            ATTEMPT_DETAIL="runner alarm timeout after ${TIMEOUT_SEC}s while guest_exit(42) was terminating"
+        elif [ "$rc" -eq 137 ]; then
+            ATTEMPT_KIND="timeout"
+            ATTEMPT_DETAIL="external timeout SIGKILL after ${ext_timeout}s while guest_exit(42) was terminating"
+        else
+            ATTEMPT_KIND="timeout"
+            ATTEMPT_DETAIL="external timeout after ${ext_timeout}s while guest_exit(42) was terminating"
+        fi
     elif [ "$rc" -eq 42 ] && [ "$hidden" -eq 1 ]; then
         ATTEMPT_KIND="hidden-crash"
         local count
@@ -199,23 +216,31 @@ run_attempt() {
     elif [ "$rc" -eq 42 ]; then
         ATTEMPT_KIND="normal-42"
         ATTEMPT_DETAIL="clean exit code 42 (no crash evidence)"
-    elif [ "$rc" -gt 128 ]; then
+    elif [ "$rc" -eq 139 ] || [ "$rc" -eq 135 ]; then
         local sig=$((rc - 128))
         ATTEMPT_KIND="crash"
-        ATTEMPT_DETAIL="terminated by signal $sig (shell rc=$rc)"
+        if [ "$sig" -eq 11 ]; then
+            ATTEMPT_DETAIL="terminated by SIGSEGV (shell rc=$rc)"
+        else
+            ATTEMPT_DETAIL="terminated by SIGBUS (shell rc=$rc)"
+        fi
     elif [ "$rc" -eq 7 ]; then
-        ATTEMPT_KIND="no-exit-return"
-        ATTEMPT_DETAIL="guest_exit returned without terminating process"
+        ATTEMPT_KIND="unexpected-return"
+        ATTEMPT_DETAIL="guest_exit returned without terminating process (rc=7, not baseline crash evidence)"
+    elif [ "$rc" -gt 128 ]; then
+        local sig=$((rc - 128))
+        ATTEMPT_KIND="unexpected-signal"
+        ATTEMPT_DETAIL="terminated by unexpected signal $sig (shell rc=$rc; expected SIGSEGV/SIGBUS)"
     else
         ATTEMPT_KIND="other-non42"
-        ATTEMPT_DETAIL="exit code $rc (not 42)"
+        ATTEMPT_DETAIL="unexpected exit code $rc (not 42; not baseline crash evidence)"
     fi
     return 0
 }
 
 is_reproduced_kind() {
     case "$1" in
-        crash|hidden-crash|timeout|no-exit-return|other-non42) return 0 ;;
+        crash|hidden-crash|timeout) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -265,5 +290,5 @@ for attempt in $(seq 1 "$ATTEMPTS"); do
     fi
 done
 
-echo "[FAIL] exit_legacy.not_reproduced: all $ATTEMPTS attempt(s) exited 42 cleanly without crash evidence; strengthen pressure"
+echo "[FAIL] exit_legacy.not_reproduced: all $ATTEMPTS attempt(s) lacked the exact expected SIGSEGV/SIGBUS or hidden-crash/timeout evidence (clean 42 or unexpected exit); strengthen pressure or inspect logs"
 exit 1

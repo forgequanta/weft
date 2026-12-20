@@ -12,6 +12,7 @@
  * pre-map, and an illegal guest access is diagnosable in an isolated child.
  */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -32,6 +33,126 @@
 
 static int g_pass = 0;
 static int g_fail = 0;
+static int g_skipped = 0;
+
+#ifndef WEFT_TEST_SKIP_RETURN_CODE
+#define WEFT_TEST_SKIP_RETURN_CODE 77
+#endif
+
+static char g_mem_tmpdir[512];
+static int g_mem_tmpdir_active = 0;
+
+static void remove_mem_tree(const char *path)
+{
+    DIR *d = opendir(path);
+    if (d != NULL) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            char child[1024];
+            struct stat st;
+            if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
+                continue;
+            if (snprintf(child, sizeof(child), "%s/%s", path, e->d_name) >=
+                (int)sizeof(child))
+                continue;
+            if (lstat(child, &st) == 0 && S_ISDIR(st.st_mode))
+                remove_mem_tree(child);
+            else
+                unlink(child);
+        }
+        closedir(d);
+    }
+    rmdir(path);
+}
+
+static void cleanup_mem_tmpdir(void)
+{
+    if (g_mem_tmpdir_active && g_mem_tmpdir[0] != '\0') {
+        remove_mem_tree(g_mem_tmpdir);
+        g_mem_tmpdir_active = 0;
+        g_mem_tmpdir[0] = '\0';
+    }
+}
+
+static void cleanup_mem_tmpdir_signal(int sig)
+{
+    cleanup_mem_tmpdir();
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static int make_mem_tmpdir(char *out, size_t cap, const char *prefix)
+{
+    const char *base = getenv("TMPDIR");
+    int n;
+    if (base == NULL || base[0] == '\0')
+        base = "/tmp";
+    n = snprintf(out, cap, "%s/%s.XXXXXX", base, prefix);
+    if (n <= 0 || (size_t)n >= cap)
+        return 0;
+    if (mkdtemp(out) == NULL)
+        return 0;
+    snprintf(g_mem_tmpdir, sizeof(g_mem_tmpdir), "%s", out);
+    g_mem_tmpdir_active = 1;
+    {
+        static int registered = 0;
+        if (!registered) {
+            atexit(cleanup_mem_tmpdir);
+            signal(SIGINT, cleanup_mem_tmpdir_signal);
+            signal(SIGTERM, cleanup_mem_tmpdir_signal);
+            registered = 1;
+        }
+    }
+    return 1;
+}
+
+static int test_force_no_engine(void)
+{
+    const char *v = getenv("WEFT_FORCE_NO_ENGINE");
+    return v != NULL && v[0] != '\0' && strcmp(v, "0") != 0;
+}
+
+static int test_force_no_zig(void)
+{
+    const char *v = getenv("WEFT_FORCE_NO_ZIG");
+    return v != NULL && v[0] != '\0' && strcmp(v, "0") != 0;
+}
+
+static int test_zig_available(void)
+{
+    if (test_force_no_zig())
+        return 0;
+    return system("command -v zig >/dev/null 2>&1") == 0;
+}
+
+static int test_engine_available(char *reason, size_t cap)
+{
+    const char *envp;
+    const char *cands[5];
+    int n = 0;
+
+    if (test_force_no_engine()) {
+        snprintf(reason, cap,
+                 "WEFT_FORCE_NO_ENGINE is set; engine integration not run");
+        return 0;
+    }
+    envp = getenv("WEFT_ENGINE_PATH");
+    if (envp != NULL && envp[0] != '\0')
+        cands[n++] = envp;
+    cands[n++] = "./libweft-engine.so";
+    cands[n++] = "build/libweft-engine.so";
+    cands[n++] = "libweft-engine.so";
+    cands[n] = NULL;
+    for (int i = 0; cands[i] != NULL; ++i) {
+        void *lib = dlopen(cands[i], RTLD_NOW | RTLD_LOCAL);
+        if (lib != NULL) {
+            dlclose(lib);
+            return 1;
+        }
+    }
+    snprintf(reason, cap, "libweft-engine.so not available (%s)", dlerror());
+    return 0;
+}
 
 #define CHECK(cond)                                                        \
     do {                                                                   \
@@ -412,6 +533,8 @@ static void default_cfg(weft_config *cfg)
     cfg->dynarec = -1;
     cfg->trace = 0;
     cfg->exit_policy = WEFT_EXIT_LINUX;
+    cfg->struct_size = sizeof(*cfg);
+    cfg->abi_version = WEFT_ABI_VERSION;
 }
 
 #define CHILD_REQUIRE(cond, msg)                                           \
@@ -435,6 +558,40 @@ static int check_pattern(const unsigned char *p, size_t len, unsigned char seed)
         if (p[i] != (unsigned char)(seed ^ (unsigned char)(i * 31u)))
             return (int)i + 1;
     return 0;
+}
+
+static int maps_perms_ok(uint64_t addr, size_t len, const char *want)
+{
+    FILE *f = fopen("/proc/self/maps", "r");
+    char line[512];
+    uint64_t off;
+
+    if (f == NULL)
+        return 0;
+    for (off = 0; off < len; off += 4096) {
+        uint64_t page = addr + off;
+        int found = 0;
+        rewind(f);
+        while (fgets(line, sizeof(line), f) != NULL) {
+            unsigned long long s = 0, e = 0;
+            char perms[8] = {0};
+            if (sscanf(line, "%llx-%llx %7s", &s, &e, perms) == 3 &&
+                page >= (uint64_t)s && page < (uint64_t)e) {
+                found = 1;
+                if (strncmp(perms, want, strlen(want)) != 0) {
+                    fclose(f);
+                    return 0;
+                }
+                break;
+            }
+        }
+        if (!found) {
+            fclose(f);
+            return 0;
+        }
+    }
+    fclose(f);
+    return 1;
 }
 
 struct integ_args {
@@ -518,7 +675,12 @@ static int child_file_fixed(void *arg)
     unsigned char *map;
     int rc;
 
-    snprintf(path, sizeof(path), "/tmp/weft-mem-int-XXXXXX");
+    {
+        const char *base = getenv("TMPDIR");
+        if (base == NULL || base[0] == '\0')
+            base = "/tmp";
+        snprintf(path, sizeof(path), "%s/weft-mem-int-XXXXXX", base);
+    }
     fd = mkstemp(path);
     CHILD_REQUIRE(fd >= 0, "mkstemp");
     unlink(path);
@@ -659,6 +821,499 @@ static int child_illegal_access(void *arg)
     return 0;
 }
 
+typedef int (*child_madv_fn)(uint64_t, uint64_t, int);
+
+static int child_check_host_advice_region(const char *region,
+                                          unsigned char *map, size_t len,
+                                          unsigned char seed,
+                                          child_madv_fn madv,
+                                          child_madv_fn pmadv)
+{
+    struct advice_case {
+        int advice;
+        const char *label;
+    };
+    static const struct advice_case advices[] = {
+        {MADV_DONTNEED, "MADV_DONTNEED"},
+        {MADV_FREE, "MADV_FREE"},
+        {MADV_REMOVE, "MADV_REMOVE"},
+    };
+    static const struct advice_case posix_advices[] = {
+        {POSIX_MADV_DONTNEED, "POSIX_MADV_DONTNEED"},
+        {POSIX_MADV_NORMAL, "POSIX_MADV_NORMAL"},
+    };
+    int failures = 0;
+    size_t i;
+
+    for (i = 0; i < sizeof(advices) / sizeof(advices[0]); i++) {
+        int rc;
+        fill_pattern(map, len, seed);
+        rc = madv((uint64_t)(uintptr_t)map, (uint64_t)len,
+                  advices[i].advice);
+        if (rc == 0) {
+            fprintf(stderr,
+                    "child FAIL: guest madvise(%s) over host %s unexpectedly "
+                    "succeeded\n", advices[i].label, region);
+            failures++;
+        } else if (rc != EPERM && rc != EINVAL) {
+            fprintf(stderr,
+                    "child FAIL: guest madvise(%s) over host %s returned %d "
+                    "(expected EPERM/EINVAL)\n",
+                    advices[i].label, region, rc);
+            failures++;
+        }
+        if (check_pattern(map, len, seed) != 0) {
+            fprintf(stderr,
+                    "child FAIL: host %s content changed after madvise(%s)\n",
+                    region, advices[i].label);
+            failures++;
+        }
+    }
+    for (i = 0; i < sizeof(posix_advices) / sizeof(posix_advices[0]); i++) {
+        int rc;
+        fill_pattern(map, len, seed);
+        rc = pmadv((uint64_t)(uintptr_t)map, (uint64_t)len,
+                   posix_advices[i].advice);
+        if (rc == 0) {
+            fprintf(stderr,
+                    "child FAIL: guest posix_madvise(%s) over host %s "
+                    "unexpectedly succeeded\n",
+                    posix_advices[i].label, region);
+            failures++;
+        } else if (rc != EPERM && rc != EINVAL) {
+            fprintf(stderr,
+                    "child FAIL: guest posix_madvise(%s) over host %s returned "
+                    "%d (expected EPERM/EINVAL)\n",
+                    posix_advices[i].label, region, rc);
+            failures++;
+        }
+        if (check_pattern(map, len, seed) != 0) {
+            fprintf(stderr,
+                    "child FAIL: host %s content changed after "
+                    "posix_madvise(%s)\n", region, posix_advices[i].label);
+            failures++;
+        }
+    }
+    return failures;
+}
+
+static int child_check_host_posix_extra(const char *region,
+                                        unsigned char *map, size_t len,
+                                        unsigned char seed,
+                                        child_madv_fn pmadv)
+{
+    struct advice_case {
+        int advice;
+        const char *label;
+    };
+    static const struct advice_case advices[] = {
+        {POSIX_MADV_NORMAL, "POSIX_MADV_NORMAL"},
+        {POSIX_MADV_WILLNEED, "POSIX_MADV_WILLNEED"},
+        {POSIX_MADV_SEQUENTIAL, "POSIX_MADV_SEQUENTIAL"},
+        {POSIX_MADV_RANDOM, "POSIX_MADV_RANDOM"},
+    };
+    int failures = 0;
+    size_t i;
+
+    for (i = 0; i < sizeof(advices) / sizeof(advices[0]); i++) {
+        int rc;
+        fill_pattern(map, len, seed);
+        rc = pmadv((uint64_t)(uintptr_t)map, (uint64_t)len,
+                   advices[i].advice);
+        if (rc == 0) {
+            fprintf(stderr,
+                    "child FAIL: guest posix_madvise(%s) over host %s "
+                    "unexpectedly succeeded\n", advices[i].label, region);
+            failures++;
+        } else if (rc != EPERM && rc != EINVAL) {
+            fprintf(stderr,
+                    "child FAIL: guest posix_madvise(%s) over host %s returned "
+                    "%d (expected EPERM/EINVAL)\n",
+                    advices[i].label, region, rc);
+            failures++;
+        }
+        if (check_pattern(map, len, seed) != 0) {
+            fprintf(stderr,
+                    "child FAIL: host %s content changed after "
+                    "posix_madvise(%s)\n", region, advices[i].label);
+            failures++;
+        }
+    }
+    return failures;
+}
+
+static int child_madvise_host(void *arg)
+{
+    struct integ_args *a = (struct integ_args *)arg;
+    weft_config cfg;
+    weft_ctx *w;
+    void *h, *stub;
+    child_madv_fn madv;
+    child_madv_fn pmadv;
+    int (*legal_check)(void);
+    long ps = sysconf(_SC_PAGESIZE);
+    size_t len;
+    unsigned char *map;
+    int failures = 0;
+
+    CHILD_REQUIRE(ps > 0, "sysconf page size");
+    len = (size_t)ps * 4;
+    map = (unsigned char *)mmap(NULL, len, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHILD_REQUIRE(map != MAP_FAILED, "host private mmap");
+    fill_pattern(map, len, 0x61);
+
+    default_cfg(&cfg);
+    cfg.log_path = a->log_path;
+    w = g_api.load(&cfg);
+    CHILD_REQUIRE(w != NULL, "weft_load");
+    h = g_api.dlopen_fn(w, a->guest, RTLD_NOW);
+    CHILD_REQUIRE(h != NULL, "dlopen guest");
+    stub = g_api.dlsym_sig_fn(w, h, "mem_madvise", "iFLLi");
+    CHILD_REQUIRE(stub != NULL, "dlsym mem_madvise");
+    memcpy(&madv, &stub, sizeof(madv));
+    stub = g_api.dlsym_sig_fn(w, h, "mem_posix_madvise", "iFLLi");
+    CHILD_REQUIRE(stub != NULL, "dlsym mem_posix_madvise");
+    memcpy(&pmadv, &stub, sizeof(pmadv));
+    stub = g_api.dlsym_sig_fn(w, h, "mem_guest_madvise_check", "iFv");
+    CHILD_REQUIRE(stub != NULL, "dlsym mem_guest_madvise_check");
+    memcpy(&legal_check, &stub, sizeof(legal_check));
+
+    failures += child_check_host_advice_region(
+        "private anonymous mapping", map, len, 0x61, madv, pmadv);
+    {
+        int rc = legal_check();
+        if (rc != 0) {
+            fprintf(stderr,
+                    "child FAIL: legal guest mmap/madvise(DONTNEED) failed "
+                    "rc=%d\n", rc);
+            failures++;
+        }
+    }
+
+    g_api.dlclose_fn(w, h);
+    CHILD_REQUIRE(g_api.unload(w) == WEFT_OK, "unload");
+    munmap(map, len);
+    return failures == 0 ? 0 : 1;
+}
+
+static int child_madvise_host_shared(void *arg)
+{
+    struct integ_args *a = (struct integ_args *)arg;
+    weft_config cfg;
+    weft_ctx *w;
+    void *h, *stub;
+    child_madv_fn madv;
+    child_madv_fn pmadv;
+    long ps = sysconf(_SC_PAGESIZE);
+    size_t len;
+    unsigned char *map;
+    int failures = 0;
+
+    CHILD_REQUIRE(ps > 0, "sysconf page size");
+    len = (size_t)ps * 4;
+    map = (unsigned char *)mmap(NULL, len, PROT_READ | PROT_WRITE,
+                                MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    CHILD_REQUIRE(map != MAP_FAILED, "host shared mmap");
+    fill_pattern(map, len, 0x72);
+
+    default_cfg(&cfg);
+    cfg.log_path = a->log_path;
+    w = g_api.load(&cfg);
+    CHILD_REQUIRE(w != NULL, "weft_load");
+    h = g_api.dlopen_fn(w, a->guest, RTLD_NOW);
+    CHILD_REQUIRE(h != NULL, "dlopen guest");
+    stub = g_api.dlsym_sig_fn(w, h, "mem_madvise", "iFLLi");
+    CHILD_REQUIRE(stub != NULL, "dlsym mem_madvise");
+    memcpy(&madv, &stub, sizeof(madv));
+    stub = g_api.dlsym_sig_fn(w, h, "mem_posix_madvise", "iFLLi");
+    CHILD_REQUIRE(stub != NULL, "dlsym mem_posix_madvise");
+    memcpy(&pmadv, &stub, sizeof(pmadv));
+
+    failures += child_check_host_advice_region(
+        "shared anonymous mapping", map, len, 0x72, madv, pmadv);
+    failures += child_check_host_posix_extra(
+        "shared anonymous mapping", map, len, 0x72, pmadv);
+
+    g_api.dlclose_fn(w, h);
+    CHILD_REQUIRE(g_api.unload(w) == WEFT_OK, "unload");
+    munmap(map, len);
+    return failures == 0 ? 0 : 1;
+}
+
+static int child_posix_madvise_non_dontneed(void *arg)
+{
+    struct integ_args *a = (struct integ_args *)arg;
+    weft_config cfg;
+    weft_ctx *w;
+    void *h, *stub;
+    child_madv_fn pmadv;
+    long ps = sysconf(_SC_PAGESIZE);
+    size_t len;
+    unsigned char *map;
+    int failures = 0;
+
+    CHILD_REQUIRE(ps > 0, "sysconf page size");
+    len = (size_t)ps * 4;
+    map = (unsigned char *)mmap(NULL, len, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHILD_REQUIRE(map != MAP_FAILED, "host private mmap");
+    fill_pattern(map, len, 0x63);
+
+    default_cfg(&cfg);
+    cfg.log_path = a->log_path;
+    w = g_api.load(&cfg);
+    CHILD_REQUIRE(w != NULL, "weft_load");
+    h = g_api.dlopen_fn(w, a->guest, RTLD_NOW);
+    CHILD_REQUIRE(h != NULL, "dlopen guest");
+    stub = g_api.dlsym_sig_fn(w, h, "mem_posix_madvise", "iFLLi");
+    CHILD_REQUIRE(stub != NULL, "dlsym mem_posix_madvise");
+    memcpy(&pmadv, &stub, sizeof(pmadv));
+
+    failures += child_check_host_posix_extra(
+        "private anonymous mapping", map, len, 0x63, pmadv);
+
+    g_api.dlclose_fn(w, h);
+    CHILD_REQUIRE(g_api.unload(w) == WEFT_OK, "unload");
+    munmap(map, len);
+    return failures == 0 ? 0 : 1;
+}
+
+static int child_madvise_guest_edges(void *arg)
+{
+    struct integ_args *a = (struct integ_args *)arg;
+    weft_config cfg;
+    weft_ctx *w;
+    void *h;
+    char path[256];
+    int fd;
+    const char *base = getenv("TMPDIR");
+    int failures = 0;
+    struct {
+        const char *sym;
+        const char *sig;
+        const char *label;
+    } simple[] = {
+        {"mem_madvise_advice_edge", "iFv", "advice edges"},
+        {"mem_madvise_dontneed_locked_partial", "iFv",
+         "partial DONTNEED_LOCKED"},
+        {"mem_madvise_shared_dontneed", "iFv", "shared DONTNEED"},
+        {"mem_madvise_elf_reject", "iFv", "ELF DONTNEED reject"},
+    };
+    size_t i;
+    int (*mixed)(int);
+
+    if (base == NULL || base[0] == '\0')
+        base = "/tmp";
+    snprintf(path, sizeof(path), "%s/weft-mem-edge-XXXXXX", base);
+    fd = mkstemp(path);
+    CHILD_REQUIRE(fd >= 0, "mkstemp");
+    unlink(path);
+    CHILD_REQUIRE(ftruncate(fd, 64 * 1024) == 0, "ftruncate");
+
+    default_cfg(&cfg);
+    cfg.log_path = a->log_path;
+    w = g_api.load(&cfg);
+    CHILD_REQUIRE(w != NULL, "weft_load");
+    h = g_api.dlopen_fn(w, a->guest, RTLD_NOW);
+    CHILD_REQUIRE(h != NULL, "dlopen guest");
+    for (i = 0; i < sizeof(simple) / sizeof(simple[0]); i++) {
+        void *stub = g_api.dlsym_sig_fn(w, h, simple[i].sym, simple[i].sig);
+        int (*fn)(void);
+        int rc;
+        CHILD_REQUIRE(stub != NULL, simple[i].sym);
+        memcpy(&fn, &stub, sizeof(fn));
+        rc = fn();
+        if (rc != 0) {
+            fprintf(stderr, "child FAIL: %s rc=%d\n", simple[i].label, rc);
+            failures++;
+        }
+    }
+    {
+        void *stub = g_api.dlsym_sig_fn(w, h, "mem_madvise_mixed_file",
+                                        "iFi");
+        int rc;
+        CHILD_REQUIRE(stub != NULL, "mem_madvise_mixed_file");
+        memcpy(&mixed, &stub, sizeof(mixed));
+        rc = mixed(fd);
+        if (rc != 0) {
+            fprintf(stderr, "child FAIL: mixed file DONTNEED rc=%d\n", rc);
+            failures++;
+        }
+    }
+    g_api.dlclose_fn(w, h);
+    CHILD_REQUIRE(g_api.unload(w) == WEFT_OK, "unload");
+    close(fd);
+    return failures == 0 ? 0 : 1;
+}
+
+static int child_brk_fixed_remap(void *arg)
+{
+    struct integ_args *a = (struct integ_args *)arg;
+    weft_config cfg;
+    weft_ctx *w;
+    void *h, *stub;
+    int (*fn)(int64_t, uintptr_t);
+    uint64_t old = 0;
+    uint64_t target;
+    size_t i;
+    int rc;
+
+    default_cfg(&cfg);
+    cfg.log_path = a->log_path;
+    w = g_api.load(&cfg);
+    CHILD_REQUIRE(w != NULL, "weft_load");
+    h = g_api.dlopen_fn(w, a->guest, RTLD_NOW);
+    CHILD_REQUIRE(h != NULL, "dlopen guest");
+    stub = g_api.dlsym_sig_fn(w, h, "mem_brk_fixed_remap_shrink", "iFlL");
+    CHILD_REQUIRE(stub != NULL, "dlsym mem_brk_fixed_remap_shrink");
+    memcpy(&fn, &stub, sizeof(fn));
+    rc = fn(64 * 1024, (uintptr_t)&old);
+    CHILD_REQUIRE(rc == 0, "fixed remap shrink probe");
+    target = old + 0x4000u;
+    CHILD_REQUIRE(maps_perms_ok(target, 0x4000u, "r--p"),
+                  "remapped brk page lost read-only protection");
+    for (i = 0; i < 0x4000u; i++) {
+        unsigned char got =
+            *(volatile unsigned char *)(uintptr_t)(target + i);
+        CHILD_REQUIRE(got == (unsigned char)(0x70u + i * 13u),
+                      "remapped brk page content changed");
+    }
+    g_api.dlclose_fn(w, h);
+    CHILD_REQUIRE(g_api.unload(w) == WEFT_OK, "unload");
+    return 0;
+}
+
+struct brk_probe_arg {
+    const char *guest;
+    const char *log_path;
+    int mode; /* 0 = current-end probe, 1 = access after grow/shrink */
+    int write_flag;
+    uint64_t offset;
+    int64_t grow;
+    uintptr_t marker;
+};
+
+static int wait_limited(pid_t pid, int *status);
+
+static int child_brk_probe(void *arg)
+{
+    struct brk_probe_arg *ba = (struct brk_probe_arg *)arg;
+    weft_config cfg;
+    weft_ctx *w;
+    void *h, *stub;
+    int rc;
+
+    default_cfg(&cfg);
+    cfg.log_path = ba->log_path;
+    w = g_api.load(&cfg);
+    CHILD_REQUIRE(w != NULL, "weft_load");
+    h = g_api.dlopen_fn(w, ba->guest, RTLD_NOW);
+    CHILD_REQUIRE(h != NULL, "dlopen guest");
+    if (ba->mode == 0) {
+        int (*fn)(int, uint64_t, uintptr_t);
+        stub = g_api.dlsym_sig_fn(w, h, "mem_brk_probe", "iFiLL");
+        CHILD_REQUIRE(stub != NULL, "dlsym mem_brk_probe");
+        memcpy(&fn, &stub, sizeof(fn));
+        rc = fn(ba->write_flag, ba->offset, ba->marker);
+    } else {
+        int (*fn)(int64_t, int, uintptr_t);
+        stub = g_api.dlsym_sig_fn(w, h, "mem_brk_grow_shrink_access", "iFliL");
+        CHILD_REQUIRE(stub != NULL, "dlsym mem_brk_grow_shrink_access");
+        memcpy(&fn, &stub, sizeof(fn));
+        rc = fn(ba->grow, ba->write_flag, ba->marker);
+    }
+    if (rc < 0) {
+        fprintf(stderr, "child FAIL: brk probe fixture returned %d\n", rc);
+        _exit(1);
+    }
+    fprintf(stderr,
+            "child FAIL: guest access outside current brk succeeded without "
+            "fault (rc=%d, mode=%d write=%d offset=0x%llx grow=%lld)\n",
+            rc, ba->mode, ba->write_flag,
+            (unsigned long long)ba->offset, (long long)ba->grow);
+    _exit(1);
+}
+
+static int child_brk_grow_legal(void *arg)
+{
+    struct integ_args *a = (struct integ_args *)arg;
+    weft_config cfg;
+    weft_ctx *w;
+    void *h, *stub;
+    int (*fn)(int64_t);
+    int rc;
+
+    default_cfg(&cfg);
+    cfg.log_path = a->log_path;
+    w = g_api.load(&cfg);
+    CHILD_REQUIRE(w != NULL, "weft_load");
+    h = g_api.dlopen_fn(w, a->guest, RTLD_NOW);
+    CHILD_REQUIRE(h != NULL, "dlopen guest");
+    stub = g_api.dlsym_sig_fn(w, h, "mem_brk_grow_probe", "iFl");
+    CHILD_REQUIRE(stub != NULL, "dlsym mem_brk_grow_probe");
+    memcpy(&fn, &stub, sizeof(fn));
+    rc = fn(3 * 4096 + 123);
+    if (rc != 0) {
+        fprintf(stderr,
+                "child FAIL: legal multi-page/non-aligned brk grow/shrink "
+                "failed rc=%d\n", rc);
+        _exit(1);
+    }
+    g_api.dlclose_fn(w, h);
+    CHILD_REQUIRE(g_api.unload(w) == WEFT_OK, "unload");
+    return 0;
+}
+
+static int run_child_fault(int (*fn)(void *), void *arg)
+{
+    struct brk_probe_arg *ba = (struct brk_probe_arg *)arg;
+    long ps = sysconf(_SC_PAGESIZE);
+    unsigned char *marker;
+    pid_t pid;
+    int status = 0;
+    int wait_rc;
+    unsigned char ready;
+
+    if (ps <= 0)
+        return 0;
+    marker = (unsigned char *)mmap(NULL, (size_t)ps,
+                                   PROT_READ | PROT_WRITE,
+                                   MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (marker == MAP_FAILED)
+        return 0;
+    __atomic_store_n(marker, 0, __ATOMIC_RELEASE);
+    ba->marker = (uintptr_t)marker;
+    fflush(stdout);
+    pid = fork();
+    if (pid < 0) {
+        munmap(marker, (size_t)ps);
+        ba->marker = 0;
+        return 0;
+    }
+    if (pid == 0) {
+        int rc = fn(arg);
+        _exit(rc == 0 ? 0 : 1);
+    }
+    wait_rc = wait_limited(pid, &status);
+    ready = __atomic_load_n(marker, __ATOMIC_ACQUIRE);
+    munmap(marker, (size_t)ps);
+    ba->marker = 0;
+    if (wait_rc != 0)
+        return 0;
+    if (!WIFSIGNALED(status) ||
+        (WTERMSIG(status) != SIGSEGV && WTERMSIG(status) != SIGBUS))
+        return 0;
+    if (ready != 0xa5) {
+        fprintf(stderr,
+                "child FAIL runtime.memory: brk target probe did not set the "
+                "readiness marker before terminal signal %d (setup/engine "
+                "crash must not count as PASS)\n", WTERMSIG(status));
+        return 0;
+    }
+    return 1;
+}
+
 static int wait_limited(pid_t pid, int *status)
 {
     struct timespec start, now;
@@ -713,24 +1368,40 @@ int main(void)
     }
 
     {
-        char tmp_template[] = "/tmp/weft-mem-unit.XXXXXX";
-        char *tmpdir = mkdtemp(tmp_template);
+        char tmp_template[512];
+        char *tmpdir;
         char guest_src[512], guest_so[512], log_path[512];
         char cmd[2048];
         struct integ_args args;
         int executable = 1;
+        char skip_reason[512];
 
-        if (!tmpdir) {
-            fprintf(stderr, "FAIL: mkdtemp: %s\n", strerror(errno));
+        if (!make_mem_tmpdir(tmp_template, sizeof(tmp_template),
+                             "weft-mem-unit")) {
+            fprintf(stderr, "FAIL: mkdtemp under TMPDIR: %s\n",
+                    strerror(errno));
             return 1;
+        }
+        tmpdir = tmp_template;
+        if (!test_engine_available(skip_reason, sizeof(skip_reason))) {
+            printf("[SKIP] runtime.memory: %s\n", skip_reason);
+            g_skipped++;
+            executable = 0;
+        } else if (!test_zig_available()) {
+            printf("[SKIP] runtime.memory: zig not available (set "
+                   "WEFT_FORCE_NO_ZIG to force)\n");
+            g_skipped++;
+            executable = 0;
         }
         snprintf(guest_src, sizeof(guest_src), "%s/guest_mem.c", tmpdir);
         snprintf(guest_so, sizeof(guest_so), "%s/guest_mem.so", tmpdir);
         snprintf(log_path, sizeof(log_path), "%s/crash.log", tmpdir);
+        if (executable) {
         {
             FILE *f = fopen(guest_src, "w");
             if (!f) {
                 fprintf(stderr, "FAIL: cannot create guest source\n");
+                cleanup_mem_tmpdir();
                 return 1;
             }
             fputs("#define _GNU_SOURCE\n"
@@ -796,6 +1467,183 @@ int main(void)
                   "    volatile unsigned char *p = (volatile unsigned char*)addr;\n"
                   "    *p = 0x5a;\n"
                   "    return *p;\n"
+                  "}\n"
+                  "EXPORT int mem_madvise(uintptr_t addr, size_t len, int advice) {\n"
+                  "    errno = 0;\n"
+                  "    if (madvise((void*)addr, len, advice) != 0)\n"
+                  "        return errno ? errno : 1;\n"
+                  "    return 0;\n"
+                  "}\n"
+                  "EXPORT int mem_posix_madvise(uintptr_t addr, size_t len, int advice) {\n"
+                  "    return posix_madvise((void*)addr, len, advice);\n"
+                  "}\n"
+                  "EXPORT int mem_guest_madvise_check(void) {\n"
+                  "    size_t len = 64 * 1024, i;\n"
+                  "    unsigned char *p = (unsigned char*)mmap(NULL, len,\n"
+                  "        PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);\n"
+                  "    if (p == MAP_FAILED) return -errno;\n"
+                  "    for (i = 0; i < len; i++) p[i] = (unsigned char)(i + 0x31);\n"
+                  "    if (madvise(p, len, MADV_DONTNEED) != 0) {\n"
+                  "        int e = errno ? errno : 1; munmap(p, len); return -e;\n"
+                  "    }\n"
+                  "    for (i = 0; i < len; i++) if (p[i] != 0) { munmap(p, len); return -2; }\n"
+                  "    munmap(p, len);\n"
+                  "    return 0;\n"
+                  "}\n"
+                  "EXPORT int mem_brk_fixed_remap_shrink(int64_t grow, uintptr_t out_old) {\n"
+                  "    void *old, *grown, *q;\n"
+                  "    uintptr_t target;\n"
+                  "    size_t i;\n"
+                  "    if (grow <= 0 || out_old == 0) return -1;\n"
+                  "    old = sbrk(0);\n"
+                  "    if (old == (void*)-1) return -2;\n"
+                  "    grown = sbrk((intptr_t)grow);\n"
+                  "    if (grown == (void*)-1) return -3;\n"
+                  "    target = (uintptr_t)old + 0x4000u;\n"
+                  "    q = mmap((void*)target, 0x4000u, PROT_READ|PROT_WRITE,\n"
+                  "             MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED, -1, 0);\n"
+                  "    if (q == MAP_FAILED) { int e = errno; (void)sbrk(-(intptr_t)grow); return -(10+e); }\n"
+                  "    if (q != (void*)target) { (void)sbrk(-(intptr_t)grow); return -4; }\n"
+                  "    for (i = 0; i < 0x4000u; i++) ((unsigned char*)q)[i] = (unsigned char)(0x70u + i * 13u);\n"
+                  "    if (mprotect(q, 0x4000u, PROT_READ) != 0) {\n"
+                  "        int e = errno;\n"
+                  "        (void)sbrk(-(intptr_t)grow);\n"
+                  "        return -(60+e);\n"
+                  "    }\n"
+                  "    if (sbrk(-(intptr_t)grow) == (void*)-1) return -5;\n"
+                  "    *(uint64_t*)out_old = (uint64_t)(uintptr_t)old;\n"
+                  "    return 0;\n"
+                  "}\n"
+                  "EXPORT int mem_madvise_advice_edge(void) {\n"
+                  "    const size_t len = 64 * 1024;\n"
+                  "    unsigned char *p = (unsigned char*)mmap(NULL, len, PROT_READ|PROT_WRITE,\n"
+                  "        MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);\n"
+                  "    if (p == MAP_FAILED) return -1;\n"
+                  "    errno = 0;\n"
+                  "    if (madvise(p, 0, 0x7fffffff) == 0 || errno != EINVAL) { munmap(p, len); return -2; }\n"
+                  "    errno = 0;\n"
+                  "    if (madvise(p, 0, MADV_DONTNEED) != 0) { munmap(p, len); return -3; }\n"
+                  "#ifdef MADV_DONTNEED_LOCKED\n"
+                  "    errno = 0;\n"
+                  "    if (madvise(p, 0, MADV_DONTNEED_LOCKED) != 0) { munmap(p, len); return -4; }\n"
+                  "#endif\n"
+                  "    munmap(p, len);\n"
+                  "    return 0;\n"
+                  "}\n"
+                  "EXPORT int mem_madvise_dontneed_locked_partial(void) {\n"
+                  "#ifdef MADV_DONTNEED_LOCKED\n"
+                  "    const size_t len = 64 * 1024;\n"
+                  "    unsigned char *p = (unsigned char*)mmap(NULL, len, PROT_READ|PROT_WRITE,\n"
+                  "        MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);\n"
+                  "    size_t i;\n"
+                  "    if (p == MAP_FAILED) return -1;\n"
+                  "    for (i = 0; i < len; i++) p[i] = (unsigned char)(0x5au ^ (unsigned char)(i * 7u));\n"
+                  "    if (madvise(p + 4096, 4096, MADV_DONTNEED_LOCKED) != 0) {\n"
+                  "        int e = errno; munmap(p, len); return -(100+e);\n"
+                  "    }\n"
+                  "    for (i = 4096; i < 8192; i++) if (p[i] != 0) { munmap(p, len); return -2; }\n"
+                  "    for (i = 0; i < len; i++) {\n"
+                  "        if (i >= 4096 && i < 8192) continue;\n"
+                  "        if (p[i] != (unsigned char)(0x5au ^ (unsigned char)(i * 7u))) { munmap(p, len); return -3; }\n"
+                  "    }\n"
+                  "    munmap(p, len);\n"
+                  "#endif\n"
+                  "    return 0;\n"
+                  "}\n"
+                  "EXPORT int mem_madvise_shared_dontneed(void) {\n"
+                  "    const size_t len = 64 * 1024;\n"
+                  "    unsigned char *p = (unsigned char*)mmap(NULL, len, PROT_READ|PROT_WRITE,\n"
+                  "        MAP_SHARED|MAP_ANONYMOUS, -1, 0);\n"
+                  "    size_t i;\n"
+                  "    if (p == MAP_FAILED) return -1;\n"
+                  "    for (i = 0; i < len; i++) p[i] = (unsigned char)(0xa5u ^ (unsigned char)(i * 3u));\n"
+                  "    if (madvise(p + 4096, 4096, MADV_DONTNEED) != 0) {\n"
+                  "        int e = errno; munmap(p, len); return -(20+e);\n"
+                  "    }\n"
+                  "    for (i = 0; i < len; i++)\n"
+                  "        if (p[i] != (unsigned char)(0xa5u ^ (unsigned char)(i * 3u))) { munmap(p, len); return -2; }\n"
+                  "    if (madvise(p, len, MADV_DONTNEED) != 0) {\n"
+                  "        int e = errno; munmap(p, len); return -(30+e);\n"
+                  "    }\n"
+                  "    for (i = 0; i < len; i++)\n"
+                  "        if (p[i] != (unsigned char)(0xa5u ^ (unsigned char)(i * 3u))) { munmap(p, len); return -3; }\n"
+                  "    munmap(p, len);\n"
+                  "    return 0;\n"
+                  "}\n"
+                  "EXPORT int mem_madvise_mixed_file(int fd) {\n"
+                  "    const size_t len = 128 * 1024;\n"
+                  "    unsigned char *p = (unsigned char*)mmap(NULL, len, PROT_READ|PROT_WRITE,\n"
+                  "        MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);\n"
+                  "    void *q;\n"
+                  "    size_t i;\n"
+                  "    int e;\n"
+                  "    if (p == MAP_FAILED) return -1;\n"
+                  "    for (i = 0; i < len; i++) p[i] = 0x5a;\n"
+                  "    q = mmap(p + 0x4000, 0x4000, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_FIXED, fd, 0);\n"
+                  "    if (q == MAP_FAILED) { e = errno; munmap(p, len); return -(100+e); }\n"
+                  "    if (q != p + 0x4000) { munmap(p, len); return -5; }\n"
+                  "    for (i = 0; i < 0x4000; i++) ((unsigned char*)q)[i] = 0xaa;\n"
+                  "    errno = 0;\n"
+                  "    if (madvise(p + 0x1000, 0x10000, MADV_DONTNEED) == 0) { munmap(p, len); return -6; }\n"
+                  "    e = errno;\n"
+                  "    if (e != EPERM && e != EINVAL && e != ENOMEM) { munmap(p, len); return -7; }\n"
+                  "    if (p[0x1000] != 0x5a) { munmap(p, len); return -8; }\n"
+                  "    if (p[0x4000] != 0xaa || p[0x4fff] != 0xaa) { munmap(p, len); return -9; }\n"
+                  "    munmap(p, len);\n"
+                  "    return 0;\n"
+                  "}\n"
+                  "static int mem_elf_probe_target(void) { return 0x1234; }\n"
+                  "EXPORT int mem_madvise_elf_reject(void) {\n"
+                  "    uintptr_t page = (uintptr_t)&mem_elf_probe_target & ~(uintptr_t)(4096 - 1);\n"
+                  "    errno = 0;\n"
+                  "    if (madvise((void*)page, 4096, MADV_DONTNEED) == 0) return -1;\n"
+                  "    if (errno != EPERM && errno != EINVAL && errno != ENOMEM) return -2;\n"
+                  "    if (mem_elf_probe_target() != 0x1234) return -3;\n"
+                  "    return 0;\n"
+                  "}\n"
+                  "EXPORT int mem_brk_probe(int write_flag, uint64_t offset, uintptr_t marker) {\n"
+                  "    uintptr_t cur = (uintptr_t)sbrk(0);\n"
+                  "    volatile unsigned char *p;\n"
+                  "    if (cur == (uintptr_t)-1 || cur == 0) return -1;\n"
+                  "    if (marker != 0) __atomic_store_n((unsigned char*)marker, 0xa5, __ATOMIC_RELEASE);\n"
+                  "    p = (volatile unsigned char*)(cur + (uintptr_t)offset);\n"
+                  "    if (write_flag) { *p = 0x5a; return *p == 0x5a ? 0 : -2; }\n"
+                  "    (void)*p;\n"
+                  "    return 0;\n"
+                  "}\n"
+                  "EXPORT int mem_brk_grow_probe(int64_t grow) {\n"
+                  "    void *old, *grown;\n"
+                  "    volatile unsigned char *p;\n"
+                  "    uint64_t off;\n"
+                  "    if (grow <= 0) return -1;\n"
+                  "    old = sbrk(0); if (old == (void*)-1) return -2;\n"
+                  "    grown = sbrk((intptr_t)grow);\n"
+                  "    if (grown == (void*)-1) return -(errno ? errno : 3);\n"
+                  "    for (off = 0; off < (uint64_t)grow; off += 4096u) {\n"
+                  "        p = (volatile unsigned char*)((uintptr_t)old + (uintptr_t)off);\n"
+                  "        *p = (unsigned char)(0x40u + off / 4096u);\n"
+                  "        if (*p != (unsigned char)(0x40u + off / 4096u)) return -4;\n"
+                  "    }\n"
+                  "    p = (volatile unsigned char*)((uintptr_t)old + (uintptr_t)grow - 1);\n"
+                  "    *p = 0x5a; if (*p != 0x5a) return -4;\n"
+                  "    if (sbrk(-(intptr_t)grow) == (void*)-1) return -5;\n"
+                  "    return 0;\n"
+                  "}\n"
+                  "EXPORT int mem_brk_grow_shrink_access(int64_t grow, int write_flag, uintptr_t marker) {\n"
+                  "    void *old, *grown;\n"
+                  "    volatile unsigned char *p;\n"
+                  "    if (grow <= 0) return -1;\n"
+                  "    old = sbrk(0); if (old == (void*)-1) return -2;\n"
+                  "    grown = sbrk((intptr_t)grow);\n"
+                  "    if (grown == (void*)-1) return -(errno ? errno : 3);\n"
+                  "    p = (volatile unsigned char*)((uintptr_t)old + (uintptr_t)grow - 1);\n"
+                  "    *p = 0x5a; if (*p != 0x5a) return -4;\n"
+                  "    if (sbrk(-(intptr_t)grow) == (void*)-1) return -5;\n"
+                  "    if (marker != 0) __atomic_store_n((unsigned char*)marker, 0xa5, __ATOMIC_RELEASE);\n"
+                  "    p = (volatile unsigned char*)old;\n"
+                  "    if (write_flag) { *p = 0x6b; return *p == 0x6b ? 0 : -6; }\n"
+                  "    (void)*p;\n"
+                  "    return 0;\n"
                   "}\n", f);
             fclose(f);
         }
@@ -803,8 +1651,10 @@ int main(void)
                  "zig cc -target x86_64-linux-gnu -shared -fPIC -O2 -o '%s' '%s' 2>/dev/null",
                  guest_so, guest_src);
         if (system(cmd) != 0) {
-            fprintf(stderr, "SKIP: zig cc unavailable for memory integration tests\n");
+            fprintf(stderr, "FAIL runtime.memory: zig cc failed for memory integration fixture\n");
+            g_fail++;
             executable = 0;
+        }
         }
         if (executable) {
             args.guest = guest_so;
@@ -812,6 +1662,58 @@ int main(void)
             CHECK(run_child(child_map_fixed_host, &args, 0) == 1);
             CHECK(run_child(child_file_fixed, &args, 0) == 1);
             CHECK(run_child(child_guest_alloc_and_premap, &args, 0) == 1);
+            CHECK(run_child(child_madvise_host, &args, 0) == 1);
+            CHECK(run_child(child_madvise_host_shared, &args, 0) == 1);
+            CHECK(run_child(child_posix_madvise_non_dontneed, &args, 0) == 1);
+            CHECK(run_child(child_madvise_guest_edges, &args, 0) == 1);
+            CHECK(run_child(child_brk_grow_legal, &args, 0) == 1);
+            CHECK(run_child(child_brk_fixed_remap, &args, 0) == 1);
+            {
+                struct brk_probe_arg ba = {0};
+                int ok;
+                ba.guest = guest_so;
+                ba.log_path = log_path;
+                ba.mode = 0;
+                ba.write_flag = 0;
+                ba.offset = 4096;
+                ok = run_child_fault(child_brk_probe, &ba);
+                if (!ok) {
+                    fprintf(stderr,
+                            "FAIL runtime.memory: guest read outside current "
+                            "brk did not fault\n");
+                }
+                CHECK(ok == 1);
+                ba.mode = 0;
+                ba.write_flag = 1;
+                ba.offset = 4096;
+                ok = run_child_fault(child_brk_probe, &ba);
+                if (!ok) {
+                    fprintf(stderr,
+                            "FAIL runtime.memory: guest write outside current "
+                            "brk did not fault\n");
+                }
+                CHECK(ok == 1);
+                ba.mode = 0;
+                ba.write_flag = 0;
+                ba.offset = ((uint64_t)1 << 30) - 4096;
+                ok = run_child_fault(child_brk_probe, &ba);
+                if (!ok) {
+                    fprintf(stderr,
+                            "FAIL runtime.memory: guest read near 1GiB arena "
+                            "end did not fault\n");
+                }
+                CHECK(ok == 1);
+                ba.mode = 1;
+                ba.write_flag = 1;
+                ba.grow = 4096;
+                ok = run_child_fault(child_brk_probe, &ba);
+                if (!ok) {
+                    fprintf(stderr,
+                            "FAIL runtime.memory: guest access to old brk after "
+                            "shrink did not fault\n");
+                }
+                CHECK(ok == 1);
+            }
             unlink(log_path);
             CHECK(run_child(child_illegal_access, &args, SIGSEGV) == 1);
             {
@@ -828,13 +1730,12 @@ int main(void)
                       strstr(log, "offset=0x") != NULL);
             }
         }
-        {
-            char rm_cmd[1024];
-            snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", tmpdir);
-            (void)system(rm_cmd);
-        }
+        cleanup_mem_tmpdir();
     }
 
-    printf("runtime memory tests: %d passed, %d failed\n", g_pass, g_fail);
-    return g_fail == 0 ? 0 : 1;
+    printf("runtime memory tests: %d passed, %d failed, %d skipped\n", g_pass,
+           g_fail, g_skipped);
+    if (g_fail != 0)
+        return 1;
+    return g_skipped > 0 ? WEFT_TEST_SKIP_RETURN_CODE : 0;
 }

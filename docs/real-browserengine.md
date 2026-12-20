@@ -1,9 +1,9 @@
-# 真实 `libbrowserengine-x86_64.so` 接入冒烟与 soak（任务 7.2）
+# 真实 `libbrowserengine-x86_64.so` 接入冒烟与 soak（任务 7.3）
 
-日期：2026-12-17
+日期：2026-12-19
 宿主：LoongArch64（Loongnix 25，Linux 6.6.52-loong64，gcc 14.2，glibc 2.43，zig 0.17.1）
 
-## 1. 环境与真实库
+## 1. 环境与基线
 
 - 真实库：`/opt/baidunetdisk/libbrowserengine-x86_64.so`
   - 大小 18,597,400 bytes；`ELF 64-bit LSB shared object, x86-64`；stripped。
@@ -19,14 +19,81 @@
   - `/opt/baidunetdisk`（应用自带 x86 库与 Electron 应用）
   - `/usr/gnemul/lat-x86_64/{usr/lib/x86_64-linux-gnu,usr/lib,lib/x86_64-linux-gnu,lib}`
 - Weft 构建产物：`build/libweft.so`、`build/libweft-engine.so`（沿用现有构建，
-  不重建 `build/box64`/`libbox64`）。
-- box64 引擎侧前置修复已由主 agent 的 box64 会话合入：
-  - `e135e59fe weft-loader: prefer emulated GTK stack and skip wrapped GTK globals`
-    （使真实库依赖的 GTK/GLib/Pango/Cairo 栈按 emulated 加载，并修复
-    emulated `libgdk-x11` 的 `gdk_display` 全局符号 workaround 空指针崩溃）。
+  不重建 `build/box64`/`libbox64`）。本轮为验证 loader 策略修复执行了
+  `cmake --build build -j`。
+- box64 基线 HEAD：`fb387b49b673ec65be3200e498f8e805746dbd8d`
+  （7.1 的 `wrappedlibdl: raise ERROR_LEN` 提交）。
 - 宿主已具备 `/usr/bin/Xvfb` 与 `xdpyinfo`。
 
-## 2. 交付文件与命令
+### 1.1 修改前失败基线
+
+环境具备真实库，因此 `tests/real/run_browser_engine.sh --smoke --dynarec 0`
+不是 SKIP 而是实际加载真实库，并以 RC=1 失败：
+
+```text
+[INFO] real: running smoke with weft_config.dynarec=0
+[BOX64] Error: Symbol xcb_render_composite_glyphs_32 not found, cannot apply
+        R_X86_64_JUMP_SLOT ... in /usr/gnemul/lat-x86_64/usr/lib/x86_64-linux-gnu/libcairo.so.2
+[BOX64] Error: Symbol xcb_render_pictscreen_next not found ...
+[BOX64] Error: Symbol xcb_render_composite_glyphs_8 not found ...
+[BOX64] Error: Symbol xcb_render_free_glyphs not found ...
+... 共大量 xcb_render_* JUMP_SLOT 缺失 ...
+[BOX64] Error: relocating Plt symbols in elf libcairo.so.2
+[FAIL] real.version.dyn0: weft_dlopen(/opt/baidunetdisk/libbrowserengine-x86_64.so) failed:
+       ... Symbol xcb_render_composite_glyphs_32 not found in library
+       /usr/gnemul/lat-x86_64/usr/lib/x86_64-linux-gnu/libcairo.so.2
+[FAIL] real.smoke.dyn0: runner failed with exit code 1
+```
+
+完整基线日志归档：`/tmp/opencode/r73_baseline_smoke0.log`（本机临时证据）。
+
+### 1.2 根因
+
+- 真实库依赖 emulated `libcairo.so.2`，后者动态需要
+  `libxcb-render.so.0` 的 `xcb_render_composite_glyphs_8/16/32`、
+  `xcb_render_create_radial_gradient`、`xcb_render_query_pict_formats_*`
+  等 35+ 个 `xcb_render_*` 符号。
+- 默认 loader 策略（`src/loader/policy.c` 与 box64
+  `src/box64context.c` 的同一默认表）把 `libxcb-render.so` 与
+  `libxcb-render-util.so` 归入 wrapped，而 box64 的
+  `wrappedlibxcbrender_private.h` 中所需 `xcb_render_composite_glyphs_*` 等 `GO(...)`
+  缺失/大量注释，仅保留 14 项 GO，`wrappedlibxcbrenderutil_private.h` 也仅保留 2 项
+  GO；wrapped
+  `libxcb-render.so.0` 不导出 `libcairo` 所需符号，导致 emulated
+  `libcairo.so.2` 重定位失败。
+- 宿主/gnemul 的 x86 库
+  `/usr/gnemul/lat-x86_64/usr/lib/x86_64-linux-gnu/libxcb-render.so.0`
+  本身完整导出 234 个函数（含全部所需 `xcb_render_*`）。因此最小正确修复是
+  将这两个 xcb 扩展库归为 emulated，由真实 guest 库解析符号，而不是扩充或
+  伪造 wrapped 符号表。
+
+## 2. 根因修复与改动范围
+
+1. **根仓库最小生产修复（未 commit，按 7.3 要求）**
+   - `src/loader/policy.c`：从 `k_default_wrapped[]` 移除
+     `libxcb-render.so`、`libxcb-render-util.so`，并注释说明其 box64 wrapper
+     不完整、必须 emulated。
+   - `tests/real/runner_browser_engine.c`：在 `weft_config` 初始化中补齐当前
+     公共 API 要求的 `cfg.struct_size = sizeof(cfg)` 与
+     `cfg.abi_version = WEFT_ABI_VERSION`，避免真实库配置校验先行失败。
+2. **box64 同步修复（已提交，子模块干净）**
+   - commit：`f30ab73a36acf200900a676b50aa9ab640cf48ef`
+     （parent `fb387b49b673ec65be3200e498f8e805746dbd8d`）
+   - message：`weft-loader: emulate incomplete libxcb-render wrappers`
+   - 文件：`third_party/box64/src/box64context.c`，从
+     `weft_default_wrapped_libs[]` 同步移除 `libxcb-render-util.so` 与
+     `libxcb-render.so`，保持引擎无 hook 默认策略与 `src/loader/policy.c`
+     一致。
+3. **影响范围**：仅这两个库由 wrapped 改为 emulated；其余 X11/xcb/GL/ALSA/
+   Vulkan wrapped 表项不变。未修改系统库、未复制 NBL 二进制、未改
+   `tests/stress/**`、`docs/testing.md`、`docs/perf.md` 或打包/CMake。
+4. **7.4 已同步文档**：`docs/api.md` 与 `docs/architecture.md` 的默认
+   wrapped 表已更新为 75 项（移除 `libxcb-render.so`/`libxcb-render-util.so`，
+   说明其必须 emulated 及 box64 wrapper GO 导出不完整原因）；`docs/testing.md`
+   的 baseline/7.3 结果、`docs/exit.md` 与 `docs/review-findings.md` 已同步；
+   `loader.direct_engine_policy` 锁定 75 项全表与 box64 默认表一致及两库 emulated。
+
+## 3. 交付文件与命令
 
 - `tests/real/run_browser_engine.sh`
   - `--smoke`：检查真实库存在（缺失输出 `[SKIP]` 并返回 0），编译并运行
@@ -57,9 +124,8 @@
 
 ```sh
 cd /home/wgq/workspace/weft
-tests/real/run_browser_engine.sh --compile
 tests/real/run_browser_engine.sh --smoke
-tests/real/run_browser_engine.sh --smoke --no-fork
+tests/real/run_browser_engine.sh --smoke --dynarec 0
 tests/real/run_browser_engine.sh --soak --duration 30
 ```
 
@@ -67,53 +133,42 @@ tests/real/run_browser_engine.sh --soak --duration 30
 `WEFT_REAL_DISPLAY`；`--soak-home DIR` 可指定 soak 使用的 HOME 目录（默认每次
 运行创建临时空 HOME）。
 
-## 3. 实际 smoke 结果
+## 4. 实际 smoke 结果（修复后）
 
-### 3.1 `--compile` / `--no-fork`
+### 4.1 `--smoke --dynarec 0`（约 3 秒，RC=0）
 
 ```text
-$ tests/real/run_browser_engine.sh --compile
-[PASS] real.compile
-
-$ tests/real/run_browser_engine.sh --smoke --no-fork
-...
+$ tests/real/run_browser_engine.sh --smoke --dynarec 0
+[INFO] real: engine=/opt/baidunetdisk/libbrowserengine-x86_64.so
+[INFO] real: build=/home/wgq/workspace/weft/build/libweft.so (+libweft-engine.so)
+[INFO] real: running smoke with weft_config.dynarec=0
+[INFO] real.version.dyn0.version=1.3.7.42 status=47 param0=/tmp/weft-real.OdzDwZ/home/.config/baidunetdisk
 [PASS] real.version.dyn0
+[INFO] real.free_loop.dyn0.free_loop iterations=1000 rss_before_kb=68672 rss_after_kb=68672 rss_growth_kb=0
 [PASS] real.free_loop.dyn0
+[INFO] real.global_init_callback.dyn0.global_init rc=0 global_uninit=0 log_cb_calls=0 event_cb_calls=1 event_type=58 event_payload={"status":"0","text":"百度网盘"} bad_log_cb=0 waited_ms=0
 [PASS] real.global_init_callback.dyn0
-[PASS] real.version.dyn1
-[PASS] real.free_loop.dyn1
-[PASS] real.global_init_callback.dyn1
 [PASS] real.browser_engine_smoke
 （exit 0）
 ```
 
-### 3.2 `--smoke`（默认 dynarec=0 与 dynarec=1，约 4 秒）
+### 4.2 `--smoke`（默认 dynarec=0 与 dynarec=1 两轮，约 6 秒，RC=0）
 
 ```text
 $ tests/real/run_browser_engine.sh --smoke
-[INFO] real: engine=/opt/baidunetdisk/libbrowserengine-x86_64.so
-[INFO] real: build=/home/wgq/workspace/weft/build/libweft.so (+libweft-engine.so)
-[INFO] real: version=ELF 64-bit LSB shared object, x86-64
-[INFO] real: HOME=/tmp/weft-real.XXXXXX/home (isolated temp HOME)
 [INFO] real: running smoke with weft_config.dynarec=0
-[INFO] real.version.dyn0.version=1.3.7.42 status=47 param0=/tmp/weft-real.XXXXXX/home/.config/baidunetdisk
+[INFO] real.version.dyn0.version=1.3.7.42 status=47 param0=/tmp/weft-real.qjAd8J/home/.config/baidunetdisk
 [PASS] real.version.dyn0
-[INFO] real.free_loop.dyn0.free_loop iterations=1000 rss_before_kb=68528 rss_after_kb=68528 rss_growth_kb=0
+[INFO] real.free_loop.dyn0.free_loop iterations=1000 rss_before_kb=67728 rss_after_kb=67728 rss_growth_kb=0
 [PASS] real.free_loop.dyn0
-[INFO] real: guest execve of x86 netdisk_service is unsupported by embedded Weft (no x86-exe CLI re-exec); helper exiting
-ndevice name: tailscale0
-[INFO] real.global_init_callback.dyn0.global_init rc=0 global_uninit=0 log_cb_calls=0 event_cb_calls=1 event_type=58 event_payload={"status":"0","text":"百度网盘"}
- bad_log_cb=0 waited_ms=0
+[INFO] real.global_init_callback.dyn0.global_init rc=0 global_uninit=0 log_cb_calls=0 event_cb_calls=1 event_type=58 event_payload={"status":"0","text":"百度网盘"} bad_log_cb=0 waited_ms=0
 [PASS] real.global_init_callback.dyn0
 [INFO] real: running smoke with weft_config.dynarec=1
-[INFO] real.version.dyn1.version=1.3.7.42 status=47 param0=/tmp/weft-real.XXXXXX/home/.config/baidunetdisk
+[INFO] real.version.dyn1.version=1.3.7.42 status=47 param0=/tmp/weft-real.qjAd8J/home/.config/baidunetdisk
 [PASS] real.version.dyn1
-[INFO] real.free_loop.dyn1.free_loop iterations=1000 rss_before_kb=104880 rss_after_kb=104880 rss_growth_kb=0
+[INFO] real.free_loop.dyn1.free_loop iterations=1000 rss_before_kb=103216 rss_after_kb=103216 rss_growth_kb=0
 [PASS] real.free_loop.dyn1
-[INFO] real: guest execve of x86 netdisk_service is unsupported by embedded Weft (no x86-exe CLI re-exec); helper exiting
-ndevice name: tailscale0
-[INFO] real.global_init_callback.dyn1.global_init rc=0 global_uninit=0 log_cb_calls=0 event_cb_calls=1 event_type=58 event_payload={"status":"0","text":"百度网盘"}
- bad_log_cb=0 waited_ms=0
+[INFO] real.global_init_callback.dyn1.global_init rc=0 global_uninit=0 log_cb_calls=0 event_cb_calls=1 event_type=58 event_payload={"status":"0","text":"百度网盘"} bad_log_cb=0 waited_ms=50
 [PASS] real.global_init_callback.dyn1
 [PASS] real.browser_engine_smoke
 （exit 0）
@@ -127,7 +182,7 @@ ndevice name: tailscale0
 | `get_param_by_id(0,&status)` | 非空路径，`status=47` | 非空路径，`status=47` |
 | 1000 次 `get_param_by_id` + `browser_engine_free` | 全成功，free 返回 0，RSS 增量 0 KiB | 全成功，free 返回 0，RSS 增量 0 KiB |
 | `browser_engine_global_init` | 返回 0 | 返回 0 |
-| 宿主回调调用 | `event_cb_calls=1`，type=58 | `event_cb_calls=1`，type=58 |
+| 宿主回调调用 | `event_cb_calls=1`，type=58，payload 非空 | `event_cb_calls=1`，type=58，payload 非空 |
 | `browser_engine_global_uninit` | 返回 0 | 返回 0 |
 | 超时/信号 | 无 | 无 |
 
@@ -135,7 +190,7 @@ ndevice name: tailscale0
 （`status=47` 为当前库对 id 0 返回的状态值；2.8 spike 的 `status=30` 为不同
 配置路径/环境下观测，本测试只断言字符串非空与 free 行为）。
 
-### 3.3 global_init 回调验证方式（真实触发，不伪造）
+### 4.3 global_init 回调验证方式（真实触发，不伪造）
 
 - `browser_engine_global_init(log_cb, event_cb, cmdline)` 将两个宿主回调存入库内
   全局对象（反汇编确认 `0x1bc7b0`/`0x1bd4b0` 保存回调）。
@@ -151,7 +206,7 @@ ndevice name: tailscale0
 - smoke 断言 `global_uninit` 后 `event_cb_calls > 0`、event type=58、payload 非空；
   日志输出明确区分 `log_cb_calls=0` 与真实触发的 `event_cb_calls=1`。
 
-## 4. netdisk_service fork+exec 的限制与处理
+## 5. netdisk_service fork+exec 的限制与处理
 
 - 真实库在 `global_init` 过程中会 fork+execve x86_64 辅助程序
   `/opt/baidunetdisk/netdisk_service`（`file` 确认是 x86-64 ELF）。
@@ -176,18 +231,18 @@ ndevice name: tailscale0
   Weft 集成层提供“宿主 CLI/re-exec 入口”或由应用预启动/外部托管该服务；
   当前 embedded 场景记录下来，不通过修改系统库或伪造 `box64path` 绕过。
 
-## 5. 真实 Electron / Xvfb soak 结果
+## 6. 真实 Electron / Xvfb soak 结果
 
 执行命令（临时空 HOME、Xvfb `:97`、dynarec=0/1 各 30s；脚本仅在临时目录符号
 链接 `/opt/baidunetdisk` 应用树，并用只读参考 `generated/nbl_shim.c` +
 `compat/weft_nbl_runtime.c` 重新编译 Weft 后端 `libbrowserengine.so` shim；
-不复制 NBL 二进制）：
+不复制 NBL 二进制），总耗时 68 秒，RC=0：
 
 ```sh
 $ tests/real/run_browser_engine.sh --soak --duration 30
-[INFO] real.soak: dynarec=0 duration=30s display=:97 home=/tmp/weft-real.XXXXXX/run-dyn0/home
+[INFO] real.soak: dynarec=0 duration=30s display=:97 home=/tmp/weft-real.8aohbh/run-dyn0/home
 [PASS] real.soak.dyn0: ran 30s version=1.3.7.42 no-crash no-be-server no-socket
-[INFO] real.soak: dynarec=1 duration=30s display=:97 home=/tmp/weft-real.XXXXXX/run-dyn1/home
+[INFO] real.soak: dynarec=1 duration=30s display=:97 home=/tmp/weft-real.8aohbh/run-dyn1/home
 [PASS] real.soak.dyn1: ran 30s version=1.3.7.42 no-crash no-be-server no-socket
 [PASS] real.browser_engine_soak
 （exit 0）
@@ -196,7 +251,7 @@ $ tests/real/run_browser_engine.sh --soak --duration 30
 - 两种模式均观察到应用日志中的 `browser engine version: 1.3.7.42`；30s 内进程
   未出现 `SIGSEGV`/`SIGABRT`/core dump 标记，未出现 `be-server` 进程，XDG
   runtime 目录无遗留 socket；结束后脚本清理自身启动的应用进程与 Xvfb，无遗留
-  进程。
+  进程，临时目录已删除。
 - 本次 soak 使用**临时空 HOME**，未使用自动登录 HOME，也未复制用户原始
   `/home/wgq/.config/baidunetdisk`（避免改动/复制用户账号与凭据；也因
   `netdisk_service` 嵌入式 re-exec 限制，服务未启动）。因此“真实自动登录
@@ -209,12 +264,52 @@ $ tests/real/run_browser_engine.sh --soak --duration 30
   （dynarec=0/1）中均**未复现**；自动登录 HOME 长时 soak 未执行，不能据此
   断言已完全消除旧崩溃，保留 `WEFT_NBL_DYNAREC=0` 回退建议。
 
-## 6. 回归与环境假设
+## 7. 回归验证与 7.4/7.5 交接
 
-- `tests/initial/run_all.sh`：`Summary: 14/14 suites passed, 0 failed`。
-- `ctest --test-dir build --output-on-failure`：`100% tests passed, 0 failed out of 17`。
-- 假设 `/opt/baidunetdisk` 与 `/usr/gnemul/lat-x86_64` 的 x86 库由外部包提供，
-  测试脚本只读引用；smoke 使用临时 HOME 避免改写用户配置。
-- 本任务仅修改/新增 `tests/real/**` 与 `docs/real-browserengine.md`；未修改
-  `src/**`、`include/**`、`third_party/box64/**`、CMake、tasks.md、
-  `tests/compat` 或 `docs/nbl-migration.md`。
+本轮修复后验证命令与结果：
+
+- `ctest --test-dir build --output-on-failure`：**20/20 passed**，总耗时约 29s。
+- `tests/initial/run_all.sh --all`：**Summary: 14/14 suites passed, 0 failed**，
+  总耗时约 100s；**Extras summary: 5 passed, 0 skipped, 0 failed (total 5)**：
+  - `compat` PASS；
+  - `run_all.extra.real.smoke` **PASS**（真实库存在，dynarec=0/1 均通过；
+    之前的 `xcb_render_composite_glyphs_32` 失败已消除）；
+  - `perf` PASS（dynarec=0/1 benchmark + 100 reload stability）；
+  - `packaging.verify` PASS；
+  - `legacy.exit_red` PASS（明确复现旧版 hidden-crash 红证）。
+- 各 suite 计数：abi 41/0、basic 7/0、callbacks 13/0、deps_check 7/0、dummy 2/0、
+  exit 21/0、fork 13/0、isa 23/1（预期 SKIP）、loader 53/2（两项 TLS local-exec
+  工具链限制预期 SKIP）、memory 19/0、negative 6/0、registry 31/0、signals 15/0、
+  threads 34/0。
+- `tests/spikes/run_root_build_smoke.sh build`：PASS（导出 16/13，
+  `weft_load(NULL)` 从 `$ORIGIN` 加载引擎并卸载成功）。
+- `openspec validate --all`：5 passed / 0 failed。
+- `git diff --check`（根仓库与 box64 子模块）：干净；box64 子模块干净，
+  HEAD=`f30ab73a36acf200900a676b50aa9ab640cf48ef`。
+- 本任务未 commit 根仓库；根改动仅有 `src/loader/policy.c`、
+  `tests/real/runner_browser_engine.c`、`docs/real-browserengine.md`，以及
+  box64 子模块提交 `f30ab73a3`。
+
+交接：
+
+- **7.2**：ASan/UBSan 与 TSan 压力矩阵已记录在 `docs/testing.md` 第 8 章
+  （ASan+UBSan 15/15 PASS、TSan 11 PASS/4 平台 SKIP/0 FAIL、plain 15/15；
+  `src/runtime/context.c singleton_ctx_reset` 数据竞争已修复）；7.3 的
+  smoke/soak 与 run_all 回归不替代 7.2 消毒器结果。
+- **7.4**：已完成文档同步：`docs/api.md`/`docs/architecture.md` 默认 wrapped
+  表更新为 75 项（移除 `libxcb-render.so`/`libxcb-render-util.so`，说明两者必须
+  emulated 及 GO 导出不完整原因）；`docs/testing.md` 旧 extras 阻塞记录已更新
+  为 5/5 PASS 与 7.3 结果；`docs/exit.md`/`docs/packaging.md`/
+  `docs/review-findings.md` 已同步；真实库限制（临时空 HOME 非自动登录业务、
+  embedded Weft 无 x86 CLI re-exec/netdisk_service、旧 NBL 崩溃未复现不宣称消除）
+  保持明确记录。
+- **7.5**：从干净 build 目录执行完整最终集成验证时，需包含本次 box64 commit
+  `f30ab73a3` 与根 `src/loader/policy.c`/`tests/real/runner_browser_engine.c`
+  改动；`run_all.sh --all` 当前 extras 已全绿（含真实库 smoke），可用
+  `--with-soak` 复跑 30s soak 作为验收证据。`tests/real/run_browser_engine.sh`
+  已修正 soak 提前退出判定：即使应用 rc=0 且已打印版本，只要 elapsed <
+  SOAK_DURATION 即判 FAIL（避免伪 PASS），正常 30s 通过；本机短/30s soak 结果
+  见 7.4/7.5 验证记录。
+
+环境假设：`/opt/baidunetdisk` 与 `/usr/gnemul/lat-x86_64` 的 x86 库由外部包
+只读提供，测试脚本只读引用；smoke/soak 使用临时 HOME 避免改写用户配置。

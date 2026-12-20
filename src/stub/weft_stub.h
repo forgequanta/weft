@@ -16,7 +16,9 @@ extern "C" {
 
 /*
  * Host libffi call stub / closure wrapper (host LoongArch64 side).
- * Pure per-object state, no global mutable state, no abort/stderr output.
+ * Raw CIF/closure objects are per-object owned; the convenience/cached CIF
+ * entry points use a bounded internal thread-safe cache (see below). No
+ * abort/stderr output.
  *
  * Value model uses weft_abi_value from abi/classify.h:
  *   - INT: integer/pointer in u64
@@ -49,9 +51,12 @@ size_t weft_stub_type_size(const weft_stub_type *type);
 void weft_stub_type_destroy(weft_stub_type *type);
 
 /*
- * CIF lifecycle. The types/AST referenced by the CIF (weft_sig_type fields
- * pointers) must outlive the CIF; scalar/aggregate type descriptors are
- * shallow-copied by the CIF.
+ * CIF lifecycle. The CIF owns a deep copy of the complete ret/arg type tree,
+ * so caller AST/strings may be released immediately after creation. A CIF is
+ * reference-counted internally; weft_stub_cif_destroy() releases the caller's
+ * reference. Destroying a CIF obtained from the cached variants below only
+ * drops the caller pin: cached CIFs stay alive until cache eviction/clear or
+ * the last in-flight call releases them.
  *
  * weft_stub_cif_from_sig rejects signatures containing 'V'; for variadic
  * calls use weft_stub_cif_from_types with the complete promoted argument type
@@ -66,6 +71,52 @@ int weft_stub_cif_from_types(const weft_sig_type *ret_type,
                              size_t nargs, size_t nfixed,
                              weft_stub_cif **out,
                              char *errbuf, size_t errlen);
+
+/*
+ * Cached CIF variants used by bridge/vaargs/runtime callback paths. The cache
+ * is content-keyed by the complete ret/promoted-arg type fingerprint
+ * (including nargs/nfixed), bounded (LRU), thread-safe, and builds missing
+ * entries (type tree + ffi_prep_cif*) outside the cache lock. Returned CIFs
+ * must be released with weft_stub_cif_destroy(). Entries are self-contained
+ * deep-owned type trees, so context unload/unregistration invalidation via
+ * weft_stub_cif_cache_clear() cannot leave dangling type pointers.
+ */
+int weft_stub_cif_from_sig_cached(const weft_sig_parsed *sig,
+                                  weft_stub_cif **out,
+                                  char *errbuf, size_t errlen);
+
+int weft_stub_cif_from_types_cached(const weft_sig_type *ret_type,
+                                    const weft_sig_type *arg_types,
+                                    size_t nargs, size_t nfixed,
+                                    weft_stub_cif **out,
+                                    char *errbuf, size_t errlen);
+
+void weft_stub_cif_cache_clear(void);
+void weft_stub_cif_cache_after_fork(void);
+
+/*
+ * Test-visible cache diagnostics (internal, hidden, never exported from
+ * libweft.so/libweft-engine.so). Reset only clears counters; entries and
+ * live_cifs remain accurate.
+ */
+typedef struct weft_stub_cif_cache_stats {
+    size_t entries;
+    size_t max_entries;
+    size_t max_key_bytes;
+    uint64_t hits;
+    uint64_t misses;
+    uint64_t builds;
+    uint64_t published;
+    uint64_t evictions;
+    uint64_t clears;
+    uint64_t bypasses;
+    uint64_t losers;
+    uint64_t after_forks;
+    int64_t live_cifs;
+} weft_stub_cif_cache_stats;
+
+void weft_stub_cif_cache_stats_get(weft_stub_cif_cache_stats *out);
+void weft_stub_cif_cache_stats_reset(void);
 
 void weft_stub_cif_destroy(weft_stub_cif *cif);
 

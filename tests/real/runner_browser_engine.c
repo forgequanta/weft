@@ -113,6 +113,8 @@ static int open_engine(real_session *s)
 
     memset(s, 0, sizeof(*s));
     memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = sizeof(cfg);
+    cfg.abi_version = WEFT_ABI_VERSION;
     cfg.library_paths = REAL_PATHS;
     cfg.dynarec = g_dynarec;
     cfg.trace = 0;

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include <dlfcn.h>
+#include <malloc.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -8,6 +9,7 @@
 #include <string.h>
 
 #include "loader/dl_api.h"
+#include "../../fixtures/mock_engine/mock_engine_test_helpers.h"
 
 static int g_failures = 0;
 static int g_checks = 0;
@@ -608,14 +610,469 @@ static void test_thread_local_isolation(void)
     weft_dlapi_error_destroy(shared);
 }
 
+/* ------------------------------------------------------------------------- */
+/* Task 2.3 red contract (design D2/LIF-09): error storage TLS fixed slots    */
+/* ------------------------------------------------------------------------- */
+
+static int d1_error_storage_child(void)
+{
+    enum { FAKE_COUNT = 2000 };
+    size_t before;
+    size_t after;
+    size_t delta;
+    int i;
+
+    alarm(30);
+
+    /* Small-batch isolation: forged pointer errors do not overwrite the
+     * default NULL-key slot on the same thread. */
+    if (weft_dlapi_error_set(NULL, "global-sentinel") != WEFT_OK)
+        return 2;
+    for (i = 0; i < 2; i++) {
+        const weft_ctx *fake =
+            (const weft_ctx *)(uintptr_t)(0x1000u + (uintptr_t)i * 0x100u);
+        if (weft_dlapi_error_set(fake, "small-forged-%d", i) != WEFT_OK)
+            return 7;
+        if (weft_dlapi_error_peek(fake) == NULL)
+            return 8;
+        if (weft_dlapi_error_get(fake) == NULL)
+            return 9;
+    }
+    {
+        const char *g = weft_dlapi_error_get(NULL);
+        if (g == NULL || strcmp(g, "global-sentinel") != 0) {
+            fprintf(stderr,
+                    "runtime_dl_api D2 RED: forged pointer errors polluted "
+                    "global NULL error slot\n");
+            return 21;
+        }
+    }
+
+    before = mallinfo2().uordblks;
+    for (i = 0; i < FAKE_COUNT; i++) {
+        const weft_ctx *fake =
+            (const weft_ctx *)(uintptr_t)(0x10000u + (uintptr_t)i * 0x100u);
+        char expect[64];
+        const char *got;
+
+        snprintf(expect, sizeof(expect), "forged-error-%d", i);
+        if (weft_dlapi_error_set(fake, "%s", expect) != WEFT_OK) {
+            fprintf(stderr,
+                    "runtime_dl_api D2 RED: forged ctx error_set failed at %d\n",
+                    i);
+            return 3;
+        }
+        got = weft_dlapi_error_peek(fake);
+        if (got == NULL || strcmp(got, expect) != 0) {
+            fprintf(stderr,
+                    "runtime_dl_api D2 RED: forged ctx error readback failed "
+                    "at %d\n", i);
+            return 4;
+        }
+        /* Consume through dlerror-style get; should not allocate a global
+         * node per forged/retired context pointer. */
+        if (weft_dlapi_error_get(fake) == NULL)
+            return 5;
+        if (weft_dlapi_error_get(fake) != NULL)
+            return 6;
+    }
+    after = mallinfo2().uordblks;
+    delta = after >= before ? after - before : 0;
+    if (delta > 32u * 1024u) {
+        fprintf(stderr,
+                "runtime_dl_api D2 RED: %d forged/retired context error calls "
+                "grew heap by %zu bytes (global dl_api error nodes created "
+                "for invalid handles)\n",
+                FAKE_COUNT, delta);
+        return 20;
+    }
+    return 0;
+}
+
+static void test_d1_error_storage_fixed_tls(void)
+{
+    pid_t pid;
+    int status = 0;
+
+    fflush(NULL);
+    pid = fork();
+    if (pid < 0) {
+        CHECK(0);
+        return;
+    }
+    if (pid == 0)
+        _exit(d1_error_storage_child());
+    if (waitpid(pid, &status, 0) != pid) {
+        CHECK(0);
+        return;
+    }
+    if (!(WIFEXITED(status) && WEXITSTATUS(status) == 0)) {
+        fprintf(stderr,
+                "dl_api D2 RED: error storage fixed-TLS child failed "
+                "(exit=%d signal=%d)\n",
+                WIFEXITED(status) ? WEXITSTATUS(status) : -1,
+                WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+    }
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Task 2.1 red contract (design D2): centralized engine bridge              */
+/* ------------------------------------------------------------------------- */
+
+typedef weft_ctx *(*d2_load_fn)(const weft_config *);
+typedef int (*d2_unload_fn)(weft_ctx *);
+typedef void *(*d2_dlopen_fn)(weft_ctx *, const char *, int);
+typedef const char *(*d2_dlerror_fn)(weft_ctx *);
+typedef int (*mock_counter_fn)(void);
+
+static void d2_print_status(const char *label, int status)
+{
+    if (status == -2)
+        fprintf(stderr, "D2 %s: child timed out\n", label);
+    else if (status < 0)
+        fprintf(stderr, "D2 %s: waitpid failed (%s)\n", label,
+                strerror(errno));
+    else if (WIFSIGNALED(status))
+        fprintf(stderr, "D2 %s: child died by signal %d\n", label,
+                WTERMSIG(status));
+    else if (WIFEXITED(status) && WEXITSTATUS(status) != 0)
+        fprintf(stderr, "D2 %s: child exited %d\n", label,
+                WEXITSTATUS(status));
+}
+
+/*
+ * Scenario A (unified bridge / no per-module dlopen, retry after transient
+ * load failure):
+ *   1. $ORIGIN has libweft.so but no libweft-engine.so; weft_load fails.
+ *   2. A complete 13-symbol mock engine appears; retrying weft_load succeeds
+ *      (load-time engine resolution failure is not permanently cached).
+ *   3. Remove libweft-engine.so from $ORIGIN. The loader API must reuse the
+ *      full table already resolved by the unified bridge at weft_load and
+ *      succeed; current loader_api.c instead performs its own $ORIGIN dlopen,
+ *      fails, and caches that failure permanently (ARC-03 red evidence).
+ *   4. Restore the engine file and retry weft_dlopen; it must still succeed.
+ */
+static int d2_child_loader_bridge_contract(const char *dir,
+                                           const char *engine_backup,
+                                           const char *flag_file)
+{
+    char libpath[1200];
+    char engine_dest[1200];
+    void *lh;
+    d2_load_fn load_fn;
+    d2_unload_fn unload_fn;
+    d2_dlopen_fn dlopen_fn;
+    d2_dlerror_fn dlerror_fn;
+    weft_ctx *w;
+    void *h1;
+    void *h2;
+    const char *err;
+
+    alarm(25);
+    snprintf(libpath, sizeof(libpath), "%s/libweft.so", dir);
+    snprintf(engine_dest, sizeof(engine_dest), "%s/libweft-engine.so", dir);
+    lh = dlopen(libpath, RTLD_NOW | RTLD_LOCAL);
+    if (lh == NULL) {
+        fprintf(stderr, "loader D2 child: dlopen %s failed: %s\n", libpath,
+                dlerror());
+        return 1;
+    }
+    load_fn = (d2_load_fn)dlsym(lh, "weft_load");
+    unload_fn = (d2_unload_fn)dlsym(lh, "weft_unload");
+    dlopen_fn = (d2_dlopen_fn)dlsym(lh, "weft_dlopen");
+    dlerror_fn = (d2_dlerror_fn)dlsym(lh, "weft_dlerror");
+    if (!load_fn || !unload_fn || !dlopen_fn || !dlerror_fn) {
+        fprintf(stderr, "loader D2 child: missing libweft API symbols\n");
+        return 2;
+    }
+
+    w = load_fn(NULL);
+    if (w != NULL) {
+        fprintf(stderr,
+                "loader D2 child: weft_load unexpectedly succeeded without "
+                "any engine library\n");
+        unload_fn(w);
+        return 3;
+    }
+    err = dlerror_fn(NULL);
+    if (err == NULL || err[0] == '\0')
+        fprintf(stderr,
+                "loader D2 child: missing-engine load failure had no "
+                "diagnostic\n");
+
+    if (mock_copy_file(engine_backup, engine_dest) != 0) {
+        fprintf(stderr, "loader D2 child: cannot install full mock engine\n");
+        return 4;
+    }
+    w = load_fn(NULL);
+    if (w == NULL) {
+        fprintf(stderr,
+                "loader D2 RED: weft_load did not retry after engine library "
+                "appeared: %s\n",
+                dlerror_fn(NULL) ? dlerror_fn(NULL) : "(no dlerror)");
+        return 10;
+    }
+
+    if (unlink(engine_dest) != 0) {
+        fprintf(stderr, "loader D2 child: cannot unlink engine: %s\n",
+                strerror(errno));
+        return 5;
+    }
+
+    /* First loader API call after load-time resolution: under the unified
+     * bridge this uses the cached full table and never reopens
+     * libweft-engine.so. The preloaded interposer fails any late per-module
+     * dlopen while the flag file exists, so the current separate-resolution
+     * path latches g_engine_resolved=1 empty. */
+    if (mock_touch_file(flag_file) != 0) {
+        fprintf(stderr, "loader D2 child: cannot create dlopen flag file\n");
+        return 8;
+    }
+    h1 = dlopen_fn(w, "libfake_d2.so", RTLD_NOW);
+    unlink(flag_file);
+    err = dlerror_fn(w);
+    if (h1 == NULL)
+        fprintf(stderr,
+                "loader D2 child: first weft_dlopen with per-module dlopen "
+                "failure failed: %s\n",
+                err ? err : "(no dlerror)");
+
+    if (unlink(engine_dest) != 0 && errno != ENOENT) {
+        /* engine file was already removed above; keep restoration path */
+    }
+    if (mock_copy_file(engine_backup, engine_dest) != 0) {
+        fprintf(stderr, "loader D2 child: cannot restore mock engine\n");
+        return 6;
+    }
+    h2 = dlopen_fn(w, "libfake_d2.so", RTLD_NOW);
+    if (h2 == NULL) {
+        const char *e2 = dlerror_fn(w);
+        fprintf(stderr,
+                "runtime_dl_api D2 RED: loader module did not reuse the "
+                "full-table bridge resolved at weft_load and permanently "
+                "cached its own resolution failure (h1=%p h2=%p): %s\n",
+                h1, h2, e2 ? e2 : "(no dlerror)");
+        unload_fn(w);
+        return 20;
+    }
+    if (h1 == NULL) {
+        /* A retry succeeded but the first call still did a separate dlopen;
+         * under the unified full-table bridge the first call must succeed. */
+        fprintf(stderr,
+                "runtime_dl_api D2 RED: loader module performed a separate "
+                "dlopen on first use instead of reusing the unified bridge "
+                "table (h1=NULL, h2=%p)\n", h2);
+        unload_fn(w);
+        return 21;
+    }
+    if (unload_fn(w) != WEFT_OK) {
+        fprintf(stderr, "loader D2 child: weft_unload failed\n");
+        return 7;
+    }
+    dlclose(lh);
+    return 0;
+}
+
+/*
+ * Scenario B: a partial mock engine missing weft_engine_call must be rejected
+ * by the full-table bridge at weft_load, and none of its handler functions
+ * (here weft_engine_dlopen) may be invoked.
+ */
+static int d2_child_loader_incomplete_engine(const char *dir)
+{
+    char libpath[1200];
+    char engpath[1200];
+    void *lh;
+    void *eh;
+    d2_load_fn load_fn;
+    d2_unload_fn unload_fn;
+    d2_dlopen_fn dlopen_fn;
+    d2_dlerror_fn dlerror_fn;
+    mock_counter_fn dlopen_calls_fn;
+    weft_ctx *w;
+    const char *err;
+
+    alarm(25);
+    snprintf(libpath, sizeof(libpath), "%s/libweft.so", dir);
+    snprintf(engpath, sizeof(engpath), "%s/libweft-engine.so", dir);
+    lh = dlopen(libpath, RTLD_NOW | RTLD_LOCAL);
+    if (lh == NULL) {
+        fprintf(stderr, "incomplete D2 child: dlopen %s failed: %s\n",
+                libpath, dlerror());
+        return 1;
+    }
+    load_fn = (d2_load_fn)dlsym(lh, "weft_load");
+    unload_fn = (d2_unload_fn)dlsym(lh, "weft_unload");
+    dlopen_fn = (d2_dlopen_fn)dlsym(lh, "weft_dlopen");
+    dlerror_fn = (d2_dlerror_fn)dlsym(lh, "weft_dlerror");
+    if (!load_fn || !unload_fn || !dlopen_fn || !dlerror_fn) {
+        fprintf(stderr, "incomplete D2 child: missing libweft API symbols\n");
+        return 2;
+    }
+
+    w = load_fn(NULL);
+    if (w != NULL) {
+        void *h = dlopen_fn(w, "libfake_d2.so", RTLD_NOW);
+        fprintf(stderr,
+                "runtime_dl_api D2 RED: incomplete mock engine missing "
+                "weft_engine_call was accepted through a partial per-module "
+                "symbol table (weft_load=%p weft_dlopen=%p)\n", w, h);
+        unload_fn(w);
+        return 30;
+    }
+    err = dlerror_fn(NULL);
+    if (err == NULL || err[0] == '\0') {
+        fprintf(stderr,
+                "incomplete D2 child: incomplete-engine load failure had no "
+                "diagnostic\n");
+        return 31;
+    }
+    eh = dlopen(engpath, RTLD_NOW | RTLD_LOCAL);
+    if (eh != NULL) {
+        dlopen_calls_fn =
+            (mock_counter_fn)dlsym(eh, "mock_engine_dlopen_calls");
+        if (dlopen_calls_fn != NULL && dlopen_calls_fn() != 0) {
+            fprintf(stderr,
+                    "runtime_dl_api D2 RED: loader invoked mock "
+                    "weft_engine_dlopen %d time(s) despite incomplete engine "
+                    "symbol table\n",
+                    dlopen_calls_fn());
+            return 32;
+        }
+        dlclose(eh);
+    }
+    dlclose(lh);
+    return 0;
+}
+
+static int d2_run_child_mode(void)
+{
+    const char *mode = getenv("WEFT_D2_MODE");
+    const char *dir = getenv("WEFT_D2_DIR");
+    const char *backup = getenv("WEFT_D2_ENGINE_BACKUP");
+    const char *flag = getenv("WEFT_D2_FAIL_ENGINE_FLAG");
+
+    if (mode == NULL || dir == NULL)
+        return 126;
+    if (strcmp(mode, "loader_bridge") == 0)
+        return d2_child_loader_bridge_contract(dir, backup, flag);
+    if (strcmp(mode, "loader_incomplete") == 0)
+        return d2_child_loader_incomplete_engine(dir);
+    return 127;
+}
+
+static void test_d2_engine_bridge_contract(void)
+{
+    char tmpdir[512];
+    char cache_dir[1200];
+    char incomplete_dir[1200];
+    char libweft_src[1024];
+    char engine_src[1200];
+    char preload_src[1200];
+    char engine_backup[1200];
+    char incomplete_so[1200];
+    char preload_so[1200];
+    char flag_file[1200];
+    char dest[1200];
+    const char *root = mock_repo_root();
+    int status;
+
+    if (!mock_make_tmpdir("weft_dl_api_d2", tmpdir, sizeof(tmpdir))) {
+        fprintf(stderr,
+                "dl_api D2 setup: cannot create temp dir under TMPDIR=%s\n",
+                getenv("TMPDIR") ? getenv("TMPDIR") : "(unset)");
+        CHECK(0);
+        return;
+    }
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", tmpdir);
+    snprintf(incomplete_dir, sizeof(incomplete_dir), "%s/incomplete", tmpdir);
+    if (mkdir(cache_dir, 0700) != 0 || mkdir(incomplete_dir, 0700) != 0) {
+        fprintf(stderr,
+                "dl_api D2 setup: mkdir failed under TMPDIR=%s: %s\n",
+                getenv("TMPDIR") ? getenv("TMPDIR") : "(unset)",
+                strerror(errno));
+        CHECK(0);
+        mock_remove_tree(tmpdir);
+        return;
+    }
+    if (!mock_find_build_file("libweft.so", libweft_src,
+                              sizeof(libweft_src))) {
+        fprintf(stderr, "dl_api D2 setup: libweft.so not found\n");
+        CHECK(0);
+        mock_remove_tree(tmpdir);
+        return;
+    }
+    snprintf(engine_src, sizeof(engine_src),
+             "%s/tests/fixtures/mock_engine/mock_engine.c", root);
+    snprintf(preload_src, sizeof(preload_src),
+             "%s/tests/fixtures/mock_engine/mock_dlopen_preload.c", root);
+    snprintf(engine_backup, sizeof(engine_backup), "%s/full_engine.so", tmpdir);
+    snprintf(incomplete_so, sizeof(incomplete_so), "%s/incomplete_engine.so",
+             tmpdir);
+    snprintf(preload_so, sizeof(preload_so), "%s/mock_dlopen_preload.so",
+             tmpdir);
+    snprintf(flag_file, sizeof(flag_file), "%s/fail_engine_dlopen.flag",
+             tmpdir);
+
+    if (mock_compile_shared(engine_src, engine_backup, "") != 0 ||
+        mock_compile_shared(engine_src, incomplete_so, "-DMOCK_OMIT_CALL") !=
+            0 ||
+        mock_compile_shared(preload_src, preload_so, "") != 0) {
+        fprintf(stderr,
+                "dl_api D2 setup: failed to compile mock engine fixtures\n");
+        CHECK(0);
+        mock_remove_tree(tmpdir);
+        return;
+    }
+    snprintf(dest, sizeof(dest), "%s/libweft.so", cache_dir);
+    if (mock_copy_file(libweft_src, dest) != 0) {
+        CHECK(0);
+        mock_remove_tree(tmpdir);
+        return;
+    }
+    /* cache_dir starts without libweft-engine.so to exercise load retry. */
+    snprintf(dest, sizeof(dest), "%s/libweft.so", incomplete_dir);
+    if (mock_copy_file(libweft_src, dest) != 0) {
+        CHECK(0);
+        mock_remove_tree(tmpdir);
+        return;
+    }
+    snprintf(dest, sizeof(dest), "%s/libweft-engine.so", incomplete_dir);
+    if (mock_copy_file(incomplete_so, dest) != 0) {
+        CHECK(0);
+        mock_remove_tree(tmpdir);
+        return;
+    }
+
+    fflush(NULL);
+    status = mock_run_self_mode("loader_bridge", cache_dir, engine_backup,
+                                flag_file, preload_so, 30000);
+    d2_print_status("loader unified bridge", status);
+    CHECK(mock_status_ok(status));
+
+    fflush(NULL);
+    status = mock_run_self_mode("loader_incomplete", incomplete_dir, NULL,
+                                flag_file, preload_so, 30000);
+    d2_print_status("loader incomplete engine", status);
+    CHECK(mock_status_ok(status));
+
+    mock_remove_tree(tmpdir);
+}
+
 int main(void)
 {
+    if (getenv("WEFT_D2_MODE") != NULL)
+        return d2_run_child_mode();
+
     test_tls_error_semantics();
     test_error_formatting_and_truncation();
     test_handle_validation();
     test_dlinfo_forwarding();
     test_dlsym_forwarding();
     test_thread_local_isolation();
+    test_d1_error_storage_fixed_tls();
+    test_d2_engine_bridge_contract();
 
     if (g_failures) {
         fprintf(stderr, "dl_api: %d/%d checks FAILED\n", g_failures, g_checks);

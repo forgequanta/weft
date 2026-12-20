@@ -53,10 +53,8 @@ if [ "${WEFT_NO_FORK:-0}" = "1" ]; then
     NO_FORK=1
 fi
 
-MKTEMP_BASE="$BUILD_DIR/mktemp"
-mkdir -p "$MKTEMP_BASE" 2>/dev/null || MKTEMP_BASE="${TMPDIR:-/tmp}"
-TMP_DIR="$(mktemp -d "$MKTEMP_BASE/exit.XXXXXX")" || {
-    echo "[FAIL] exit: mktemp failed under $MKTEMP_BASE"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/weft-exit.XXXXXX")" || {
+    echo "[FAIL] exit: mktemp failed under ${TMPDIR:-/tmp}"
     exit 1
 }
 cleanup() {
@@ -113,9 +111,9 @@ if [ "$NO_FORK" -eq 1 ]; then
     RUN_ARGS+=(--no-fork)
 fi
 
-WEFT_EXIT_CASE_DIR="$CASE_DIR" timeout 120 "$HOST_BIN" "${RUN_ARGS[@]}"
+WEFT_EXIT_CASE_DIR="$CASE_DIR" timeout -k 5 120 "$HOST_BIN" "${RUN_ARGS[@]}"
 rc=$?
-if [ "$rc" -eq 124 ]; then
+if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
     echo "[FAIL] exit.timeout: suite exceeded 120s"
     exit 1
 fi

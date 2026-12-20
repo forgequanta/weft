@@ -52,7 +52,10 @@ if [ "${WEFT_COMPILE_ONLY:-0}" = "1" ]; then
     COMPILE_ONLY=1
 fi
 
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/weft-basic.XXXXXX")"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/weft-basic.XXXXXX")" || {
+    echo "[FAIL] basic.setup: mktemp failed under ${TMPDIR:-/tmp}" >&2
+    exit 1
+}
 cleanup() {
     rm -rf "$TMP_DIR"
 }
@@ -94,8 +97,19 @@ if [ "$NO_FORK" -eq 1 ]; then
     RUN_ARGS+=(--no-fork)
 fi
 
-"$RUNNER" "${RUN_ARGS[@]}"
-rc=$?
+BASIC_TIMEOUT="${WEFT_BASIC_SUITE_TIMEOUT:-120}"
+TIMEOUT_BIN="${TIMEOUT:-timeout}"
+if command -v "$TIMEOUT_BIN" >/dev/null 2>&1; then
+    "$TIMEOUT_BIN" -k 5 "$BASIC_TIMEOUT" "$RUNNER" "${RUN_ARGS[@]}"
+    rc=$?
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+        echo "[FAIL] basic.timeout: runner timed out after ${BASIC_TIMEOUT}s"
+        exit 1
+    fi
+else
+    "$RUNNER" "${RUN_ARGS[@]}"
+    rc=$?
+fi
 if [ "$rc" -ne 0 ]; then
     echo "[FAIL] basic.run: runner failed with exit code $rc"
     exit "$rc"

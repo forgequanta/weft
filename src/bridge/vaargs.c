@@ -11,8 +11,18 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "abi/frame.h"
 #include "abi/vaargs.h"
 #include "stub/weft_stub.h"
+
+#if defined(__loongarch__) || defined(__loongarch64)
+_Static_assert(sizeof(va_list) == 8,
+               "LoongArch64 host va_list must be pointer-sized");
+_Static_assert(_Alignof(va_list) == 8,
+               "LoongArch64 host va_list alignment must be 8");
+#endif
+
+#define WEFT_HOST_VA_LIST_SLOT_SIZE 8u
 
 static void set_error(char *errbuf, size_t errlen, const char *fmt, ...)
 {
@@ -68,62 +78,48 @@ static int value_as_ctx(const weft_abi_value *v, uint64_t *out)
     return WEFT_ERR_UNSUPPORTED;
 }
 
-/* Convert the 4.2 bridge frame to the 3.5 x64_call_frame view. For direct
- * guest memory the stack pointer is rsp+8; with custom memory hooks a
- * bounded mirror stack window is read (freed via owned_stack). */
-static int prepare_x64_frame(const weft_bridge_frame *in,
-                             weft_x64_call_frame *xf,
-                             unsigned char **owned_stack, char *errbuf,
-                             size_t errlen)
+/* Build a unified guest frame view from a bridge frame: no eager 4096-byte
+ * stack pre-read; stack slots are read lazily through mem_ops (or direct
+ * memory with bounds checks). */
+static int prepare_frame_view(const weft_bridge_frame *in,
+                              weft_frame_view *view, char *errbuf,
+                              size_t errlen)
 {
     int i;
 
-    memset(xf, 0, sizeof(*xf));
-    *owned_stack = NULL;
-    xf->iregs[0] = in->regs.rdi;
-    xf->iregs[1] = in->regs.rsi;
-    xf->iregs[2] = in->regs.rdx;
-    xf->iregs[3] = in->regs.rcx;
-    xf->iregs[4] = in->regs.r8;
-    xf->iregs[5] = in->regs.r9;
+    memset(view, 0, sizeof(*view));
+    view->iregs[0] = in->regs.rdi;
+    view->iregs[1] = in->regs.rsi;
+    view->iregs[2] = in->regs.rdx;
+    view->iregs[3] = in->regs.rcx;
+    view->iregs[4] = in->regs.r8;
+    view->iregs[5] = in->regs.r9;
     for (i = 0; i < 8; i++) {
-        xf->xmm[i][0] = in->regs.xmm[i][0];
-        xf->xmm[i][1] = in->regs.xmm[i][1];
+        view->xmm[i][0] = in->regs.xmm[i][0];
+        view->xmm[i][1] = in->regs.xmm[i][1];
     }
-    xf->rax = in->regs.rax;
-
-    if (in->regs.rsp == 0) {
-        xf->stack = NULL;
-        xf->stack_size = 0;
-        return WEFT_OK;
-    }
-    if (in->regs.rsp > UINT64_MAX - 8u) {
-        set_error(errbuf, errlen, "vaargs: guest rsp overflow");
-        return WEFT_ERR_INVALID;
-    }
-    if (in->mem.read != NULL) {
-        unsigned char *buf =
-            (unsigned char *)malloc(WEFT_BRIDGE_VAARGS_STACK_WINDOW);
-        if (buf == NULL) {
-            set_error(errbuf, errlen, "vaargs: out of memory");
-            return WEFT_ERR_NOMEM;
+    if (in->regs.rsp != 0) {
+        if (in->regs.rsp > UINT64_MAX - 8u) {
+            set_error(errbuf, errlen, "vaargs: guest rsp overflow");
+            return WEFT_ERR_INVALID;
         }
-        if (in->mem.read(in->mem.user, in->regs.rsp + 8u, buf,
-                         WEFT_BRIDGE_VAARGS_STACK_WINDOW) != 0) {
-            free(buf);
-            set_error(errbuf, errlen,
-                      "vaargs: failed to read guest stack window at "
-                      "0x%llx",
-                      (unsigned long long)(in->regs.rsp + 8u));
-            return WEFT_ERR_IO;
-        }
-        xf->stack = buf;
-        xf->stack_size = WEFT_BRIDGE_VAARGS_STACK_WINDOW;
-        *owned_stack = buf;
-        return WEFT_OK;
+        view->stack_addr = in->regs.rsp + 8u;
     }
-    xf->stack = (unsigned char *)(uintptr_t)(in->regs.rsp + 8u);
-    xf->stack_size = WEFT_BRIDGE_VAARGS_STACK_WINDOW;
+    view->stack_lo = in->stack_lo;
+    view->stack_hi = in->stack_hi;
+    if (view->stack_lo == 0 && view->stack_hi == 0) {
+        /* Engine callback dispatch fills real guest stack bounds in the
+         * reserved weft_guest_regs tail; bridge frames may be constructed
+         * from regs alone without duplicating them. */
+        view->stack_lo = in->regs.guest_stack_lo;
+        view->stack_hi = in->regs.guest_stack_hi;
+    }
+    view->guest_lo = in->guest_lo;
+    view->guest_hi = in->guest_hi;
+    view->mem.user = in->mem.user;
+    view->mem.read = in->mem.read;
+    view->mem.write = in->mem.write;
+    view->allow_va_list_ptr = 1;
     return WEFT_OK;
 }
 
@@ -244,8 +240,8 @@ static int call_host_types(const void *fn, const weft_sig_type *ret_type,
         return rc;
     }
 
-    rc = weft_stub_cif_from_types(ret_type, types, nargs, nfixed, &cif, errbuf,
-                                  errlen);
+    rc = weft_stub_cif_from_types_cached(ret_type, types, nargs, nfixed, &cif,
+                                         errbuf, errlen);
     if (rc != WEFT_OK)
         goto done;
     rc = weft_stub_cif_call(cif, (void *)(uintptr_t)fn, vals, &ret_out, errbuf,
@@ -346,16 +342,15 @@ static int handle_callback_fields(const void *entry,
     weft_abi_value *fixed_vals = NULL;
     weft_abi_value *decoded = NULL;
     weft_sig_type *host_types = NULL;
-    unsigned char *owned_stack = NULL;
     unsigned char *va_buf = NULL;
-    weft_x64_call_frame xf;
+    weft_frame_view xf;
     weft_vaargs_plan plan;
     int has_a_tail;
     size_t named_count, ctx_idx;
     uint64_t ctx_bits = 0;
     uint64_t sret_addr = 0;
     size_t fixed_count = 0, decoded_count = 0;
-    size_t total, frame_fixed_count, runtime_count;
+    size_t total = 0, frame_fixed_count, runtime_count;
     char out_sig[512];
     int rc;
     int plan_cb_index;
@@ -439,7 +434,7 @@ static int handle_callback_fields(const void *entry,
     if (rc != WEFT_OK)
         return rc;
 
-    rc = prepare_x64_frame(in, &xf, &owned_stack, errbuf, errlen);
+    rc = prepare_frame_view(in, &xf, errbuf, errlen);
     if (rc != WEFT_OK)
         goto done;
 
@@ -461,8 +456,8 @@ static int handle_callback_fields(const void *entry,
             goto done;
         }
     }
-    rc = weft_vaargs_decode_plan(&plan, &xf, decoded, total, &decoded_count,
-                                 errbuf, errlen);
+    rc = weft_vaargs_decode_plan_view(&plan, &xf, decoded, total,
+                                      &decoded_count, 1, errbuf, errlen);
     if (rc != WEFT_OK)
         goto done;
     if (decoded_count != total) {
@@ -528,29 +523,66 @@ static int handle_callback_fields(const void *entry,
 done:
     free(va_buf);
     free(host_types);
+    if (decoded != NULL)
+        weft_frame_values_free(decoded, total);
     free(decoded);
-    free(owned_stack);
     weft_vaargs_plan_destroy(&plan);
     return rc;
 }
 
 /* Build a host-native LoongArch64 va_list image from decoded promoted
  * variadic values. On LoongArch64 va_list is a pointer to packed 8-byte
- * argument slots; scalar ints/pointers/doubles fit this image. */
+ * argument slots; scalar ints/pointers/doubles fit this image.
+ *
+ * Bounds: the allocation carries n declared slots plus one extra sentinel
+ * slot so a host function that reads one va_arg beyond the runtime signature
+ * stays inside the owned buffer instead of touching out-of-bounds memory.
+ * Unsupported host layouts fail explicitly without calling the host function. */
 static int build_host_va_list(const weft_sig_type *runtime_types, size_t n,
                               const weft_abi_value *vals,
                               unsigned char **out_buf, char *errbuf,
                               size_t errlen)
 {
     unsigned char *buf;
-    size_t bytes = (n > 0 ? n : 1u) * 8u;
+    size_t slots;
+    size_t bytes;
     size_t i;
 
     *out_buf = NULL;
+#if !defined(__loongarch__) && !defined(__loongarch64)
+    (void)runtime_types;
+    (void)n;
+    (void)vals;
+    set_error(errbuf, errlen,
+              "vaargs: host va_list construction is only supported on "
+              "LoongArch64 (sizeof(va_list)=%zu, align=%zu)",
+              sizeof(va_list), _Alignof(va_list));
+    return WEFT_ERR_UNSUPPORTED;
+#else
+    if (n > WEFT_SIG_MAX_ARGS) {
+        set_error(errbuf, errlen,
+                  "vaargs: too many runtime variadic arguments for host "
+                  "va_list (%zu > max %u)",
+                  n, (unsigned)WEFT_SIG_MAX_ARGS);
+        return WEFT_ERR_UNSUPPORTED;
+    }
+    if (n > SIZE_MAX / WEFT_HOST_VA_LIST_SLOT_SIZE - 1u) {
+        set_error(errbuf, errlen,
+                  "vaargs: host va_list slot count overflow");
+        return WEFT_ERR_INVALID;
+    }
+    slots = n + 1u; /* declared slots + one sentinel slot */
+    bytes = slots * WEFT_HOST_VA_LIST_SLOT_SIZE;
     buf = (unsigned char *)calloc(1, bytes);
     if (buf == NULL) {
         set_error(errbuf, errlen, "vaargs: out of memory");
         return WEFT_ERR_NOMEM;
+    }
+    if (((uintptr_t)buf % _Alignof(va_list)) != 0) {
+        free(buf);
+        set_error(errbuf, errlen,
+                  "vaargs: host va_list buffer alignment mismatch");
+        return WEFT_ERR_INVALID;
     }
     for (i = 0; i < n; i++) {
         const weft_abi_value *v = &vals[i];
@@ -589,10 +621,13 @@ static int build_host_va_list(const weft_sig_type *runtime_types, size_t n,
                       "vaargs: unsupported value kind in host va_list");
             return WEFT_ERR_UNSUPPORTED;
         }
-        write_le8(buf + i * 8u, bits);
+        write_le8(buf + i * WEFT_HOST_VA_LIST_SLOT_SIZE, bits);
     }
+    write_le8(buf + n * WEFT_HOST_VA_LIST_SLOT_SIZE,
+              WEFT_HOST_VA_LIST_SENTINEL);
     *out_buf = buf;
     return WEFT_OK;
+#endif
 }
 
 static int handle_policy(const void *entry,
@@ -604,10 +639,9 @@ static int handle_policy(const void *entry,
 {
     const void *host_fn = entry != NULL ? entry : meta->host_entry;
     weft_vaargs_plan plan;
-    weft_x64_call_frame xf;
+    weft_frame_view xf;
     weft_abi_value *values = NULL;
     weft_sig_type *host_types = NULL;
-    unsigned char *owned_stack = NULL;
     uint64_t sret_addr = 0;
     size_t count = 0;
     size_t capacity = WEFT_SIG_MAX_ARGS;
@@ -628,7 +662,7 @@ static int handle_policy(const void *entry,
     if (rc != WEFT_OK)
         return rc;
 
-    rc = prepare_x64_frame(in, &xf, &owned_stack, errbuf, errlen);
+    rc = prepare_frame_view(in, &xf, errbuf, errlen);
     if (rc != WEFT_OK)
         goto done;
 
@@ -638,8 +672,8 @@ static int handle_policy(const void *entry,
         rc = WEFT_ERR_NOMEM;
         goto done;
     }
-    rc = weft_vaargs_apply_policy(&plan, &xf, values, capacity, &count,
-                                  errbuf, errlen);
+    rc = weft_vaargs_apply_policy_view(&plan, &xf, values, capacity, &count,
+                                       1, errbuf, errlen);
     if (rc != WEFT_OK)
         goto done;
 
@@ -670,8 +704,9 @@ static int handle_policy(const void *entry,
 
 done:
     free(host_types);
+    if (values != NULL)
+        weft_frame_values_free(values, capacity);
     free(values);
-    free(owned_stack);
     weft_vaargs_plan_destroy(&plan);
     (void)fixed_sig;
     return rc;
@@ -782,13 +817,15 @@ int weft_bridge_vaargs_dispatch_frame(weft_registry *reg, uint32_t token,
         set_error(errbuf, errlen, "vaargs: token 0 is not a valid token");
         return WEFT_ERR_INVALID;
     }
-    rc = weft_registry_find_by_token(reg, token, &entry);
+    rc = weft_registry_find_by_token_acquire(reg, token, &entry);
     if (rc != WEFT_OK || entry == NULL) {
         set_error(errbuf, errlen, "vaargs: unknown hostfunc token %u",
                   (unsigned)token);
         return WEFT_ERR_NOT_FOUND;
     }
-    return weft_bridge_vaargs_call_entry(entry, in, out, errbuf, errlen);
+    rc = weft_bridge_vaargs_call_entry(entry, in, out, errbuf, errlen);
+    weft_registry_entry_release(entry);
+    return rc;
 }
 
 int weft_bridge_vaargs_dispatch(weft_registry *reg, uint32_t token,

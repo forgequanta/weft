@@ -44,6 +44,8 @@ typedef struct weft_va_list_x64 {
 
 /* Validate/initialize a raw va_list. gp_offset must be a multiple of 8 in
  * [0,48]; fp_offset must be 48 + multiple of 16 in [48,176]. */
+int weft_va_list_x64_offsets_valid(uint32_t gp_offset, uint32_t fp_offset);
+
 int weft_va_list_x64_init(weft_va_list_x64 *ap,
                           void *reg_save_area,
                           uint32_t gp_offset,
@@ -182,6 +184,24 @@ int weft_vaargs_plan_parse(const char *fixed_signature,
                            char *errbuf, size_t errlen);
 
 /*
+ * Validate a register_hostfunc_with_vaargs_policy configuration.
+ *
+ * Shared rule for registration-time and runtime-planning paths:
+ *  - policy must be WEFT_VAARGS_NONE or WEFT_VAARGS_NULL_TERMINATED;
+ *  - include_terminator must be 0 or 1;
+ *  - vaargs_type must be 0 or a valid NBL scalar type character;
+ *  - NONE requires vaargs_type==0 and include_terminator==0;
+ *  - NULL_TERMINATED requires a non-zero type and currently supports only
+ *    pointer elements ('p'), returning WEFT_ERR_UNSUPPORTED otherwise.
+ * Returns WEFT_OK, WEFT_ERR_INVALID or WEFT_ERR_UNSUPPORTED and optionally
+ * writes a human-readable message.
+ */
+int weft_vaargs_policy_validate(weft_vaargs_policy policy,
+                                char vaargs_type,
+                                int include_terminator,
+                                char *errbuf, size_t errlen);
+
+/*
  * Parse a register_hostfunc_with_vaargs_policy model.
  * fixed_signature must end in V. NULL_TERMINATED currently only supports
  * vaargs_type='p' (NBL 0.8.53 constraint); other types return
@@ -241,6 +261,29 @@ int weft_vaargs_apply_policy(const weft_vaargs_plan *plan,
                              size_t out_capacity,
                              size_t *out_count,
                              char *errbuf, size_t errlen);
+
+/* Unified guest-frame view variants (task 4.4). Implemented in
+ * src/stub/va_pack.c on top of src/abi/frame.c; callers that own a
+ * weft_frame_view (bridge dispatcher with mem_ops/stack bounds) use these,
+ * while the legacy plan/policy functions above remain direct-memory
+ * wrappers preserving old unit-test contracts. allocate_memory!=0 makes
+ * MEMORY arguments use owned host buffers (release with
+ * weft_frame_values_free). */
+struct weft_frame_view;
+int weft_vaargs_decode_plan_view(const weft_vaargs_plan *plan,
+                                 struct weft_frame_view *view,
+                                 weft_abi_value *out_args,
+                                 size_t out_capacity,
+                                 size_t *out_count,
+                                 int allocate_memory,
+                                 char *errbuf, size_t errlen);
+int weft_vaargs_apply_policy_view(const weft_vaargs_plan *plan,
+                                  struct weft_frame_view *view,
+                                  weft_abi_value *out_args,
+                                  size_t out_capacity,
+                                  size_t *out_count,
+                                  int allocate_memory,
+                                  char *errbuf, size_t errlen);
 
 #ifdef __cplusplus
 }

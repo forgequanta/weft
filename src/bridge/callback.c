@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "abi/frame.h"
 #include "abi/vaargs.h"
 #include "stub/weft_stub.h"
 
@@ -48,28 +49,6 @@ static int is_integer_kind(weft_sig_kind kind)
     }
 }
 
-static int is_signed_kind(weft_sig_kind kind)
-{
-    return kind == WEFT_SIG_I8 || kind == WEFT_SIG_I16 ||
-           kind == WEFT_SIG_I32 || kind == WEFT_SIG_I64;
-}
-
-static size_t int_kind_bytes(weft_sig_kind kind)
-{
-    switch (kind) {
-    case WEFT_SIG_U8:
-    case WEFT_SIG_I8: return 1;
-    case WEFT_SIG_U16:
-    case WEFT_SIG_I16: return 2;
-    case WEFT_SIG_U32:
-    case WEFT_SIG_I32: return 4;
-    case WEFT_SIG_U64:
-    case WEFT_SIG_I64:
-    case WEFT_SIG_PTR: return 8;
-    default: return 0;
-    }
-}
-
 static uint64_t read_le(const unsigned char *p, size_t n)
 {
     uint64_t v = 0;
@@ -80,358 +59,6 @@ static uint64_t read_le(const unsigned char *p, size_t n)
     for (i = 0; i < n; i++)
         v |= ((uint64_t)p[i]) << (8u * i);
     return v;
-}
-
-static void write_le(unsigned char *p, uint64_t v, size_t n)
-{
-    size_t i;
-
-    if (n > 8)
-        n = 8;
-    for (i = 0; i < n; i++)
-        p[i] = (unsigned char)((v >> (8u * i)) & 0xFFu);
-}
-
-static uint64_t width_mask(unsigned bits)
-{
-    if (bits == 0)
-        return 0;
-    if (bits >= 64)
-        return UINT64_MAX;
-    return ((uint64_t)1 << bits) - 1u;
-}
-
-/* Same argument normalization as x64_pack.c: small signed ints sign-extend
- * to 32 bits (upper 32 zero due to x86 32-bit register writes). */
-static uint64_t normalize_arg_int(weft_sig_kind kind, uint64_t raw)
-{
-    size_t bytes = int_kind_bytes(kind);
-    unsigned bits;
-    uint64_t mask, v;
-
-    if (bytes == 0)
-        return raw;
-    bits = (unsigned)(bytes * 8u);
-    mask = width_mask(bits);
-    v = raw & mask;
-    if (is_signed_kind(kind) && bits < 64) {
-        if (v & ((uint64_t)1 << (bits - 1u)))
-            v |= ~mask;
-    }
-    if (bits <= 32)
-        v &= 0xFFFFFFFFULL;
-    return v;
-}
-
-static int align_up(size_t value, size_t align, size_t *out)
-{
-    size_t rem;
-
-    if (align == 0) {
-        *out = value;
-        return 0;
-    }
-    rem = value % align;
-    if (rem == 0) {
-        *out = value;
-        return 0;
-    }
-    if (value > SIZE_MAX - (align - rem))
-        return 1;
-    *out = value + align - rem;
-    return 0;
-}
-
-/* ---- guest memory access ---- */
-
-static int mem_read_guest(const weft_bridge_mem_ops *mem, uint64_t addr,
-                          void *dst, size_t len)
-{
-    if (len == 0)
-        return WEFT_OK;
-    if (addr == 0)
-        return WEFT_ERR_INVALID;
-    if (mem != NULL && mem->read != NULL) {
-        if (mem->read(mem->user, addr, dst, len) != 0)
-            return WEFT_ERR_IO;
-        return WEFT_OK;
-    }
-    if (addr < 4096)
-        return WEFT_ERR_INVALID;
-    memcpy(dst, (const void *)(uintptr_t)addr, len);
-    return WEFT_OK;
-}
-
-static int mem_write_guest(const weft_bridge_mem_ops *mem, uint64_t addr,
-                           const void *src, size_t len)
-{
-    if (len == 0)
-        return WEFT_OK;
-    if (addr == 0)
-        return WEFT_ERR_INVALID;
-    if (mem != NULL && mem->write != NULL) {
-        if (mem->write(mem->user, addr, src, len) != 0)
-            return WEFT_ERR_IO;
-        return WEFT_OK;
-    }
-    if (addr < 4096)
-        return WEFT_ERR_INVALID;
-    memcpy((void *)(uintptr_t)addr, src, len);
-    return WEFT_OK;
-}
-
-/* ---- guest argument unpacking ---- */
-
-typedef struct unpack_state {
-    uint64_t gpr[6];       /* rdi, rsi, rdx, rcx, r8, r9 */
-    uint64_t xmm[8][2];    /* xmm0..xmm7 */
-    size_t int_used;
-    size_t sse_used;
-    size_t stack_cursor;
-    uint64_t stack_addr;   /* address of first stack arg = rsp + 8 */
-    uint64_t raw_rsp;
-    const weft_bridge_mem_ops *mem;
-    char *errbuf;
-    size_t errlen;
-} unpack_state;
-
-static int stack_read(unpack_state *st, size_t align, size_t len, void *dst)
-{
-    size_t slot_align, offset, slot;
-    uint64_t addr;
-
-    if (len == 0)
-        return WEFT_OK;
-    if (st->raw_rsp == 0) {
-        set_error(st->errbuf, st->errlen,
-                  "bridge: guest stack argument read requires non-NULL rsp");
-        return WEFT_ERR_INVALID;
-    }
-    slot_align = align < 8 ? 8 : (align > 16 ? 16 : align);
-    if (align_up(st->stack_cursor, slot_align, &offset) != 0 ||
-        align_up(len, 8, &slot) != 0 || offset > SIZE_MAX - slot) {
-        set_error(st->errbuf, st->errlen,
-                  "bridge: guest stack argument offset overflow");
-        return WEFT_ERR_INVALID;
-    }
-    if (st->stack_addr > UINT64_MAX - (uint64_t)offset) {
-        set_error(st->errbuf, st->errlen,
-                  "bridge: guest stack argument address overflow");
-        return WEFT_ERR_INVALID;
-    }
-    addr = st->stack_addr + (uint64_t)offset;
-    {
-        int rc = mem_read_guest(st->mem, addr, dst, len);
-        if (rc != WEFT_OK) {
-            set_error(st->errbuf, st->errlen,
-                      "bridge: failed to read %zu guest stack bytes at 0x%llx",
-                      len, (unsigned long long)addr);
-            return rc;
-        }
-    }
-    st->stack_cursor = offset + slot;
-    return WEFT_OK;
-}
-
-static int unpack_one(unpack_state *st, const weft_sig_type *type,
-                      weft_abi_value *out)
-{
-    weft_x64_type_class cls;
-    int rc;
-
-    memset(out, 0, sizeof(*out));
-    if (type == NULL) {
-        set_error(st->errbuf, st->errlen, "bridge: NULL argument type");
-        return WEFT_ERR_INVALID;
-    }
-    if (type->kind == WEFT_SIG_VA_LIST) {
-        set_error(st->errbuf, st->errlen,
-                  "bridge: guest va_list ('A') argument conversion is "
-                  "deferred to task 4.4");
-        return WEFT_ERR_UNSUPPORTED;
-    }
-    if (type->kind == WEFT_SIG_VOID || type->kind == WEFT_SIG_VAARGS) {
-        set_error(st->errbuf, st->errlen,
-                  "bridge: invalid argument type '%s'",
-                  weft_sig_kind_name(type->kind));
-        return WEFT_ERR_UNSUPPORTED;
-    }
-    rc = weft_x64_classify_type(type, &cls, st->errbuf, st->errlen);
-    if (rc != WEFT_OK)
-        return rc;
-
-    if (cls.is_void || cls.size == 0) {
-        out->kind = WEFT_ABI_VALUE_MEMORY;
-        out->size = 0;
-        out->ptr = NULL;
-        return WEFT_OK;
-    }
-
-    /* long double / x87 class is passed in memory on the x86_64 stack. */
-    if (type->kind == WEFT_SIG_LONG_DOUBLE) {
-        unsigned char raw[16];
-        rc = stack_read(st, cls.align, 16, raw);
-        if (rc != WEFT_OK)
-            return rc;
-        out->kind = WEFT_ABI_VALUE_LONG_DOUBLE;
-        memcpy(out->bytes, raw, 16);
-        return WEFT_OK;
-    }
-
-    if (weft_x64_class_passed_in_memory(&cls)) {
-        unsigned char *buf = (unsigned char *)calloc(1, cls.size);
-        if (buf == NULL) {
-            set_error(st->errbuf, st->errlen, "bridge: out of memory");
-            return WEFT_ERR_NOMEM;
-        }
-        rc = stack_read(st, cls.align, cls.size, buf);
-        if (rc != WEFT_OK) {
-            free(buf);
-            return rc;
-        }
-        out->kind = WEFT_ABI_VALUE_MEMORY;
-        out->ptr = buf;
-        out->size = cls.size;
-        if (cls.size <= 16)
-            memcpy(out->bytes, buf, cls.size);
-        return WEFT_OK;
-    }
-
-    /* Register-classified scalar or <=16-byte aggregate. */
-    {
-        size_t need_int = 0, need_sse = 0;
-        int j;
-        for (j = 0; j < cls.num_eightbytes && j < 2; j++) {
-            if (cls.cls[j] == WEFT_X64_CLASS_INTEGER)
-                need_int++;
-            else if (cls.cls[j] == WEFT_X64_CLASS_SSE)
-                need_sse++;
-            else if (cls.cls[j] != WEFT_X64_CLASS_NO_CLASS) {
-                set_error(st->errbuf, st->errlen,
-                          "bridge: unsupported argument class %s",
-                          weft_x64_class_name(cls.cls[j]));
-                return WEFT_ERR_UNSUPPORTED;
-            }
-        }
-
-        if (st->int_used + need_int > 6 || st->sse_used + need_sse > 8) {
-            /* Whole argument spills to stack; no partial register use. */
-            if (is_integer_kind(type->kind)) {
-                unsigned char sb[8];
-                size_t n = cls.size < 8 ? cls.size : 8;
-                memset(sb, 0, sizeof(sb));
-                rc = stack_read(st, cls.align, n, sb);
-                if (rc != WEFT_OK)
-                    return rc;
-                out->kind = WEFT_ABI_VALUE_INT;
-                out->u64 = normalize_arg_int(type->kind, read_le(sb, n));
-                return WEFT_OK;
-            }
-            if (type->kind == WEFT_SIG_F32) {
-                unsigned char sb[4];
-                rc = stack_read(st, cls.align, 4, sb);
-                if (rc != WEFT_OK)
-                    return rc;
-                out->kind = WEFT_ABI_VALUE_F32;
-                out->u64 = read_le(sb, 4);
-                return WEFT_OK;
-            }
-            if (type->kind == WEFT_SIG_F64) {
-                unsigned char sb[8];
-                rc = stack_read(st, cls.align, 8, sb);
-                if (rc != WEFT_OK)
-                    return rc;
-                out->kind = WEFT_ABI_VALUE_F64;
-                out->u64 = read_le(sb, 8);
-                return WEFT_OK;
-            }
-            {
-                unsigned char *buf = (unsigned char *)calloc(1, cls.size);
-                if (buf == NULL) {
-                    set_error(st->errbuf, st->errlen,
-                              "bridge: out of memory");
-                    return WEFT_ERR_NOMEM;
-                }
-                rc = stack_read(st, cls.align, cls.size, buf);
-                if (rc != WEFT_OK) {
-                    free(buf);
-                    return rc;
-                }
-                out->kind = WEFT_ABI_VALUE_MEMORY;
-                out->ptr = buf;
-                out->size = cls.size;
-                if (cls.size <= 16)
-                    memcpy(out->bytes, buf, cls.size);
-                return WEFT_OK;
-            }
-        }
-
-        if (is_integer_kind(type->kind)) {
-            uint64_t raw = st->gpr[st->int_used++];
-            out->kind = WEFT_ABI_VALUE_INT;
-            out->u64 = normalize_arg_int(type->kind, raw);
-            return WEFT_OK;
-        }
-        if (type->kind == WEFT_SIG_F32) {
-            out->kind = WEFT_ABI_VALUE_F32;
-            out->u64 = st->xmm[st->sse_used++][0] & 0xFFFFFFFFULL;
-            return WEFT_OK;
-        }
-        if (type->kind == WEFT_SIG_F64) {
-            out->kind = WEFT_ABI_VALUE_F64;
-            out->u64 = st->xmm[st->sse_used++][0];
-            return WEFT_OK;
-        }
-
-        /* Register-classified aggregate (struct/union <=16B). */
-        {
-            unsigned char tmp[16];
-            unsigned char *buf;
-            int next_int = 0, next_sse = 0;
-            memset(tmp, 0, sizeof(tmp));
-            for (j = 0; j < cls.num_eightbytes && j < 2; j++) {
-                uint64_t eight = 0;
-                weft_x64_class c = cls.cls[j];
-                if (c == WEFT_X64_CLASS_NO_CLASS)
-                    continue;
-                if (c == WEFT_X64_CLASS_INTEGER) {
-                    if (next_int == 0)
-                        eight = st->gpr[st->int_used++];
-                    else if (next_int == 1)
-                        eight = st->gpr[st->int_used++];
-                    else {
-                        set_error(st->errbuf, st->errlen,
-                                  "bridge: too many INTEGER argument "
-                                  "eightbytes");
-                        return WEFT_ERR_UNSUPPORTED;
-                    }
-                    next_int++;
-                } else if (c == WEFT_X64_CLASS_SSE) {
-                    eight = st->xmm[st->sse_used++][0];
-                    next_sse++;
-                    (void)next_sse;
-                } else {
-                    set_error(st->errbuf, st->errlen,
-                              "bridge: unsupported aggregate argument class %s",
-                              weft_x64_class_name(c));
-                    return WEFT_ERR_UNSUPPORTED;
-                }
-                write_le(tmp + (size_t)j * 8u, eight, 8);
-            }
-            buf = (unsigned char *)calloc(1, cls.size);
-            if (buf == NULL) {
-                set_error(st->errbuf, st->errlen, "bridge: out of memory");
-                return WEFT_ERR_NOMEM;
-            }
-            memcpy(buf, tmp, cls.size < 16 ? cls.size : 16);
-            out->kind = WEFT_ABI_VALUE_MEMORY;
-            out->ptr = buf;
-            out->size = cls.size;
-            if (cls.size <= 16)
-                memcpy(out->bytes, tmp, cls.size);
-            return WEFT_OK;
-        }
-    }
 }
 
 static void free_values_partial(weft_abi_value *args, size_t count)
@@ -455,7 +82,7 @@ static int unpack_types(const weft_sig_type *ret_type,
                         char *errbuf, size_t errlen)
 {
     weft_x64_type_class ret_cls;
-    unpack_state st;
+    weft_frame_view view;
     weft_abi_value *args = NULL;
     uint64_t sret = 0;
     size_t i;
@@ -487,22 +114,38 @@ static int unpack_types(const weft_sig_type *ret_type,
     if (rc != WEFT_OK)
         return rc;
 
-    memset(&st, 0, sizeof(st));
-    st.gpr[0] = frame->regs.rdi;
-    st.gpr[1] = frame->regs.rsi;
-    st.gpr[2] = frame->regs.rdx;
-    st.gpr[3] = frame->regs.rcx;
-    st.gpr[4] = frame->regs.r8;
-    st.gpr[5] = frame->regs.r9;
+    memset(&view, 0, sizeof(view));
+    view.iregs[0] = frame->regs.rdi;
+    view.iregs[1] = frame->regs.rsi;
+    view.iregs[2] = frame->regs.rdx;
+    view.iregs[3] = frame->regs.rcx;
+    view.iregs[4] = frame->regs.r8;
+    view.iregs[5] = frame->regs.r9;
     for (i = 0; i < 8; i++) {
-        st.xmm[i][0] = frame->regs.xmm[i][0];
-        st.xmm[i][1] = frame->regs.xmm[i][1];
+        view.xmm[i][0] = frame->regs.xmm[i][0];
+        view.xmm[i][1] = frame->regs.xmm[i][1];
     }
-    st.raw_rsp = frame->regs.rsp;
-    st.stack_addr = frame->regs.rsp + 8u;
-    st.mem = &frame->mem;
-    st.errbuf = errbuf;
-    st.errlen = errlen;
+    if (frame->regs.rsp != 0) {
+        if (frame->regs.rsp > UINT64_MAX - 8u) {
+            set_error(errbuf, errlen, "bridge: guest rsp overflow");
+            return WEFT_ERR_INVALID;
+        }
+        view.stack_addr = frame->regs.rsp + 8u;
+    }
+    view.stack_lo = frame->stack_lo;
+    view.stack_hi = frame->stack_hi;
+    if (view.stack_lo == 0 && view.stack_hi == 0) {
+        view.stack_lo = frame->regs.guest_stack_lo;
+        view.stack_hi = frame->regs.guest_stack_hi;
+    }
+    view.guest_lo = frame->guest_lo;
+    view.guest_hi = frame->guest_hi;
+    view.mem.user = frame->mem.user;
+    view.mem.read = frame->mem.read;
+    view.mem.write = frame->mem.write;
+    /* Guest va_list ('A') fixed-arg conversion is not supported here; the
+     * A-tail model is dispatched through bridge_vaargs with mem_ops. */
+    view.allow_va_list_ptr = 0;
 
     if (ret_cls.is_memory) {
         sret = frame->regs.rdi;
@@ -512,7 +155,7 @@ static int unpack_types(const weft_sig_type *ret_type,
                       "rdi");
             return WEFT_ERR_INVALID;
         }
-        st.int_used = 1;
+        view.int_used = 1;
     }
     if (out_sret_addr != NULL)
         *out_sret_addr = sret;
@@ -528,7 +171,8 @@ static int unpack_types(const weft_sig_type *ret_type,
         return WEFT_ERR_NOMEM;
     }
     for (i = 0; i < nargs; i++) {
-        rc = unpack_one(&st, &arg_types[i], &args[i]);
+        rc = weft_frame_read_arg(&view, &arg_types[i], &args[i], 1, errbuf,
+                                 errlen);
         if (rc != WEFT_OK) {
             free_values_partial(args, i + 1);
             return rc;
@@ -638,7 +282,7 @@ int weft_bridge_pack_return(const weft_sig_type *ret_type,
                       "bridge: integer return expects INT value");
             return WEFT_ERR_INVALID;
         }
-        out->regs.rax = ret_value->u64;
+        out->regs.rax = weft_abi_register_int(ret_type->kind, ret_value->u64);
         return WEFT_OK;
     }
     if (ret_type->kind == WEFT_SIG_F32) {
@@ -681,7 +325,19 @@ int weft_bridge_pack_return(const weft_sig_type *ret_type,
                           "bridge: MEMORY return missing hidden sret address");
                 return WEFT_ERR_INVALID;
             }
-            rc = mem_write_guest(mops, sret_addr, src, cls.size);
+            {
+                weft_frame_view wview;
+                memset(&wview, 0, sizeof(wview));
+                wview.mem.user = mops != NULL ? mops->user : NULL;
+                wview.mem.read = mops != NULL ? mops->read : NULL;
+                wview.mem.write = mops != NULL ? mops->write : NULL;
+                wview.stack_lo = out->stack_lo;
+                wview.stack_hi = out->stack_hi;
+                wview.guest_lo = out->guest_lo;
+                wview.guest_hi = out->guest_hi;
+                rc = weft_frame_write_mem(&wview, sret_addr, src, cls.size,
+                                          errbuf, errlen);
+            }
             if (rc != WEFT_OK) {
                 set_error(errbuf, errlen,
                           "bridge: failed to write %zu sret bytes to guest "
@@ -948,7 +604,8 @@ static int call_variadic(const void *entry, const weft_sig_parsed *parsed,
                   "bridge: runtime signature callback returned empty string");
         return WEFT_ERR_SIGNATURE;
     }
-    rc = weft_sig_parse(out_sig, &runtime_sig, errbuf, errlen);
+    rc = weft_va_parse_runtime_signature(out_sig, &runtime_sig, errbuf,
+                                         errlen);
     if (rc != WEFT_OK)
         return rc;
 
@@ -982,8 +639,9 @@ static int call_variadic(const void *entry, const weft_sig_parsed *parsed,
     if (rc != WEFT_OK)
         goto done;
 
-    rc = weft_stub_cif_from_types(&parsed->ret, all_types, total,
-                                  parsed->arg_count, &cif, errbuf, errlen);
+    rc = weft_stub_cif_from_types_cached(&parsed->ret, all_types, total,
+                                         parsed->arg_count, &cif, errbuf,
+                                         errlen);
     if (rc != WEFT_OK)
         goto done;
 
@@ -1058,7 +716,7 @@ int weft_bridge_call_direct(const void *entry, const weft_sig_parsed *parsed,
     if (rc != WEFT_OK)
         return rc;
 
-    rc = weft_stub_cif_from_sig(parsed, &cif, errbuf, errlen);
+    rc = weft_stub_cif_from_sig_cached(parsed, &cif, errbuf, errlen);
     if (rc != WEFT_OK) {
         weft_bridge_values_free(args, count);
         return rc;
@@ -1123,13 +781,15 @@ int weft_bridge_dispatch_frame(weft_registry *reg, uint32_t token,
         set_error(errbuf, errlen, "bridge: token 0 is not a valid token");
         return WEFT_ERR_INVALID;
     }
-    rc = weft_registry_find_by_token(reg, token, &entry);
+    rc = weft_registry_find_by_token_acquire(reg, token, &entry);
     if (rc != WEFT_OK || entry == NULL) {
         set_error(errbuf, errlen,
                   "bridge: unknown hostfunc token %u", (unsigned)token);
         return WEFT_ERR_NOT_FOUND;
     }
-    return weft_bridge_call_entry(entry, in, out, errbuf, errlen);
+    rc = weft_bridge_call_entry(entry, in, out, errbuf, errlen);
+    weft_registry_entry_release(entry);
+    return rc;
 }
 
 int weft_bridge_dispatch(weft_registry *reg, uint32_t token,

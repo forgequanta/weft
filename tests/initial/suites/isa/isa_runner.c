@@ -16,12 +16,15 @@
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "weft.h"
@@ -207,6 +210,99 @@ static int child_probe_i64(int fd)
 
 typedef int (*child_fn)(int fd);
 
+static int case_timeout_ms(void)
+{
+    const char *v = getenv("WEFT_CASE_TIMEOUT");
+    if (v != NULL && v[0] != '\0') {
+        char *end = NULL;
+        long sec = strtol(v, &end, 10);
+        if (end != NULL && *end == '\0' && sec > 0)
+            return (int)(sec * 1000);
+    }
+    return 10000;
+}
+
+static long long monotonic_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+}
+
+static int wait_child_timeout(pid_t pid, int *status, int timeout_ms,
+                              int *timed_out)
+{
+    int elapsed = 0;
+    *timed_out = 0;
+    for (;;) {
+        pid_t r = waitpid(pid, status, WNOHANG);
+        if (r == pid) {
+            if (WIFSIGNALED(*status))
+                (void)kill(-pid, SIGKILL);
+            return 0;
+        }
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (elapsed >= timeout_ms) {
+            *timed_out = 1;
+            (void)kill(-pid, SIGKILL);
+            (void)kill(pid, SIGKILL);
+            while (waitpid(pid, status, 0) < 0 && errno == EINTR)
+                ;
+            return 0;
+        }
+        usleep(10000);
+        elapsed += 10;
+    }
+}
+
+static int read_pipe_timeout(int fd, char *buf, size_t cap, size_t *used_out,
+                             long long deadline, int *timed_out)
+{
+    size_t used = 0;
+    *timed_out = 0;
+    while (used < cap - 1) {
+        struct pollfd pfd;
+        long long now = monotonic_ms();
+        int pr;
+        ssize_t n;
+        if (now >= deadline) {
+            *timed_out = 1;
+            break;
+        }
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        pr = poll(&pfd, 1, (int)(deadline - now));
+        if (pr == 0) {
+            *timed_out = 1;
+            break;
+        }
+        if (pr < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        n = read(fd, buf + used, cap - 1 - used);
+        if (n > 0) {
+            used += (size_t)n;
+            continue;
+        }
+        if (n == 0)
+            break;
+        if (errno == EINTR || errno == EAGAIN)
+            continue;
+        break;
+    }
+    if (cap > 0)
+        buf[used] = '\0';
+    *used_out = used;
+    return *timed_out ? 1 : 0;
+}
+
 /* Run a child and print [PASS]/[FAIL] for `case_name`. Returns 0 on pass. */
 static int run_case_fn(const char *case_name, child_fn fn)
 {
@@ -224,34 +320,51 @@ static int run_case_fn(const char *case_name, child_fn fn)
         return 1;
     }
     if (pid == 0) {
+        (void)setpgid(0, 0);
         close(fds[0]);
         int rc = fn(fds[1]);
         close(fds[1]);
         _exit(rc == 0 ? 0 : 1);
     }
+    (void)setpgid(pid, pid);
 
     close(fds[1]);
     char detail[1024];
     size_t used = 0;
-    for (;;) {
-        ssize_t n = read(fds[0], detail + used, sizeof(detail) - 1 - used);
-        if (n > 0) {
-            used += (size_t)n;
-            if (used >= sizeof(detail) - 1)
-                break;
-            continue;
-        }
-        if (n < 0 && errno == EINTR)
-            continue;
-        break;
-    }
+    int timeout_ms = case_timeout_ms();
+    long long deadline = monotonic_ms() + timeout_ms;
+    int timed_out = 0;
+    (void)read_pipe_timeout(fds[0], detail, sizeof(detail), &used, deadline,
+                            &timed_out);
     close(fds[0]);
-    detail[used] = '\0';
+    if (timed_out) {
+        (void)kill(-pid, SIGKILL);
+        (void)kill(pid, SIGKILL);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR)
+            ;
+        printf("[FAIL] isa.%s: child timed out after %dms\n", case_name,
+               timeout_ms);
+        fflush(stdout);
+        return 1;
+    }
 
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR)
-            break;
+    {
+        long long remain = deadline - monotonic_ms();
+        if (remain < 100)
+            remain = 100;
+        if (wait_child_timeout(pid, &status, (int)remain, &timed_out) < 0) {
+            printf("[FAIL] isa.%s: waitpid failed: %s\n", case_name,
+                   strerror(errno));
+            fflush(stdout);
+            return 1;
+        }
+        if (timed_out) {
+            printf("[FAIL] isa.%s: child timed out after %dms\n", case_name,
+                   timeout_ms);
+            fflush(stdout);
+            return 1;
+        }
     }
 
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
@@ -301,33 +414,43 @@ static int probe_i64(const char *sym, long *out, char *errbuf, size_t errlen)
         return -1;
     }
     if (pid == 0) {
+        (void)setpgid(0, 0);
         close(fds[0]);
         g_target_sym = sym;
         int rc = child_probe_i64(fds[1]);
         close(fds[1]);
         _exit(rc == 0 ? 0 : 1);
     }
+    (void)setpgid(pid, pid);
     close(fds[1]);
     char buf[512];
     size_t used = 0;
-    for (;;) {
-        ssize_t n = read(fds[0], buf + used, sizeof(buf) - 1 - used);
-        if (n > 0) {
-            used += (size_t)n;
-            if (used >= sizeof(buf) - 1)
-                break;
-            continue;
-        }
-        if (n < 0 && errno == EINTR)
-            continue;
-        break;
-    }
+    int timeout_ms = case_timeout_ms();
+    long long deadline = monotonic_ms() + timeout_ms;
+    int timed_out = 0;
+    (void)read_pipe_timeout(fds[0], buf, sizeof(buf), &used, deadline,
+                            &timed_out);
     close(fds[0]);
-    buf[used] = '\0';
+    if (timed_out) {
+        (void)kill(-pid, SIGKILL);
+        (void)kill(pid, SIGKILL);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR)
+            ;
+        if (errbuf && errlen)
+            snprintf(errbuf, errlen, "probe timed out after %dms", timeout_ms);
+        return -1;
+    }
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR)
-            break;
+    {
+        long long remain = deadline - monotonic_ms();
+        if (remain < 100)
+            remain = 100;
+        if (wait_child_timeout(pid, &status, (int)remain, &timed_out) < 0 ||
+            timed_out) {
+            if (errbuf && errlen)
+                snprintf(errbuf, errlen, "probe waitpid failed/timed out");
+            return -1;
+        }
     }
     if (!(WIFEXITED(status) && WEXITSTATUS(status) == 0)) {
         if (errbuf && errlen) {

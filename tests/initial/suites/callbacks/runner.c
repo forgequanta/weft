@@ -14,6 +14,8 @@
 #include <dlfcn.h>
 #include <math.h>
 #include <pthread.h>
+#include <sched.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -22,6 +24,7 @@
 #include <string.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "weft.h"
@@ -309,21 +312,32 @@ static int host_va_null2(int tag, ...)
     return r;
 }
 
+static int g_cb_arg_calls;
+static int g_cb_arg_sig_calls;
+static int g_cb_arg_ctx_ok;
+
 static int host_cb_arg(void *p0, void *p1, const char *fmt, void *p3,
                        va_list ap)
 {
-    (void)p0;
-    (void)p1;
-    (void)fmt;
-    (void)p3;
-    (void)ap;
-    return 0;
+    int a = va_arg(ap, int);
+    double d = va_arg(ap, double);
+
+    g_cb_arg_calls++;
+    if (fmt == NULL || strcmp(fmt, "FMT") != 0)
+        return -1;
+    return (int)(uintptr_t)p0 + (int)(uintptr_t)p1 + (int)strlen(fmt) +
+           (int)(uintptr_t)p3 + a * 10 + (int)(d * 100.0);
 }
 
 static void host_get_fmt_sig(void *ctx, char *out_sig)
 {
-    (void)ctx;
-    strcpy(out_sig, "iFppppA");
+    g_cb_arg_sig_calls++;
+    if (ctx != NULL && strcmp((const char *)ctx, "FMT") == 0) {
+        g_cb_arg_ctx_ok = 1;
+        strcpy(out_sig, "iFid");
+    } else {
+        out_sig[0] = '\0';
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -368,6 +382,8 @@ static int case_begin(const char *guest, weft_ctx **out_w, void **out_h)
     }
 
     memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = sizeof(cfg);
+    cfg.abi_version = WEFT_ABI_VERSION;
     cfg.library_paths = NULL;
     cfg.dynarec = -1;
     cfg.trace = 0;
@@ -450,6 +466,10 @@ typedef int (*guest_null_fn)(int (*)(int), int);
 typedef int (*guest_va_call_fn)(int (*)(int, int, ...), int, int, int);
 typedef int (*guest_va_null_fn)(int (*)(int, ...), int, const char *,
                                 const char *, const char *);
+typedef int (*guest_va_arg_fn)(int (*)(void *, void *, const char *, void *,
+                                       va_list),
+                               void *, void *, const char *, void *, int,
+                               double);
 
 /* ------------------------------------------------------------------ */
 /* Cases                                                               */
@@ -691,6 +711,168 @@ static int case_reenter(const char *guest)
     return 0;
 }
 
+/* Concurrent public hostfunc register/dispatch/unregister stress on the real
+ * engine: four host call threads continuously call a guest entry that invokes
+ * a registered host callback while a toggler unregisters/re-registers it. */
+static atomic_int g_stress_host_calls;
+
+static int host_stress_cb(int a, int b)
+{
+    atomic_fetch_add_explicit(&g_stress_host_calls, 1, memory_order_relaxed);
+    return a + b + 100;
+}
+
+struct stress_worker_arg {
+    guest_scalar_fn guest_scalar;
+    int tid;
+    int iters;
+    pthread_barrier_t *start;
+    atomic_int *ok;
+    atomic_int *safe;
+    atomic_int *bad;
+};
+
+static void *stress_dispatch_worker(void *opaque)
+{
+    struct stress_worker_arg *a = (struct stress_worker_arg *)opaque;
+    int i;
+
+    pthread_barrier_wait(a->start);
+    for (i = 0; i < a->iters; i++) {
+        int expect = a->tid + i + 100;
+        int r = a->guest_scalar(host_stress_cb, a->tid, i);
+        if (r == expect) {
+            atomic_fetch_add_explicit(a->ok, 1, memory_order_relaxed);
+        } else if (r == 0 || r == -1000) {
+            atomic_fetch_add_explicit(a->safe, 1, memory_order_relaxed);
+        } else {
+            if (atomic_fetch_add_explicit(a->bad, 1, memory_order_relaxed) ==
+                0)
+                fprintf(stderr,
+                        "callbacks.concurrent_registry: unexpected result %d "
+                        "(expected %d)\n",
+                        r, expect);
+        }
+    }
+    return NULL;
+}
+
+struct stress_toggle_arg {
+    weft_ctx *w;
+    int cycles;
+    pthread_barrier_t *start;
+    atomic_int *errors;
+};
+
+static void *stress_toggle_worker(void *opaque)
+{
+    struct stress_toggle_arg *a = (struct stress_toggle_arg *)opaque;
+    int i;
+
+    pthread_barrier_wait(a->start);
+    for (i = 0; i < a->cycles; i++) {
+        int rc = weft_unregister_hostfunc(
+            a->w, (const void *)host_stress_cb, "host_stress_cb");
+        if (rc != WEFT_OK) {
+            fprintf(stderr,
+                    "callbacks.concurrent_registry: unregister cycle %d rc=%d\n",
+                    i, rc);
+            atomic_fetch_add_explicit(a->errors, 1, memory_order_relaxed);
+            return NULL;
+        }
+        sched_yield();
+        rc = weft_register_hostfunc(a->w, (const void *)host_stress_cb,
+                                    "host_stress_cb", "iFii");
+        if (rc != WEFT_OK) {
+            fprintf(stderr,
+                    "callbacks.concurrent_registry: register cycle %d rc=%d\n",
+                    i, rc);
+            atomic_fetch_add_explicit(a->errors, 1, memory_order_relaxed);
+            return NULL;
+        }
+        sched_yield();
+    }
+    return NULL;
+}
+
+static int case_concurrent_registry(const char *guest)
+{
+    enum { NWORKERS = 4, ITERS = 1500, CYCLES = 300 };
+    weft_ctx *w;
+    void *h;
+    guest_scalar_fn guest_scalar;
+    pthread_barrier_t start;
+    pthread_t workers[NWORKERS];
+    pthread_t toggler;
+    struct stress_worker_arg args[NWORKERS];
+    struct stress_toggle_arg toggle;
+    atomic_int ok, safe, bad, errors;
+    int i;
+    int rc = 0;
+
+    atomic_init(&g_stress_host_calls, 0);
+    atomic_init(&ok, 0);
+    atomic_init(&safe, 0);
+    atomic_init(&bad, 0);
+    atomic_init(&errors, 0);
+
+    if (case_begin(guest, &w, &h) != 0)
+        return 1;
+    CHECK(reg_func(w, (const void *)host_stress_cb, "host_stress_cb",
+                   "iFii") == WEFT_OK,
+          "register_hostfunc(host_stress_cb) failed");
+    guest_scalar =
+        (guest_scalar_fn)resolve_guest(w, h, "cb_scalar", "iFpii");
+    if (guest_scalar == NULL) {
+        case_end(w, h);
+        return 1;
+    }
+    pthread_barrier_init(&start, NULL, NWORKERS + 1);
+    for (i = 0; i < NWORKERS; i++) {
+        args[i].guest_scalar = guest_scalar;
+        args[i].tid = i + 1;
+        args[i].iters = ITERS;
+        args[i].start = &start;
+        args[i].ok = &ok;
+        args[i].safe = &safe;
+        args[i].bad = &bad;
+        CHECK(pthread_create(&workers[i], NULL, stress_dispatch_worker,
+                             &args[i]) == 0,
+              "pthread_create dispatch worker %d failed", i);
+    }
+    toggle.w = w;
+    toggle.cycles = CYCLES;
+    toggle.start = &start;
+    toggle.errors = &errors;
+    CHECK(pthread_create(&toggler, NULL, stress_toggle_worker, &toggle) == 0,
+          "pthread_create registry toggler failed");
+    for (i = 0; i < NWORKERS; i++)
+        CHECK(pthread_join(workers[i], NULL) == 0,
+              "pthread_join dispatch worker %d failed", i);
+    CHECK(pthread_join(toggler, NULL) == 0, "pthread_join toggler failed");
+    pthread_barrier_destroy(&start);
+    CHECK(atomic_load_explicit(&errors, memory_order_relaxed) == 0,
+          "registry toggler reported %d errors",
+          atomic_load_explicit(&errors, memory_order_relaxed));
+    CHECK(atomic_load_explicit(&bad, memory_order_relaxed) == 0,
+          "dispatch workers reported %d unexpected results",
+          atomic_load_explicit(&bad, memory_order_relaxed));
+    CHECK(atomic_load_explicit(&ok, memory_order_relaxed) > 0,
+          "no successful callback dispatch observed during stress");
+    CHECK(atomic_load_explicit(&g_stress_host_calls, memory_order_relaxed) >
+              0,
+          "host stress callback never executed");
+    /* Leave the registry clean for case teardown. */
+    (void)weft_unregister_hostfunc(w, (const void *)host_stress_cb,
+                                   "host_stress_cb");
+    case_end(w, h);
+    if (rc != 0 || atomic_load_explicit(&bad, memory_order_relaxed) != 0 ||
+        atomic_load_explicit(&errors, memory_order_relaxed) != 0)
+        return 1;
+    TEST_PASS(g_case_name);
+    return 0;
+}
+
 static int case_threads(const char *guest)
 {
     weft_ctx *w;
@@ -909,6 +1091,7 @@ static int case_vaargs(const char *guest)
     void *h;
     guest_va_call_fn guest_va_call;
     guest_va_null_fn guest_va_null;
+    guest_va_arg_fn guest_va_arg;
     int rc;
     int r;
 
@@ -917,6 +1100,9 @@ static int case_vaargs(const char *guest)
     g_null_va_calls = 0;
     g_null_va2_calls = 0;
     g_null_va_saw_null = 0;
+    g_cb_arg_calls = 0;
+    g_cb_arg_sig_calls = 0;
+    g_cb_arg_ctx_ok = 0;
 
     if (case_begin(guest, &w, &h) != 0) return 1;
 
@@ -933,6 +1119,9 @@ static int case_vaargs(const char *guest)
     guest_va_null =
         (guest_va_null_fn)resolve_guest(w, h, "cb_va_null", "iFpippp");
     if (guest_va_null == NULL) return 1;
+    guest_va_arg =
+        (guest_va_arg_fn)resolve_guest(w, h, "cb_va_arg", "iFpppppid");
+    if (guest_va_arg == NULL) return 1;
 
     /* Runtime-signature callback path: fixed iFiiV + callback vFpp. */
     rc = weft_register_hostfunc_with_callback(
@@ -968,12 +1157,21 @@ static int case_vaargs(const char *guest)
     CHECK_INT(r, 23);
     CHECK_INT(g_null_va2_calls, 1);
 
-    /* Selected fixed-argument signature callback (va_list tail registration). */
+    /* Selected fixed-argument signature callback (va_list tail registration),
+     * with a real guest call and return value check. */
     rc = weft_register_hostfunc_with_callback_arg(
         w, (const void *)host_cb_arg, "host_cb_arg", "iFppppA",
         (const void *)host_get_fmt_sig, "vFpp", 2);
     CHECK(rc == WEFT_OK,
           "register_hostfunc_with_callback_arg returned %d", rc);
+
+    r = guest_va_arg(host_cb_arg, (void *)(uintptr_t)1,
+                     (void *)(uintptr_t)2, "FMT", (void *)(uintptr_t)4, 7,
+                     1.5);
+    CHECK_INT(r, 230);
+    CHECK_INT(g_cb_arg_calls, 1);
+    CHECK_INT(g_cb_arg_sig_calls, 1);
+    CHECK_INT(g_cb_arg_ctx_ok, 1);
 
     rc = weft_register_hostfunc_with_callback_arg(
         w, (const void *)host_cb_arg, "host_cb_arg", "iFppppA",
@@ -1003,12 +1201,55 @@ static const test_case g_cases[] = {
     { "null_error", case_null_error },
     { "reenter", case_reenter },
     { "threads", case_threads },
+    { "concurrent_registry", case_concurrent_registry },
     { "struct", case_struct },
     { "inout", case_inout },
     { "registry", case_registry },
     { "unregister", case_unregister },
     { "vaargs", case_vaargs }
 };
+
+static int case_timeout_ms(void)
+{
+    const char *v = getenv("WEFT_CASE_TIMEOUT");
+    if (v != NULL && v[0] != '\0') {
+        char *end = NULL;
+        long sec = strtol(v, &end, 10);
+        if (end != NULL && *end == '\0' && sec > 0)
+            return (int)(sec * 1000);
+    }
+    return 10000;
+}
+
+static int wait_child_timeout(pid_t pid, int *status, int timeout_ms,
+                              int *timed_out)
+{
+    int elapsed = 0;
+    *timed_out = 0;
+    for (;;) {
+        pid_t r = waitpid(pid, status, WNOHANG);
+        if (r == pid) {
+            if (WIFSIGNALED(*status))
+                (void)kill(-pid, SIGKILL);
+            return 0;
+        }
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (elapsed >= timeout_ms) {
+            *timed_out = 1;
+            (void)kill(-pid, SIGKILL);
+            (void)kill(pid, SIGKILL);
+            while (waitpid(pid, status, 0) < 0 && errno == EINTR)
+                ;
+            return 0;
+        }
+        usleep(10000);
+        elapsed += 10;
+    }
+}
 
 static int run_case_forked(const test_case *tc, const char *guest)
 {
@@ -1022,14 +1263,24 @@ static int run_case_forked(const test_case *tc, const char *guest)
         return 1;
     }
     if (pid == 0) {
+        (void)setpgid(0, 0);
         int rc = tc->fn(guest);
         fflush(stdout);
         _exit(rc == 0 ? 0 : 1);
     }
+    (void)setpgid(pid, pid);
 
-    if (waitpid(pid, &status, 0) < 0) {
-        TEST_FAIL(g_case_name, "waitpid failed: %s", strerror(errno));
-        return 1;
+    {
+        int timed_out = 0;
+        int timeout_ms = case_timeout_ms();
+        if (wait_child_timeout(pid, &status, timeout_ms, &timed_out) < 0) {
+            TEST_FAIL(g_case_name, "waitpid failed: %s", strerror(errno));
+            return 1;
+        }
+        if (timed_out) {
+            TEST_FAIL(g_case_name, "child timed out after %dms", timeout_ms);
+            return 1;
+        }
     }
     if (WIFSIGNALED(status)) {
         TEST_FAIL(g_case_name, "child died with signal %d",
@@ -1091,6 +1342,8 @@ int main(int argc, char **argv)
     if (no_fork) {
         weft_config hold_cfg;
         memset(&hold_cfg, 0, sizeof(hold_cfg));
+        hold_cfg.struct_size = sizeof(hold_cfg);
+        hold_cfg.abi_version = WEFT_ABI_VERSION;
         hold_cfg.dynarec = -1;
         hold_cfg.exit_policy = WEFT_EXIT_LINUX;
         if (weft_load != NULL)

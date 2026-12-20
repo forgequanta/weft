@@ -195,6 +195,8 @@ static int open_session(session *s, const char *guest)
 
     memset(s, 0, sizeof(*s));
     memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = sizeof(cfg);
+    cfg.abi_version = WEFT_ABI_VERSION;
     cfg.dynarec = g_dynarec;
 
     s->w = weft_load(&cfg);
@@ -352,6 +354,8 @@ static int case_startup(const char *guest)
 
         memset(&s, 0, sizeof(s));
         memset(&cfg, 0, sizeof(cfg));
+        cfg.struct_size = sizeof(cfg);
+        cfg.abi_version = WEFT_ABI_VERSION;
         cfg.dynarec = g_dynarec;
 
         t0 = now_ns();

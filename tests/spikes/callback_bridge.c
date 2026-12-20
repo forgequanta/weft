@@ -169,6 +169,8 @@ static int run_mode(const char *guest_path, int dynarec)
 {
     weft_engine_config cfg;
     memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = sizeof(cfg);
+    cfg.abi_version = WEFT_ABI_VERSION;
     cfg.dynarec = dynarec;
     cfg.exit_policy = WEFT_EXIT_LINUX;
 
@@ -304,6 +306,8 @@ static int raw_mode(const char *guest_path, int dynarec)
         alarm(5);
         weft_engine_config cfg;
         memset(&cfg, 0, sizeof(cfg));
+        cfg.struct_size = sizeof(cfg);
+        cfg.abi_version = WEFT_ABI_VERSION;
         cfg.dynarec = dynarec;
         weft_engine *e = NULL;
         if (weft_engine_init(&cfg, &e) != WEFT_OK)

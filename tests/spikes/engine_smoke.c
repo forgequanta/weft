@@ -24,6 +24,8 @@ static int run_cycle(const char *so_path, int dynarec, int label)
     weft_engine *e = NULL;
     weft_engine_config cfg;
     memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = sizeof(cfg);
+    cfg.abi_version = WEFT_ABI_VERSION;
     cfg.dynarec = dynarec;
     cfg.exit_policy = WEFT_EXIT_LINUX;
 

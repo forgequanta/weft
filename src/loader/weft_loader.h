@@ -4,9 +4,10 @@
 /*
  * Weft loader policy module (pure data decisions, no global state).
  *
- * The policy module decides whether a DT_NEEDED / soname library is loaded as
- * a wrapped host native library or as an emulated x86_64 library, and resolves
- * library paths strictly from explicitly configured search directories.
+ * The policy module is the single source of truth for whether a DT_NEEDED /
+ * soname library is loaded as a wrapped host native library or as an emulated
+ * x86_64 library, and resolves library paths strictly from explicitly
+ * configured search directories.
  *
  * It never reads or modifies the process environment (LD_LIBRARY_PATH,
  * LD_PRELOAD, BOX64_*), never writes to stdout/stderr, and never aborts.
@@ -27,76 +28,57 @@ typedef enum {
     WEFT_LOAD_DECISION_WRAPPED = 1
 } weft_load_decision;
 
-typedef enum {
-    WEFT_LOADER_FALLBACK_ERROR = 0,
-    WEFT_LOADER_FALLBACK_EMULATED = 1
-} weft_loader_fallback;
-
 /*
- * Policy configuration + internal owned copies.
+ * Policy configuration + internal owned copy of library_paths.
  *
- * Fill the const char * fields, then call weft_loader_policy_init().
- * On success init() validates and copies the strings and redirects the public
- * const char * fields to those policy-owned copies. Callers may therefore free
- * or mutate the original strings immediately after a successful init().
+ * Fill library_paths (optional), then call weft_loader_policy_init().
+ * On success init() copies library_paths into policy-owned storage and
+ * redirects policy->library_paths to that copy. Callers may therefore free or
+ * mutate the original string immediately after a successful init().
  *
  * Calling init() again on an initialized policy snapshots the current public
- * fields into new copies before changing anything. Re-init is atomic: if
- * validation or allocation fails (WEFT_ERR_INVALID/WEFT_ERR_CONFLICT/
- * WEFT_ERR_NOMEM), the previous configuration and owned copies remain live
- * and usable. Call weft_loader_policy_free() when done (idempotent); it clears
- * public fields that alias owned copies.
+ * library_paths into a new copy before changing anything. Re-init is atomic:
+ * if allocation fails (WEFT_ERR_NOMEM), the previous configuration remains
+ * live and usable. Call weft_loader_policy_free() when done (idempotent); it
+ * clears public fields that alias owned copies.
  *
  * List syntax:
  *   - library_paths: ':' separated directory list; surrounding whitespace is
  *     trimmed; empty entries are ignored. $ORIGIN and ${ORIGIN} are expanded
  *     only when a non-NULL, non-empty explicit origin is passed to
  *     weft_loader_find_library(); otherwise such entries are skipped.
- *   - forced_wrapped / forced_emulated / optional_wrapped / optional_emulated:
- *     library names separated by ':', ',' or whitespace. Entries must be
- *     names (no '/'). A versionless entry such as "libfoo.so" or the bare stem
- *     "libfoo" matches libfoo.so and libfoo.so.1; a bare stem matches only that
- *     exact stem before ".so" (so "libfoo" does not match libfoobar.so.1 or
- *     malformed extensions). A versioned entry such as "libfoo.so.1" matches
- *     that exact soname/basename or a longer versioned name on a component
- *     boundary (libfoo.so.1.2), but never libfoo.so.10.
  *
- * Default classification (when no forced/optional list matches):
- *   - system base libraries: wrapped (libc, libm, libpthread, libdl, librt,
- *     libgcc_s, ld-linux-x86-64, libstdc++, libresolv, libutil, libanl,
- *     libcrypt, libnsl, libmvec, libatomic and their .so versions).
- *   - X11/GL/ALSA family (libX11, libXext, libXrender, libXrandr, libXfixes,
- *     libXcursor, libXi, libXinerama, libGL, libGLX, libEGL, libGLESv2,
- *     libGLU, libOpenGL, libasound): default WRAPPED, but configurable via
- *     optional_wrapped/optional_emulated or the forced lists.
- *   - everything else (application x86 libraries): emulated.
- *
- * Precedence: forced_emulated > forced_wrapped > optional_emulated >
- * optional_wrapped > built-in defaults > emulated. Conflicting entries between
- * forced_wrapped and forced_emulated make init() fail with WEFT_ERR_CONFLICT.
+ * Default classification (the only implemented policy):
+ *   - wrapped: system base libraries backed by box64 wrapped libraries (libc,
+ *     libm, libpthread, libdl, librt, libresolv, libutil, libanl, libcrypt,
+ *     libnsl, libmvec, libatomic, libbsd, ld-linux-x86-64) and the
+ *     X11/xcb/GL/ALSA/audio/Vulkan host-native family (libX11, libXext,
+ *     libXrender, libXrandr, libXfixes, libXcursor, libXi, libXinerama,
+ *     libXxf86vm, libXft, libXss, libXpm, libXau, libXdmcp, libX11-xcb,
+ *     libXtst, libXt, libXaw, libXcomposite, libXdamage, libXpresent, libXmu,
+ *     libSM, libICE, libxkbcommon, libxkbcommon-x11, libxkbfile,
+ *     libxkbregistry, libxcb and the libxcb-* extension family, libGL,
+ *     libGLX, libGLX_nvidia, libEGL, libGLESv2, libGLU, libOpenGL, libasound,
+ *     libpulse, libpulse-simple, libpulse-mainloop-glib, libvulkan,
+ *     libtcmalloc_minimal), including their .so version names.
+ *   - emulated: everything else, including libstdc++.so.*, libgcc_s.so.*, and
+ *     application-bundled x86 libraries.
+ *   - A versionless ".so" entry matches "<name>.so" exactly or
+ *     "<name>.so.<digits>[.<digits>...]" only; malformed suffixes such as
+ *     "libc.so.6.bad"/"libc.so.6x" and non-".so" names such as "libc" are
+ *     emulated. The box64 no-hook default uses the same table and rule.
  */
 typedef struct weft_loader_policy {
     const char *library_paths;
-    const char *forced_wrapped;
-    const char *forced_emulated;
-    /* Extra configurable lists layered over the built-in defaults. */
-    const char *optional_wrapped;
-    const char *optional_emulated;
-    /* If a wrapped library lacks a symbol, allow falling back to emulated. */
-    int allow_wrapped_fallback_emulated;
 
-    /* Internal owned copies; do not set or free manually. */
+    /* Internal owned copy; do not set or free manually. */
     char *paths_owned;
-    char *forced_wrapped_owned;
-    char *forced_emulated_owned;
-    char *optional_wrapped_owned;
-    char *optional_emulated_owned;
     int initialized;
 } weft_loader_policy;
 
 /* Validate and normalize a pre-filled policy struct. Returns WEFT_OK,
- * WEFT_ERR_INVALID, WEFT_ERR_CONFLICT or WEFT_ERR_NOMEM. Safe to call again
- * on an initialized policy to replace its configuration. */
+ * WEFT_ERR_INVALID or WEFT_ERR_NOMEM. Safe to call again on an initialized
+ * policy to replace its configuration; on failure old state stays live. */
 int weft_loader_policy_init(weft_loader_policy *policy);
 
 /* Release internal copies. Idempotent; NULL is accepted. */
@@ -107,8 +89,8 @@ void weft_loader_policy_free(weft_loader_policy *policy);
  *
  * Returns WEFT_LOAD_DECISION_WRAPPED / EMULATED on success, or
  * WEFT_LOAD_DECISION_ERROR for invalid arguments/uninitialized policy.
- * If allow_fallback is non-NULL it receives 1 when the result is wrapped and
- * the policy allows emulated fallback for missing wrapped symbols, else 0.
+ * allow_fallback is retained for source compatibility and is always set to 0
+ * (wrapped failures do not silently fall back to emulated loading).
  * If errbuf is non-NULL and errlen > 0 it is always NUL-terminated; it is
  * cleared on success and receives a readable message on error.
  */
@@ -118,16 +100,12 @@ weft_load_decision weft_loader_decide(const weft_loader_policy *policy,
                                       char *errbuf, size_t errlen);
 
 /*
- * Resolve a missing symbol in a wrapped library.
- *
- * Returns WEFT_LOADER_FALLBACK_EMULATED when the library is wrapped and the
- * policy permits emulated fallback, else WEFT_LOADER_FALLBACK_ERROR with a
- * readable message containing the library and symbol names.
+ * Engine library classification callback used through weft_engine_config.
+ * user is the owning weft_ctx; path/name describe the library being loaded.
+ * Returns WEFT_LOAD_DECISION_WRAPPED/EMULATED or ERROR.
  */
-weft_loader_fallback weft_loader_symbol_missing(const weft_loader_policy *policy,
-                                                const char *library,
-                                                const char *symbol,
-                                                char *errbuf, size_t errlen);
+int weft_loader_engine_library_policy(void *user, const char *path,
+                                      const char *name);
 
 /*
  * Search only the explicitly configured colon-separated library_paths for
@@ -146,6 +124,10 @@ int weft_loader_find_library(const char *library_paths,
                              const char *soname,
                              const char *origin,
                              char *outbuf, size_t outlen);
+
+/* Documented default library search collection (task 5.2/5.5) used when
+ * library_paths is NULL/empty/whitespace; shared by diagnostics tools. */
+const char *weft_loader_default_search_paths(void);
 
 #ifdef __cplusplus
 }

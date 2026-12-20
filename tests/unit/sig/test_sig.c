@@ -66,6 +66,26 @@ static void expect_fail(const char *sig, const char *label)
         weft_sig_free(out);
 }
 
+static void expect_fail_rc(const char *sig, const char *label, int expected_rc)
+{
+    char err[256];
+    weft_sig_parsed *out = NULL;
+    int rc;
+
+    err[0] = '\0';
+    rc = weft_sig_parse(sig, &out, err, sizeof(err));
+    CHECK(rc == expected_rc);
+    CHECK(out == NULL);
+    CHECK(err[0] != '\0');
+    if (rc != expected_rc) {
+        fprintf(stderr,
+                "FAIL expected rc=%d for (%s) \"%s\", got %d err=\"%s\"\n",
+                expected_rc, label, sig ? sig : "(null)", rc, err);
+    }
+    if (out != NULL)
+        weft_sig_free(out);
+}
+
 static void test_primitives(void)
 {
     static const struct {
@@ -234,8 +254,14 @@ static void test_structs_unions_arrays(void)
 
     /* Top-level argument array counts are rejected: C array parameters
      * decay to pointers and NBL array counts are struct/union member syntax. */
-    expect_fail("iFi2", "top-level array count on int argument");
-    expect_fail("iFD2", "top-level array count on long double argument");
+    expect_fail_rc("iFi2", "top-level array count on int argument",
+                   WEFT_ERR_SIGNATURE);
+    expect_fail_rc("iFD2", "top-level array count on long double argument",
+                   WEFT_ERR_SIGNATURE);
+    expect_fail_rc("iFH{i}2", "top-level array count on struct argument",
+                   WEFT_ERR_SIGNATURE);
+    expect_fail_rc("i2Fi", "top-level array count on return type",
+                   WEFT_ERR_SIGNATURE);
 }
 
 static void test_variadic_va_list_long_double(void)
@@ -287,13 +313,14 @@ static void test_invalid(void)
     char err[128];
     int rc;
 
-    expect_fail(NULL, "NULL signature");
-    expect_fail("", "empty signature");
-    expect_fail("F", "missing return type");
-    expect_fail("qFi", "unknown return type");
-    expect_fail("iFq", "unknown argument type");
-    expect_fail("iiFii", "missing F after return type");
-    expect_fail("iFiiq", "unknown trailing arg");
+    expect_fail_rc(NULL, "NULL signature", WEFT_ERR_INVALID);
+    expect_fail_rc("", "empty signature", WEFT_ERR_SIGNATURE);
+    expect_fail_rc("F", "missing return type", WEFT_ERR_SIGNATURE);
+    expect_fail_rc("qFi", "unknown return type", WEFT_ERR_SIGNATURE);
+    expect_fail_rc("iFq", "unknown argument type", WEFT_ERR_SIGNATURE);
+    expect_fail_rc("iiFii", "missing F after return type",
+                   WEFT_ERR_SIGNATURE);
+    expect_fail_rc("iFiiq", "unknown trailing arg", WEFT_ERR_SIGNATURE);
     expect_fail("iFH{ii", "unclosed struct");
     expect_fail("iFU{ii", "unclosed union");
     expect_fail("iFH{ii}}", "extra closing brace");
@@ -317,6 +344,14 @@ static void test_invalid(void)
     expect_fail("iFH{A}", "va_list inside struct");
     expect_fail("iFp2F", "F inside args");
     expect_fail("iFv2", "array count on void");
+    /* A (va_list) constraints: single trailing argument only, never return,
+     * never mixed with V, never repeated, never an array. */
+    expect_fail_rc("iFAA", "multiple va_list arguments", WEFT_ERR_SIGNATURE);
+    expect_fail_rc("iFAV", "va_list mixed with variadic V",
+                   WEFT_ERR_SIGNATURE);
+    expect_fail_rc("iFAi", "va_list not last", WEFT_ERR_SIGNATURE);
+    expect_fail_rc("AFv", "va_list as return type", WEFT_ERR_SIGNATURE);
+    expect_fail_rc("iFA2", "array count on va_list", WEFT_ERR_SIGNATURE);
     /* deeply nested struct exceeds the depth limit */
     {
         char deep[512];
@@ -370,7 +405,7 @@ static void test_complex_unsupported(void)
 {
     static const char *complex_sigs[] = {
         "C1Fv", "C2Fv", "C3Fv", "iFC1", "iFC2", "iFC3",
-        "C1FH{i}", "CFv"
+        "C1FH{i}", "CFv", "iFH{C1}", "iFU{C2}"
     };
     size_t i;
 

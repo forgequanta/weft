@@ -6,19 +6,28 @@
  * weft_dlsym_with_signature() and checks deterministic results.  Each case is
  * fork-isolated by default; --no-fork runs cases in-process for debugging.
  */
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE 1
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <math.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "weft.h"
@@ -65,6 +74,17 @@ _Static_assert(sizeof(struct S24) == 24, "S24 layout");
 _Static_assert(sizeof(struct S32) == 32, "S32 layout");
 _Static_assert(sizeof(struct S64) == 64, "S64 layout");
 
+/* Task 4.5 large stack-argument layouts (also assert host/guest agreement). */
+struct Big9K { int64_t v[9][128]; };
+struct Big8K { int64_t v[4][256]; };
+_Static_assert(sizeof(struct Big9K) == 9216, "Big9K layout");
+_Static_assert(_Alignof(struct Big9K) == 8, "Big9K align");
+_Static_assert(sizeof(struct Big8K) == 8192, "Big8K layout");
+_Static_assert(_Alignof(struct Big8K) == 8, "Big8K align");
+#define NBL_BIG9K \
+    "H{H{L128}H{L128}H{L128}H{L128}H{L128}H{L128}H{L128}H{L128}H{L128}}"
+#define NBL_BIG8K "H{H{L256}H{L256}H{L256}H{L256}}"
+
 /* x86_64 SysV va_list layout used for direct 'A' tests. */
 typedef struct {
     uint32_t gp_offset;
@@ -80,9 +100,13 @@ _Static_assert(sizeof(X64VaList) == 24, "x86_64 va_list size");
 
 static const char *g_abi_path;
 static const char *g_va_path;
+static const char *g_large_path;
+static const char *g_x87_path;
 static weft_ctx *g_w;
 static void *g_abi;
 static void *g_va;
+static void *g_large;
+static void *g_x87;
 static int g_fail;
 static int g_tamper;
 static char g_msg[1024];
@@ -168,6 +192,12 @@ static void check_ld(long double actual, long double expected,
 #define RESOLVE_VA(name, sig, fntype, var)                                 \
     RESOLVE(g_va, name, sig, fntype, var)
 
+#define RESOLVE_LARGE(name, sig, fntype, var)                              \
+    RESOLVE(g_large, name, sig, fntype, var)
+
+#define RESOLVE_X87(name, sig, fntype, var)                                \
+    RESOLVE(g_x87, name, sig, fntype, var)
+
 static int setup_libs(void)
 {
     g_w = weft_load(NULL);
@@ -189,6 +219,24 @@ static int setup_libs(void)
               e ? e : "(null)");
         return -1;
     }
+    if (g_large_path != NULL) {
+        g_large = weft_dlopen(g_w, g_large_path, RTLD_NOW);
+        if (g_large == NULL) {
+            const char *e = weft_dlerror(g_w);
+            failf("weft_dlopen(%s) returned NULL: %s", g_large_path,
+                  e ? e : "(null)");
+            return -1;
+        }
+    }
+    if (g_x87_path != NULL) {
+        g_x87 = weft_dlopen(g_w, g_x87_path, RTLD_NOW);
+        if (g_x87 == NULL) {
+            const char *e = weft_dlerror(g_w);
+            failf("weft_dlopen(%s) returned NULL: %s", g_x87_path,
+                  e ? e : "(null)");
+            return -1;
+        }
+    }
     return 0;
 }
 
@@ -199,11 +247,17 @@ static void teardown_libs(void)
             (void)weft_dlclose(g_w, g_abi);
         if (g_va != NULL)
             (void)weft_dlclose(g_w, g_va);
+        if (g_large != NULL)
+            (void)weft_dlclose(g_w, g_large);
+        if (g_x87 != NULL)
+            (void)weft_dlclose(g_w, g_x87);
         (void)weft_unload(g_w);
     }
     g_w = NULL;
     g_abi = NULL;
     g_va = NULL;
+    g_large = NULL;
+    g_x87 = NULL;
 }
 
 /* ------------------------------------------------------------------ */
@@ -685,56 +739,29 @@ static void test_va_mix_vsnprintf(void)
 
 static void test_va_list_a(void)
 {
-    /* Direct A: va_sum_va(int count, va_list ap), gp-only spill test. */
-    RESOLVE_VA("va_sum_va", "iFiA",
-               int32_t (*)(int32_t, void *), sum_a_fn);
+    /* Task 4.2 contract: host->guest static va_list ('A') stubs are rejected
+     * before creation. Both explicit A argument positions must return NULL,
+     * set a readable dlerror mentioning va_list/A/unsupported, and must not
+     * produce a callable stub. Guest->host A-tail coverage lives in the
+     * registry/vaargs policy suites instead. */
+    void *stub;
+    const char *err;
 
-    uint8_t regsave[176];
-    uint64_t overflow[4];
-    X64VaList ap;
-    int i;
-    memset(regsave, 0, sizeof(regsave));
-    memset(overflow, 0, sizeof(overflow));
-    {
-        uint64_t *gp = (uint64_t *)regsave;
-        for (i = 0; i < 6; i++)
-            gp[i] = (uint64_t)((i + 1) * 11);
-    }
-    overflow[0] = 77;
-    overflow[1] = 88;
-    ap.gp_offset = 0;
-    ap.fp_offset = 48;
-    ap.overflow_arg_area = overflow;
-    ap.reg_save_area = regsave;
-    CHECK_INT(sum_a_fn(8, &ap), 11 + 22 + 33 + 44 + 55 + 66 + 77 + 88);
+    stub = weft_dlsym_with_signature(g_w, g_va, "va_sum_va", "iFiA");
+    CHECK(stub == NULL);
+    err = weft_dlerror(g_w);
+    CHECK(err != NULL && err[0] != '\0');
+    CHECK(err != NULL &&
+          (strstr(err, "va_list") != NULL || strstr(err, "A") != NULL ||
+           strstr(err, "unsupported") != NULL));
 
-    /* Direct A: va_mix_v(const char *fmt, va_list ap), mixed GP/FP args. */
-    RESOLVE_VA("va_mix_v", "iFpA",
-               int32_t (*)(const char *, void *), mix_a_fn);
-
-    uint8_t regsave2[176];
-    uint64_t overflow2[4];
-    X64VaList ap2;
-    memset(regsave2, 0, sizeof(regsave2));
-    memset(overflow2, 0, sizeof(overflow2));
-    {
-        uint64_t *gp = (uint64_t *)regsave2;
-        double *fp;
-        static const char word[] = "weft";
-        gp[0] = 42;
-        gp[1] = (uint64_t)(uintptr_t)word;
-        gp[2] = (uint64_t)1234567890123LL;
-        fp = (double *)(regsave2 + 48);
-        *fp = 3.25;
-    }
-    ap2.gp_offset = 0;
-    ap2.fp_offset = 48;
-    ap2.overflow_arg_area = overflow2;
-    ap2.reg_save_area = regsave2;
-    {
-        int32_t rc = mix_a_fn("n=%d s=%s f=%.2f big=%lld", &ap2);
-        check_mix_output(rc, NULL);
-    }
+    stub = weft_dlsym_with_signature(g_w, g_va, "va_mix_v", "iFpA");
+    CHECK(stub == NULL);
+    err = weft_dlerror(g_w);
+    CHECK(err != NULL && err[0] != '\0');
+    CHECK(err != NULL &&
+          (strstr(err, "va_list") != NULL || strstr(err, "A") != NULL ||
+           strstr(err, "unsupported") != NULL));
 }
 
 /* ------------------------------------------------------------------ */
@@ -802,9 +829,18 @@ static void test_cache_distinct_entries(void)
         if (raw == NULL) {
             failf("weft_dlsym(abi_sub_i2) returned NULL");
         } else {
-            void *stub = weft_method_stub(g_w, "iFii", raw);
+            Dl_info dli;
+            void *stub;
+            memset(&dli, 0, sizeof(dli));
+            if (dladdr(raw, &dli) != 0)
+                failf("weft_dlsym raw address %p resolves to host symbol %s; "
+                      "raw guest address must not be directly callable",
+                      raw, dli.dli_fname ? dli.dli_fname : "(unknown)");
+            stub = weft_method_stub(g_w, "iFii", raw);
             if (stub == NULL) {
                 failf("weft_method_stub(iFii) returned NULL");
+            } else if (stub == raw) {
+                failf("weft_method_stub must not return the raw guest address");
             } else {
                 int32_t (*fn)(int32_t, int32_t) =
                     (int32_t (*)(int32_t, int32_t))stub;
@@ -812,6 +848,217 @@ static void test_cache_distinct_entries(void)
             }
         }
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* Task 4.5: large stack args / large frames / seccomp (RED)          */
+/* ------------------------------------------------------------------ */
+
+static int expected_large_frame_checksum(int seed, size_t bytes, unsigned step)
+{
+    unsigned sum = 0;
+    size_t i;
+    for (i = 0; i < bytes; i++)
+        sum += (unsigned char)((seed + (int)(i * step)) & 0xFF);
+    return (int)(sum & 0x7FFFFFFFu);
+}
+
+static void test_large_stack_args_9k(void)
+{
+    struct Big9K s;
+    int64_t expected = 0;
+    size_t i, j;
+
+    for (i = 0; i < 9; i++) {
+        for (j = 0; j < 128; j++) {
+            int64_t v = (int64_t)((int)(i * 128u + j) % 11) - 5;
+            s.v[i][j] = v;
+            expected += v;
+        }
+    }
+    RESOLVE_LARGE("abi_big_stack_9k", "lF" NBL_BIG9K,
+                  int64_t (*)(struct Big9K), fn);
+    CHECK_INT(fn(s), expected);
+}
+
+static void test_large_stack_args_16k(void)
+{
+    struct Big8K a, b;
+    int64_t expected = 0;
+    size_t i, j;
+
+    for (i = 0; i < 4; i++) {
+        for (j = 0; j < 256; j++) {
+            int64_t va = (int64_t)((int)(i * 256u + j) % 13) - 6;
+            int64_t vb = (int64_t)((int)(j * 4u + i) % 17) - 8;
+            a.v[i][j] = va;
+            b.v[i][j] = vb;
+            expected += va + vb;
+        }
+    }
+    RESOLVE_LARGE("abi_big_stack_16k", "lF" NBL_BIG8K NBL_BIG8K,
+                  int64_t (*)(struct Big8K, struct Big8K), fn);
+    CHECK_INT(fn(a, b), expected);
+}
+
+static void test_large_stack_frame_160k(void)
+{
+    RESOLVE_LARGE("abi_large_frame_160k", "iFi", int (*)(int), fn);
+    CHECK_INT(fn(3), expected_large_frame_checksum(3, 160u * 1024u, 7u));
+}
+
+static int install_deny_process_vm_readv(void)
+{
+#ifdef __NR_process_vm_readv
+    struct sock_filter filter[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+                 (uint32_t)offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
+                 (uint32_t)__NR_process_vm_readv, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K,
+                 SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog prog;
+    prog.len = (unsigned short)(sizeof(filter) / sizeof(filter[0]));
+    prog.filter = filter;
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
+        return -1;
+    if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0)
+        return -1;
+    return 0;
+#else
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+static void test_seccomp_large_frame_8m(void)
+{
+    int expected = expected_large_frame_checksum(9, 8u * 1024u * 1024u, 5u);
+    RESOLVE_LARGE("abi_large_frame_8m", "iFi", int (*)(int), fn);
+    if (install_deny_process_vm_readv() != 0) {
+        failf("seccomp filter install failed: %s", strerror(errno));
+        return;
+    }
+    errno = 0;
+#ifdef __NR_process_vm_readv
+    {
+        long sr = syscall(__NR_process_vm_readv, (pid_t)getpid(),
+                          NULL, 0, NULL, 0, 0);
+        if (!(sr == -1 && errno == EPERM)) {
+            failf("seccomp did not deny process_vm_readv: "
+                  "rc=%ld errno=%d (%s)",
+                  sr, errno, strerror(errno));
+            return;
+        }
+    }
+#endif
+    CHECK_INT(fn(9), expected);
+}
+
+/* ------------------------------------------------------------------ */
+/* Task 4.7/4.8: x87 control-word precision (NaN conversion lives in   */
+/* tests/unit/abi/test_layout.c:test_long_double_nan_contract)         */
+/*                                                                     */
+/* Current LA64 build has LD80BITS=OFF, where x87emu_private.c         */
+/* fpu_st_set_ld()/fpu_st_set_ld_exact() applies C87_PC/C87_RD via     */
+/* fpu_ld80_encode(), so abi.x87_precision_cw passes here. Task 4.8    */
+/* also applies C87_PC 24/53-bit rounding in the HAVE_LD80BITS branch  */
+/* of fpu_st_set_ld(); on a HAVE_LD80BITS build (e.g. x86_64           */
+/* -DLD80BITS=ON) running this same guest fixture is the conditional   */
+/* validation of PC=24/53 rounding (PC24 1+2^-24 must round to 1.0).   */
+/*                                                                     */
+/* Task 4.8 replaced raw 10-byte copies in owned files:                */
+/* - libweft/weft_engine.c weft_callback_write_x87_return() uses       */
+/*   fpu_st_set_raw()                                                  */
+/* - x87emu_private.c fpu_st_get_raw/set_raw(), PrintLD(),             */
+/*   full_ld_fprem() use explicit raw field/numeric helpers            */
+/* Remaining out-of-ownership legacy raw 10-byte copies:               */
+/* - x64rundd.c:160 (FNSAVE raw store)                                 */
+/* - x64rundb.c:190 (FSTP tbyte raw store)                             */
+/* - x64run66dd.c:109 (FNSAVE raw store)                               */
+/* Those still need a future unified portable conversion cleanup.      */
+/* ------------------------------------------------------------------ */
+
+static uint64_t x87_read_le64(const unsigned char *p)
+{
+    uint64_t v = 0;
+    int i;
+    for (i = 7; i >= 0; i--)
+        v = (v << 8) | p[i];
+    return v;
+}
+
+static void x87_make_raw(unsigned char out[10], uint16_t expword,
+                         uint64_t sig)
+{
+    int i;
+    for (i = 0; i < 8; i++) {
+        out[i] = (unsigned char)(sig & 0xFFu);
+        sig >>= 8;
+    }
+    out[8] = (unsigned char)(expword & 0xFFu);
+    out[9] = (unsigned char)(expword >> 8);
+}
+
+static uint16_t x87_expword(const unsigned char raw[10])
+{
+    return (uint16_t)(raw[8] | ((uint16_t)raw[9] << 8));
+}
+
+static void check_x87_result(const char *what, const unsigned char out[10],
+                             uint16_t expword, uint64_t sig)
+{
+    uint64_t got_sig = x87_read_le64(out);
+    uint16_t got_exp = x87_expword(out);
+    if (got_sig != sig || got_exp != expword) {
+        failf("%s: got sig=%016llx exp=%04x, expected sig=%016llx exp=%04x",
+              what, (unsigned long long)got_sig, (unsigned)got_exp,
+              (unsigned long long)sig, (unsigned)expword);
+    }
+}
+
+static void test_x87_precision_cw(void)
+{
+    RESOLVE_X87("x87_precision_add", "vFIppp",
+                void (*)(uint32_t, const unsigned char *,
+                         const unsigned char *, unsigned char *),
+                fn);
+    unsigned char one[10], tiny24[10], tiny53[10], out[10];
+
+    /* 1.0 and 2^-24 / 2^-53 in x87 extended encoding. */
+    x87_make_raw(one, 0x3FFF, 0x8000000000000000ULL);
+    x87_make_raw(tiny24, 0x3FE7, 0x8000000000000000ULL);
+    x87_make_raw(tiny53, 0x3FCA, 0x8000000000000000ULL);
+
+    /* 1 + 2^-24: exact at 53/64-bit PC, halfway tie-to-even -> 1.0 at 24. */
+    memset(out, 0, sizeof(out));
+    fn(0x0300, one, tiny24, out);
+    check_x87_result("abi.x87_precision_cw pc64 1+2^-24", out, 0x3FFF,
+                     0x8000008000000000ULL);
+    memset(out, 0, sizeof(out));
+    fn(0x0200, one, tiny24, out);
+    check_x87_result("abi.x87_precision_cw pc53 1+2^-24", out, 0x3FFF,
+                     0x8000008000000000ULL);
+    memset(out, 0, sizeof(out));
+    fn(0x0000, one, tiny24, out);
+    check_x87_result("abi.x87_precision_cw pc24 1+2^-24", out, 0x3FFF,
+                     0x8000000000000000ULL);
+
+    /* 1 + 2^-53: exact at 64-bit PC, tie-to-even -> 1.0 at 53/24-bit PC. */
+    memset(out, 0, sizeof(out));
+    fn(0x0300, one, tiny53, out);
+    check_x87_result("abi.x87_precision_cw pc64 1+2^-53", out, 0x3FFF,
+                     0x8000000000000400ULL);
+    memset(out, 0, sizeof(out));
+    fn(0x0200, one, tiny53, out);
+    check_x87_result("abi.x87_precision_cw pc53 1+2^-53", out, 0x3FFF,
+                     0x8000000000000000ULL);
+    memset(out, 0, sizeof(out));
+    fn(0x0000, one, tiny53, out);
+    check_x87_result("abi.x87_precision_cw pc24 1+2^-53", out, 0x3FFF,
+                     0x8000000000000000ULL);
 }
 
 /* ------------------------------------------------------------------ */
@@ -859,9 +1106,14 @@ static const test_case k_cases[] = {
     { "abi.va_forward", test_va_forward },
     { "abi.va_mix", test_va_mix },
     { "abi.va_mix_vsnprintf", test_va_mix_vsnprintf },
-    { "abi.va_list_a", test_va_list_a },
+    { "abi.va_list_a_rejected", test_va_list_a },
     { "abi.invalid_signature", test_invalid_signature },
     { "abi.cache_distinct_entries", test_cache_distinct_entries },
+    { "abi.large_stack_args_9k", test_large_stack_args_9k },
+    { "abi.large_stack_args_16k", test_large_stack_args_16k },
+    { "abi.large_stack_frame_160k", test_large_stack_frame_160k },
+    { "abi.seccomp_large_frame_8m", test_seccomp_large_frame_8m },
+    { "abi.x87_precision_cw", test_x87_precision_cw },
 };
 
 static void run_test_body(test_fn fn)
@@ -871,9 +1123,60 @@ static void run_test_body(test_fn fn)
     g_w = NULL;
     g_abi = NULL;
     g_va = NULL;
+    g_large = NULL;
+    g_x87 = NULL;
     if (setup_libs() == 0) {
         fn();
         teardown_libs();
+    }
+}
+
+static int case_timeout_ms(void)
+{
+    const char *v = getenv("WEFT_CASE_TIMEOUT");
+    if (v != NULL && v[0] != '\0') {
+        char *end = NULL;
+        long sec = strtol(v, &end, 10);
+        if (end != NULL && *end == '\0' && sec > 0)
+            return (int)(sec * 1000);
+    }
+    return 10000;
+}
+
+static long long monotonic_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+}
+
+static int wait_child_timeout(pid_t pid, int *status, int timeout_ms,
+                              int *timed_out)
+{
+    int elapsed = 0;
+    *timed_out = 0;
+    for (;;) {
+        pid_t r = waitpid(pid, status, WNOHANG);
+        if (r == pid) {
+            if (WIFSIGNALED(*status))
+                (void)kill(-pid, SIGKILL);
+            return 0;
+        }
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (elapsed >= timeout_ms) {
+            *timed_out = 1;
+            (void)kill(-pid, SIGKILL);
+            (void)kill(pid, SIGKILL);
+            while (waitpid(pid, status, 0) < 0 && errno == EINTR)
+                ;
+            return 0;
+        }
+        usleep(10000);
+        elapsed += 10;
     }
 }
 
@@ -899,6 +1202,9 @@ static int run_one(const test_case *tc, int no_fork)
         ssize_t total = 0;
         ssize_t n;
         int status = 0;
+        int timed_out = 0;
+        int timeout_ms = case_timeout_ms();
+        long long deadline;
 
         if (pipe(pipefd) != 0) {
             printf("[FAIL] %s: pipe() failed: %s\n", tc->name,
@@ -915,6 +1221,7 @@ static int run_one(const test_case *tc, int no_fork)
         }
         if (pid == 0) {
             int len;
+            (void)setpgid(0, 0);
             close(pipefd[0]);
             run_test_body(tc->fn);
             len = snprintf(buf, sizeof(buf), "%d\n%s", g_fail, g_msg);
@@ -926,18 +1233,72 @@ static int run_one(const test_case *tc, int no_fork)
             close(pipefd[1]);
             _exit(g_fail == 0 ? 0 : 1);
         }
+        (void)setpgid(pid, pid);
+        deadline = monotonic_ms() + timeout_ms;
 
         close(pipefd[1]);
         while (total < (ssize_t)sizeof(buf) - 1) {
-            n = read(pipefd[0], buf + total, sizeof(buf) - 1 - (size_t)total);
-            if (n <= 0)
+            struct pollfd pfd;
+            long long now = monotonic_ms();
+            int pr;
+            if (now >= deadline) {
+                timed_out = 1;
                 break;
-            total += n;
+            }
+            pfd.fd = pipefd[0];
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            pr = poll(&pfd, 1, (int)(deadline - now));
+            if (pr == 0) {
+                timed_out = 1;
+                break;
+            }
+            if (pr < 0) {
+                if (errno == EINTR)
+                    continue;
+                break;
+            }
+            n = read(pipefd[0], buf + total,
+                     sizeof(buf) - 1 - (size_t)total);
+            if (n > 0) {
+                total += n;
+                continue;
+            }
+            if (n == 0)
+                break;
+            if (errno == EINTR || errno == EAGAIN)
+                continue;
+            break;
         }
         buf[total] = '\0';
         close(pipefd[0]);
-        while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
-            ;
+        if (timed_out) {
+            (void)kill(-pid, SIGKILL);
+            (void)kill(pid, SIGKILL);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+                ;
+            printf("[FAIL] %s: child timed out after %dms\n", tc->name,
+                   timeout_ms);
+            fflush(stdout);
+            return 1;
+        }
+        {
+            long long remain = deadline - monotonic_ms();
+            if (remain < 100)
+                remain = 100;
+            if (wait_child_timeout(pid, &status, (int)remain, &timed_out) < 0) {
+                printf("[FAIL] %s: waitpid failed: %s\n", tc->name,
+                       strerror(errno));
+                fflush(stdout);
+                return 1;
+            }
+            if (timed_out) {
+                printf("[FAIL] %s: child timed out after %dms\n", tc->name,
+                       timeout_ms);
+                fflush(stdout);
+                return 1;
+            }
+        }
 
         if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
             printf("[PASS] %s\n", tc->name);
@@ -974,7 +1335,7 @@ int main(int argc, char **argv)
     int i;
     int passed = 0;
     int failed = 0;
-    const char *positional[2] = { NULL, NULL };
+    const char *positional[4] = { NULL, NULL, NULL, NULL };
     int npos = 0;
 
     for (i = 1; i < argc; i++) {
@@ -984,16 +1345,18 @@ int main(int argc, char **argv)
             tamper = 1;
         } else if (argv[i][0] == '-') {
             fprintf(stderr,
-                    "Usage: %s [--no-fork] [--tamper] <guest_abi.so> <guest_va.so>\n",
+                    "Usage: %s [--no-fork] [--tamper] <guest_abi.so> "
+                    "<guest_va.so> <guest_large_stack.so> <guest_x87.so>\n",
                     argv[0]);
             return 2;
-        } else if (npos < 2) {
+        } else if (npos < 4) {
             positional[npos++] = argv[i];
         }
     }
-    if (npos != 2) {
+    if (npos != 4) {
         fprintf(stderr,
-                "Usage: %s [--no-fork] [--tamper] <guest_abi.so> <guest_va.so>\n",
+                "Usage: %s [--no-fork] [--tamper] <guest_abi.so> "
+                "<guest_va.so> <guest_large_stack.so> <guest_x87.so>\n",
                 argv[0]);
         return 2;
     }
@@ -1003,6 +1366,8 @@ int main(int argc, char **argv)
 
     g_abi_path = positional[0];
     g_va_path = positional[1];
+    g_large_path = positional[2];
+    g_x87_path = positional[3];
     g_tamper = tamper;
 
     for (i = 0; i < (int)(sizeof(k_cases) / sizeof(k_cases[0])); i++) {

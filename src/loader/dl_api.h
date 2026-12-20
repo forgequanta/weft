@@ -129,6 +129,14 @@ int weft_dlapi_dlinfo(const weft_ctx *ctx, void *handle, int request,
  * symbol on success, or NULL with the thread-local error set on failure. */
 void *weft_dlapi_dlsym(const weft_ctx *ctx, void *handle, const char *symbol);
 
+/* Resolve which dlopen handle transitively owns a guest entry address. Used to
+ * bind global/RTLD_DEFAULT signature stubs to the real owning handle so final
+ * dlclose invalidates them even when requested through a global handle.
+ * Returns WEFT_OK (owner_out may be NULL for main ELF/host symbols),
+ * WEFT_ERR_UNSUPPORTED when no engine owner hook exists, or a negative status
+ * (for example BUSY) if the entry belongs to an unloading/rejected ELF. */
+int weft_loader_resolve_entry_owner(weft_ctx *w, void *entry, void **owner_out);
+
 #ifdef __cplusplus
 }
 #endif

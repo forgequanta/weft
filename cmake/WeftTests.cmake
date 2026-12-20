@@ -6,6 +6,16 @@
 
 enable_testing()
 
+# Every CTest case gets an explicit per-test timeout (so a deadlocked guest or
+# callback cannot hold CI for CTest's ~1500s default) and a dedicated skip
+# return code. Tests that require the real engine or zig must exit with
+# WEFT_TEST_SKIP_RETURN_CODE after printing an auditable [SKIP] reason; CTest
+# then reports them as Skipped instead of counting them as passed.
+set(WEFT_TEST_TIMEOUT 120 CACHE STRING
+    "Per-test CTest timeout in seconds")
+set(WEFT_TEST_SKIP_RETURN_CODE 77 CACHE STRING
+    "Exit code a test uses to report an auditable dependency SKIP")
+
 file(GLOB_RECURSE WEFT_UNIT_TEST_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/test_*.c")
 
@@ -24,10 +34,17 @@ foreach(test_source IN LISTS WEFT_UNIT_TEST_SOURCES)
 
     add_executable("${test_name}" "${test_source}")
     target_link_libraries("${test_name}" PRIVATE weft_core)
+    target_compile_definitions("${test_name}" PRIVATE
+        WEFT_TEST_SKIP_RETURN_CODE=${WEFT_TEST_SKIP_RETURN_CODE})
+    if(TARGET weft-engine)
+        add_dependencies("${test_name}" weft-engine)
+    endif()
     set_target_properties("${test_name}" PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/unit")
 
     add_test(NAME "${test_name}" COMMAND "${test_name}")
     set_tests_properties("${test_name}" PROPERTIES
-        WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
+        WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
+        TIMEOUT "${WEFT_TEST_TIMEOUT}"
+        SKIP_RETURN_CODE "${WEFT_TEST_SKIP_RETURN_CODE}")
 endforeach()

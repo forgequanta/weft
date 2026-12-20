@@ -11,13 +11,28 @@
  */
 #include "stub/weft_stub.h"
 
+#include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define WEFT_STUB_MAX_FFI_ELEMENTS 1024u
 #define WEFT_STUB_MAX_DEPTH 32u
+#define WEFT_STUB_CIF_CACHE_MAX 64u
+#define WEFT_STUB_CIF_CACHE_MAX_KEY 16384u
+
+static _Atomic int64_t g_cif_live = 0;
+static _Atomic uint64_t g_cif_hits = 0;
+static _Atomic uint64_t g_cif_misses = 0;
+static _Atomic uint64_t g_cif_builds = 0;
+static _Atomic uint64_t g_cif_published = 0;
+static _Atomic uint64_t g_cif_evictions = 0;
+static _Atomic uint64_t g_cif_clears = 0;
+static _Atomic uint64_t g_cif_bypasses = 0;
+static _Atomic uint64_t g_cif_losers = 0;
+static _Atomic uint64_t g_cif_after_forks = 0;
 
 static void set_error(char *errbuf, size_t errlen, const char *fmt, ...)
 {
@@ -511,7 +526,99 @@ struct weft_stub_cif {
     size_t nfixed;
     int is_variadic;
     stub_alloc *allocs;
+    _Atomic uint32_t refs;
 };
+
+static void type_deep_free(weft_sig_type *t)
+{
+    size_t i;
+
+    if (t == NULL)
+        return;
+    if (t->fields != NULL) {
+        for (i = 0; i < t->field_count; i++)
+            type_deep_free(&t->fields[i].type);
+        free(t->fields);
+    }
+    t->fields = NULL;
+    t->field_count = 0;
+}
+
+static int type_deep_copy(const weft_sig_type *src, weft_sig_type *dst,
+                          unsigned depth, char *errbuf, size_t errlen)
+{
+    size_t i;
+    int rc;
+
+    if (src == NULL || dst == NULL) {
+        set_error(errbuf, errlen, "ffi_stub: NULL type copy operand");
+        return WEFT_ERR_INVALID;
+    }
+    if (depth > WEFT_STUB_MAX_DEPTH) {
+        set_error(errbuf, errlen,
+                  "ffi_stub: type nesting exceeds max depth %u",
+                  (unsigned)WEFT_STUB_MAX_DEPTH);
+        return WEFT_ERR_UNSUPPORTED;
+    }
+    memset(dst, 0, sizeof(*dst));
+    dst->kind = src->kind;
+    dst->array_count = src->array_count;
+    if (src->kind == WEFT_SIG_STRUCT || src->kind == WEFT_SIG_UNION) {
+        if (src->field_count > WEFT_SIG_MAX_FIELDS) {
+            set_error(errbuf, errlen, "ffi_stub: too many struct fields");
+            return WEFT_ERR_UNSUPPORTED;
+        }
+        if (src->field_count > 0 && src->fields == NULL) {
+            set_error(errbuf, errlen, "ffi_stub: NULL struct fields");
+            return WEFT_ERR_INVALID;
+        }
+        if (src->field_count == 0)
+            return WEFT_OK;
+        dst->fields = (weft_sig_field *)calloc(src->field_count,
+                                               sizeof(*dst->fields));
+        if (dst->fields == NULL) {
+            set_error(errbuf, errlen, "ffi_stub: out of memory");
+            return WEFT_ERR_NOMEM;
+        }
+        dst->field_count = src->field_count;
+        for (i = 0; i < src->field_count; i++) {
+            rc = type_deep_copy(&src->fields[i].type, &dst->fields[i].type,
+                                depth + 1, errbuf, errlen);
+            if (rc != WEFT_OK) {
+                type_deep_free(dst);
+                return rc;
+            }
+        }
+    }
+    return WEFT_OK;
+}
+
+static void cif_release(weft_stub_cif *cif)
+{
+    uint32_t prev;
+    size_t i;
+
+    if (cif == NULL)
+        return;
+    prev = atomic_fetch_sub_explicit(&cif->refs, 1u, memory_order_acq_rel);
+    if (prev != 1u)
+        return;
+    (void)atomic_fetch_sub_explicit(&g_cif_live, 1, memory_order_relaxed);
+    type_deep_free(&cif->ret_type);
+    if (cif->arg_types != NULL) {
+        for (i = 0; i < cif->nargs; i++)
+            type_deep_free(&cif->arg_types[i]);
+        free(cif->arg_types);
+    }
+    stub_alloc_free_all(&cif->allocs);
+    free(cif);
+}
+
+static void cif_retain(weft_stub_cif *cif)
+{
+    if (cif != NULL)
+        (void)atomic_fetch_add_explicit(&cif->refs, 1u, memory_order_relaxed);
+}
 
 static int validate_ffi_type_size(const weft_sig_type *type, ffi_type *ft,
                                   char *errbuf, size_t errlen)
@@ -534,17 +641,12 @@ static int validate_ffi_type_size(const weft_sig_type *type, ffi_type *ft,
     return WEFT_OK;
 }
 
-int weft_stub_cif_from_types(const weft_sig_type *ret_type,
+static int cif_validate_args(const weft_sig_type *ret_type,
                              const weft_sig_type *arg_types,
                              size_t nargs, size_t nfixed,
                              weft_stub_cif **out,
                              char *errbuf, size_t errlen)
 {
-    weft_stub_cif *cif;
-    ffi_status fst;
-    size_t i;
-    int rc = WEFT_OK;
-
     if (errbuf != NULL && errlen > 0)
         errbuf[0] = '\0';
     if (out != NULL)
@@ -571,16 +673,38 @@ int weft_stub_cif_from_types(const weft_sig_type *ret_type,
         set_error(errbuf, errlen, "ffi_stub: too many arguments");
         return WEFT_ERR_UNSUPPORTED;
     }
+    return WEFT_OK;
+}
+
+int weft_stub_cif_from_types(const weft_sig_type *ret_type,
+                             const weft_sig_type *arg_types,
+                             size_t nargs, size_t nfixed,
+                             weft_stub_cif **out,
+                             char *errbuf, size_t errlen)
+{
+    weft_stub_cif *cif;
+    ffi_status fst;
+    size_t i;
+    int rc;
+
+    rc = cif_validate_args(ret_type, arg_types, nargs, nfixed, out, errbuf,
+                           errlen);
+    if (rc != WEFT_OK)
+        return rc;
 
     cif = (weft_stub_cif *)calloc(1, sizeof(*cif));
     if (cif == NULL) {
         set_error(errbuf, errlen, "ffi_stub: out of memory");
         return WEFT_ERR_NOMEM;
     }
+    (void)atomic_fetch_add_explicit(&g_cif_live, 1, memory_order_relaxed);
     cif->nargs = nargs;
     cif->nfixed = nfixed;
     cif->is_variadic = nargs > nfixed;
-    cif->ret_type = *ret_type;
+    atomic_init(&cif->refs, 1u);
+    rc = type_deep_copy(ret_type, &cif->ret_type, 0, errbuf, errlen);
+    if (rc != WEFT_OK)
+        goto fail;
     if (nargs > 0) {
         cif->arg_types = (weft_sig_type *)calloc(nargs,
                                                  sizeof(*cif->arg_types));
@@ -589,7 +713,12 @@ int weft_stub_cif_from_types(const weft_sig_type *ret_type,
             rc = WEFT_ERR_NOMEM;
             goto fail;
         }
-        memcpy(cif->arg_types, arg_types, nargs * sizeof(*arg_types));
+        for (i = 0; i < nargs; i++) {
+            rc = type_deep_copy(&arg_types[i], &cif->arg_types[i], 0, errbuf,
+                                errlen);
+            if (rc != WEFT_OK)
+                goto fail;
+        }
         cif->arg_ffi = (ffi_type **)stub_alloc_mem(&cif->allocs,
                                                    nargs * sizeof(ffi_type *));
         if (cif->arg_ffi == NULL) {
@@ -599,11 +728,11 @@ int weft_stub_cif_from_types(const weft_sig_type *ret_type,
         }
     }
 
-    if (ret_type->kind == WEFT_SIG_VOID) {
+    if (cif->ret_type.kind == WEFT_SIG_VOID) {
         cif->ret_ffi = &ffi_type_void;
     } else {
-        rc = build_ffi_type_basic(&cif->allocs, ret_type, 0, &cif->ret_ffi,
-                                  errbuf, errlen);
+        rc = build_ffi_type_basic(&cif->allocs, &cif->ret_type, 0,
+                                  &cif->ret_ffi, errbuf, errlen);
         if (rc != WEFT_OK)
             goto fail;
     }
@@ -638,7 +767,7 @@ int weft_stub_cif_from_types(const weft_sig_type *ret_type,
         goto fail;
     }
 
-    rc = validate_ffi_type_size(ret_type, cif->ret_ffi, errbuf, errlen);
+    rc = validate_ffi_type_size(&cif->ret_type, cif->ret_ffi, errbuf, errlen);
     if (rc != WEFT_OK)
         goto fail;
     for (i = 0; i < nargs; i++) {
@@ -652,9 +781,8 @@ int weft_stub_cif_from_types(const weft_sig_type *ret_type,
     return WEFT_OK;
 
 fail:
-    free(cif->arg_types);
-    stub_alloc_free_all(&cif->allocs);
-    free(cif);
+    atomic_store_explicit(&cif->refs, 1u, memory_order_relaxed);
+    cif_release(cif);
     return rc;
 }
 
@@ -681,13 +809,392 @@ int weft_stub_cif_from_sig(const weft_sig_parsed *sig,
                                     sig->arg_count, out, errbuf, errlen);
 }
 
+/* ---- bounded, thread-safe, self-contained CIF cache ---- */
+
+typedef struct cif_cache_entry {
+    unsigned char *key;
+    size_t key_len;
+    weft_stub_cif *cif;
+    struct cif_cache_entry *next;
+} cif_cache_entry;
+
+typedef struct cif_key_buf {
+    unsigned char *p;
+    size_t len;
+    size_t cap;
+    int fail;
+} cif_key_buf;
+
+static pthread_mutex_t g_cif_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+static cif_cache_entry *g_cif_cache_head = NULL;
+static size_t g_cif_cache_count = 0;
+static uint64_t g_cif_cache_generation = 1;
+
+static void key_reserve(cif_key_buf *k, size_t add)
+{
+    size_t need;
+    size_t ncap;
+    unsigned char *np;
+
+    if (k->fail)
+        return;
+    if (add > WEFT_STUB_CIF_CACHE_MAX_KEY - k->len) {
+        k->fail = 1;
+        return;
+    }
+    need = k->len + add;
+    if (need <= k->cap)
+        return;
+    ncap = k->cap == 0 ? 128u : k->cap;
+    while (ncap < need) {
+        if (ncap > WEFT_STUB_CIF_CACHE_MAX_KEY / 2u) {
+            ncap = WEFT_STUB_CIF_CACHE_MAX_KEY;
+            break;
+        }
+        ncap *= 2u;
+    }
+    if (ncap > WEFT_STUB_CIF_CACHE_MAX_KEY)
+        ncap = WEFT_STUB_CIF_CACHE_MAX_KEY;
+    if (ncap < need) {
+        k->fail = 1;
+        return;
+    }
+    np = (unsigned char *)realloc(k->p, ncap);
+    if (np == NULL) {
+        k->fail = 1;
+        return;
+    }
+    k->p = np;
+    k->cap = ncap;
+}
+
+static void key_put_bytes(cif_key_buf *k, const void *p, size_t n)
+{
+    key_reserve(k, n);
+    if (k->fail)
+        return;
+    memcpy(k->p + k->len, p, n);
+    k->len += n;
+}
+
+static void key_put_u32(cif_key_buf *k, uint32_t v)
+{
+    unsigned char b[4];
+    int i;
+    for (i = 0; i < 4; i++)
+        b[i] = (unsigned char)((v >> (8 * i)) & 0xFFu);
+    key_put_bytes(k, b, sizeof(b));
+}
+
+static void key_put_u64(cif_key_buf *k, uint64_t v)
+{
+    unsigned char b[8];
+    int i;
+    for (i = 0; i < 8; i++)
+        b[i] = (unsigned char)((v >> (8 * i)) & 0xFFu);
+    key_put_bytes(k, b, sizeof(b));
+}
+
+static void key_put_type(cif_key_buf *k, const weft_sig_type *t,
+                         unsigned depth)
+{
+    size_t i;
+
+    if (k->fail)
+        return;
+    if (t == NULL || depth > WEFT_STUB_MAX_DEPTH ||
+        t->field_count > WEFT_SIG_MAX_FIELDS) {
+        k->fail = 1;
+        return;
+    }
+    key_put_u32(k, (uint32_t)t->kind);
+    key_put_u32(k, t->array_count);
+    key_put_u64(k, (uint64_t)t->field_count);
+    if (t->kind == WEFT_SIG_STRUCT || t->kind == WEFT_SIG_UNION) {
+        if (t->field_count > 0 && t->fields == NULL) {
+            k->fail = 1;
+            return;
+        }
+        for (i = 0; i < t->field_count; i++)
+            key_put_type(k, &t->fields[i].type, depth + 1);
+    }
+}
+
+static weft_stub_cif *cif_cache_lookup_locked(const unsigned char *key,
+                                              size_t key_len)
+{
+    cif_cache_entry **link = &g_cif_cache_head;
+
+    while (*link != NULL) {
+        cif_cache_entry *e = *link;
+        if (e->key_len == key_len &&
+            memcmp(e->key, key, key_len) == 0) {
+            *link = e->next;
+            e->next = g_cif_cache_head;
+            g_cif_cache_head = e;
+            cif_retain(e->cif);
+            return e->cif;
+        }
+        link = &e->next;
+    }
+    return NULL;
+}
+
+static void cif_cache_evict_tail_locked(void)
+{
+    cif_cache_entry **link = &g_cif_cache_head;
+    cif_cache_entry *victim;
+
+    if (g_cif_cache_count < WEFT_STUB_CIF_CACHE_MAX)
+        return;
+    while ((*link) != NULL && (*link)->next != NULL)
+        link = &(*link)->next;
+    victim = *link;
+    if (victim == NULL)
+        return;
+    *link = NULL;
+    g_cif_cache_count--;
+    (void)atomic_fetch_add_explicit(&g_cif_evictions, 1u,
+                                    memory_order_relaxed);
+    cif_release(victim->cif);
+    free(victim->key);
+    free(victim);
+}
+
+static int cif_from_types_cached_impl(const weft_sig_type *ret_type,
+                                      const weft_sig_type *arg_types,
+                                      size_t nargs, size_t nfixed,
+                                      weft_stub_cif **out,
+                                      char *errbuf, size_t errlen)
+{
+    cif_key_buf kb;
+    weft_stub_cif *cif = NULL;
+    cif_cache_entry *node = NULL;
+    unsigned char *k_copy = NULL;
+    uint64_t gen = 0;
+    uint64_t base_gen;
+    int use_key;
+    size_t i;
+    int rc;
+
+    memset(&kb, 0, sizeof(kb));
+    rc = cif_validate_args(ret_type, arg_types, nargs, nfixed, out, errbuf,
+                           errlen);
+    if (rc != WEFT_OK)
+        return rc;
+    key_put_u64(&kb, (uint64_t)nargs);
+    key_put_u64(&kb, (uint64_t)nfixed);
+    key_put_type(&kb, ret_type, 0);
+    for (i = 0; i < nargs; i++)
+        key_put_type(&kb, &arg_types[i], 0);
+    use_key = !kb.fail && kb.len > 0;
+    if (use_key) {
+        weft_stub_cif *hit;
+        pthread_mutex_lock(&g_cif_cache_lock);
+        hit = cif_cache_lookup_locked(kb.p, kb.len);
+        base_gen = g_cif_cache_generation;
+        pthread_mutex_unlock(&g_cif_cache_lock);
+        if (hit != NULL) {
+            (void)atomic_fetch_add_explicit(&g_cif_hits, 1u,
+                                            memory_order_relaxed);
+            free(kb.p);
+            *out = hit;
+            return WEFT_OK;
+        }
+        (void)atomic_fetch_add_explicit(&g_cif_misses, 1u,
+                                        memory_order_relaxed);
+    } else {
+        (void)atomic_fetch_add_explicit(&g_cif_bypasses, 1u,
+                                        memory_order_relaxed);
+        base_gen = 0;
+    }
+
+    rc = weft_stub_cif_from_types(ret_type, arg_types, nargs, nfixed, &cif,
+                                  errbuf, errlen);
+    if (rc != WEFT_OK) {
+        free(kb.p);
+        return rc;
+    }
+    if (use_key)
+        (void)atomic_fetch_add_explicit(&g_cif_builds, 1u,
+                                        memory_order_relaxed);
+    if (!use_key) {
+        free(kb.p);
+        *out = cif;
+        return WEFT_OK;
+    }
+
+    node = (cif_cache_entry *)calloc(1, sizeof(*node));
+    k_copy = (unsigned char *)malloc(kb.len);
+    if (node == NULL || k_copy == NULL) {
+        (void)atomic_fetch_add_explicit(&g_cif_bypasses, 1u,
+                                        memory_order_relaxed);
+        free(node);
+        free(k_copy);
+        free(kb.p);
+        *out = cif;
+        return WEFT_OK;
+    }
+    memcpy(k_copy, kb.p, kb.len);
+    free(kb.p);
+
+    pthread_mutex_lock(&g_cif_cache_lock);
+    gen = g_cif_cache_generation;
+    if (gen == base_gen) {
+        weft_stub_cif *hit = cif_cache_lookup_locked(k_copy, kb.len);
+        if (hit != NULL) {
+            (void)atomic_fetch_add_explicit(&g_cif_losers, 1u,
+                                            memory_order_relaxed);
+            pthread_mutex_unlock(&g_cif_cache_lock);
+            cif_release(cif);
+            free(k_copy);
+            free(node);
+            *out = hit;
+            return WEFT_OK;
+        }
+        cif_cache_evict_tail_locked();
+        node->key = k_copy;
+        node->key_len = kb.len;
+        node->cif = cif;
+        cif_retain(cif);
+        node->next = g_cif_cache_head;
+        g_cif_cache_head = node;
+        g_cif_cache_count++;
+        (void)atomic_fetch_add_explicit(&g_cif_published, 1u,
+                                        memory_order_relaxed);
+        pthread_mutex_unlock(&g_cif_cache_lock);
+        *out = cif;
+        return WEFT_OK;
+    }
+    pthread_mutex_unlock(&g_cif_cache_lock);
+    free(k_copy);
+    free(node);
+    *out = cif;
+    return WEFT_OK;
+}
+
+int weft_stub_cif_from_sig_cached(const weft_sig_parsed *sig,
+                                  weft_stub_cif **out,
+                                  char *errbuf, size_t errlen)
+{
+    if (errbuf != NULL && errlen > 0)
+        errbuf[0] = '\0';
+    if (out != NULL)
+        *out = NULL;
+    if (sig == NULL || out == NULL) {
+        set_error(errbuf, errlen, "ffi_stub: NULL signature or output");
+        return WEFT_ERR_INVALID;
+    }
+    if (sig->is_variadic) {
+        set_error(errbuf, errlen,
+                  "ffi_stub: signature contains variadic 'V'; use "
+                  "weft_stub_cif_from_types_cached with the complete promoted "
+                  "argument type list");
+        return WEFT_ERR_UNSUPPORTED;
+    }
+    return cif_from_types_cached_impl(&sig->ret, sig->args, sig->arg_count,
+                                      sig->arg_count, out, errbuf, errlen);
+}
+
+int weft_stub_cif_from_types_cached(const weft_sig_type *ret_type,
+                                    const weft_sig_type *arg_types,
+                                    size_t nargs, size_t nfixed,
+                                    weft_stub_cif **out,
+                                    char *errbuf, size_t errlen)
+{
+    return cif_from_types_cached_impl(ret_type, arg_types, nargs, nfixed, out,
+                                      errbuf, errlen);
+}
+
+void weft_stub_cif_cache_clear(void)
+{
+    cif_cache_entry *cur;
+
+    pthread_mutex_lock(&g_cif_cache_lock);
+    g_cif_cache_generation++;
+    (void)atomic_fetch_add_explicit(&g_cif_clears, 1u, memory_order_relaxed);
+    cur = g_cif_cache_head;
+    g_cif_cache_head = NULL;
+    g_cif_cache_count = 0;
+    pthread_mutex_unlock(&g_cif_cache_lock);
+    while (cur != NULL) {
+        cif_cache_entry *next = cur->next;
+        cif_release(cur->cif);
+        free(cur->key);
+        free(cur);
+        cur = next;
+    }
+}
+
+void weft_stub_cif_cache_after_fork(void)
+{
+    cif_cache_entry *cur;
+
+    /* The child inherits only the forking thread, so any lock state or cache
+     * entries retained across fork are reset/dropped. Any caller pins held by
+     * vanished threads remain valid refcounts in the child's private copy. */
+    pthread_mutex_init(&g_cif_cache_lock, NULL);
+    g_cif_cache_generation++;
+    cur = g_cif_cache_head;
+    g_cif_cache_head = NULL;
+    g_cif_cache_count = 0;
+    while (cur != NULL) {
+        cif_cache_entry *next = cur->next;
+        cif_release(cur->cif);
+        free(cur->key);
+        free(cur);
+        cur = next;
+    }
+    (void)atomic_fetch_add_explicit(&g_cif_after_forks, 1u,
+                                    memory_order_relaxed);
+}
+
+void weft_stub_cif_cache_stats_get(weft_stub_cif_cache_stats *out)
+{
+    size_t entries;
+
+    if (out == NULL)
+        return;
+    pthread_mutex_lock(&g_cif_cache_lock);
+    entries = g_cif_cache_count;
+    pthread_mutex_unlock(&g_cif_cache_lock);
+    memset(out, 0, sizeof(*out));
+    out->entries = entries;
+    out->max_entries = WEFT_STUB_CIF_CACHE_MAX;
+    out->max_key_bytes = WEFT_STUB_CIF_CACHE_MAX_KEY;
+    out->hits = atomic_load_explicit(&g_cif_hits, memory_order_relaxed);
+    out->misses = atomic_load_explicit(&g_cif_misses, memory_order_relaxed);
+    out->builds = atomic_load_explicit(&g_cif_builds, memory_order_relaxed);
+    out->published =
+        atomic_load_explicit(&g_cif_published, memory_order_relaxed);
+    out->evictions =
+        atomic_load_explicit(&g_cif_evictions, memory_order_relaxed);
+    out->clears = atomic_load_explicit(&g_cif_clears, memory_order_relaxed);
+    out->bypasses =
+        atomic_load_explicit(&g_cif_bypasses, memory_order_relaxed);
+    out->losers = atomic_load_explicit(&g_cif_losers, memory_order_relaxed);
+    out->after_forks =
+        atomic_load_explicit(&g_cif_after_forks, memory_order_relaxed);
+    out->live_cifs =
+        atomic_load_explicit(&g_cif_live, memory_order_relaxed);
+}
+
+void weft_stub_cif_cache_stats_reset(void)
+{
+    atomic_store_explicit(&g_cif_hits, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_cif_misses, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_cif_builds, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_cif_published, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_cif_evictions, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_cif_clears, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_cif_bypasses, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_cif_losers, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_cif_after_forks, 0, memory_order_relaxed);
+}
+
 void weft_stub_cif_destroy(weft_stub_cif *cif)
 {
-    if (cif == NULL)
-        return;
-    free(cif->arg_types);
-    stub_alloc_free_all(&cif->allocs);
-    free(cif);
+    cif_release(cif);
 }
 
 static int prepare_scalar_arg(const weft_sig_type *type,
@@ -944,7 +1451,7 @@ int weft_stub_call(void *fn, const weft_sig_parsed *sig,
     weft_stub_cif *cif = NULL;
     int rc;
 
-    rc = weft_stub_cif_from_sig(sig, &cif, errbuf, errlen);
+    rc = weft_stub_cif_from_sig_cached(sig, &cif, errbuf, errlen);
     if (rc != WEFT_OK)
         return rc;
     rc = weft_stub_cif_call(cif, fn, args, ret_out, errbuf, errlen);
@@ -963,8 +1470,8 @@ int weft_stub_call_var(void *fn,
     weft_stub_cif *cif = NULL;
     int rc;
 
-    rc = weft_stub_cif_from_types(ret_type, arg_types, nargs, nfixed, &cif,
-                                  errbuf, errlen);
+    rc = weft_stub_cif_from_types_cached(ret_type, arg_types, nargs, nfixed,
+                                         &cif, errbuf, errlen);
     if (rc != WEFT_OK)
         return rc;
     rc = weft_stub_cif_call(cif, fn, args, ret_out, errbuf, errlen);

@@ -265,6 +265,8 @@ int main(int argc, char **argv)
     {
         weft_config cfg;
         memset(&cfg, 0, sizeof(cfg));
+        cfg.struct_size = sizeof(cfg);
+        cfg.abi_version = WEFT_ABI_VERSION;
         cfg.library_paths = REAL_PATHS;
         cfg.dynarec = g_dynarec;
         w = weft_load(&cfg);

@@ -12,10 +12,14 @@
  *   - registry lifecycle: create/destroy/clear/reuse, explicit handles
  */
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "registry/weft_registry.h"
 
@@ -85,13 +89,19 @@ static void test_register_find_reuse_conflict(void)
              WEFT_OK);
     CHECK(e == out);
     CHECK(e != NULL && e->entry == fn_a());
+    weft_registry_entry_release(e);
+    e = NULL;
     CHECK_RC(weft_registry_find_by_name(reg, "host_a", WEFT_REG_KIND_ANY, &e2),
              WEFT_OK);
     CHECK(e2 == out);
+    weft_registry_entry_release(e2);
+    e2 = NULL;
 
     /* Find by entry + signature; wrong signature not found. */
     CHECK_RC(weft_registry_find_by_entry(reg, fn_a(), "iFip", &e), WEFT_OK);
     CHECK(e == out);
+    weft_registry_entry_release(e);
+    e = NULL;
     CHECK_RC(weft_registry_find_by_entry(reg, fn_a(), "vFv", &e),
              WEFT_ERR_NOT_FOUND);
     CHECK(e == NULL);
@@ -132,11 +142,43 @@ static void test_register_find_reuse_conflict(void)
     CHECK_RC(weft_registry_find_by_name(reg, "host_a", WEFT_REG_KIND_FUNC, &e2),
              WEFT_OK);
     CHECK(e2 != out);
+    weft_registry_entry_release(e2);
+    e2 = NULL;
 
     /* Different pointer + different name + different signature is fine. */
     CHECK_RC(weft_registry_register_func(reg, fn_b(), "host_b", "vFv", &out),
              WEFT_OK);
     CHECK(out != NULL && out->entry == fn_b());
+
+    /* Atomic created ownership flag (task 3.5 ABI-09) + unbound rollback. */
+    {
+        weft_reg_entry *ce = NULL;
+        weft_reg_entry *ce2 = NULL;
+        int created = -1;
+        CHECK_RC(weft_registry_register_func_ex(reg, fn_c(), "created_fn",
+                                                "iFi", &ce, &created),
+                 WEFT_OK);
+        CHECK(created == 1 && ce != NULL);
+        CHECK_RC(weft_registry_register_func_ex(reg, fn_c(), "created_fn",
+                                                "iFi", &ce2, &created),
+                 WEFT_OK);
+        CHECK(created == 0 && ce2 == ce);
+        CHECK_RC(weft_registry_unregister_if_unbound(reg, fn_c(),
+                                                     "created_fn"),
+                 WEFT_OK);
+        ce = NULL;
+        CHECK_RC(weft_registry_register_func_ex(reg, fn_c(), "created_fn",
+                                                "iFi", &ce, &created),
+                 WEFT_OK);
+        CHECK(created == 1 && ce != NULL);
+        CHECK_RC(weft_registry_set_bridge(reg, fn_c(), "created_fn",
+                                          (void *)0x1234, 0),
+                 WEFT_OK);
+        /* Published entries must not be rolled back by unbound-only helper. */
+        CHECK_RC(weft_registry_unregister_if_unbound(reg, fn_c(),
+                                                     "created_fn"),
+                 WEFT_ERR_CONFLICT);
+    }
 
     weft_registry_destroy(reg);
 }
@@ -167,9 +209,13 @@ static void test_hostdata_isolation(void)
              WEFT_OK);
     CHECK(e == out);
     CHECK(e->kind == WEFT_REG_KIND_DATA);
+    weft_registry_entry_release(e);
+    e = NULL;
     CHECK_RC(weft_registry_find_by_name(reg, "host_data", WEFT_REG_KIND_DATA, &e),
              WEFT_OK);
     CHECK(e == out);
+    weft_registry_entry_release(e);
+    e = NULL;
 
     /* Not callable: function lookup must fail explicitly, never return OK. */
     e = NULL;
@@ -235,6 +281,8 @@ static void test_callback_vaargs_metadata(void)
     CHECK(e == out);
     CHECK(e != NULL && e->callback_mode == WEFT_REG_CALLBACK_SIGNATURE);
     CHECK(e != NULL && strcmp(e->c_signature, "vFpp") == 0);
+    weft_registry_entry_release(e);
+    e = NULL;
 
     /* Callback-arg metadata. */
     CHECK_RC(weft_registry_register_func_with_callback_arg(
@@ -284,6 +332,8 @@ static void test_callback_vaargs_metadata(void)
     CHECK(e != NULL && e->vaargs_policy == WEFT_VAARGS_NULL_TERMINATED);
     CHECK(e != NULL && e->vaargs_type == 'p');
     CHECK(e != NULL && e->include_terminator == 1);
+    weft_registry_entry_release(e);
+    e = NULL;
 
     /* Invalid policy / vaargs type rejected. */
     CHECK_RC(weft_registry_register_func_with_vaargs_policy(
@@ -389,6 +439,8 @@ static void test_callback_vaargs_metadata(void)
                      (const void *)&dummy_cb_sig, "vFpp", &again),
                  WEFT_OK);
         CHECK(again == rt);
+        weft_registry_entry_release(rt);
+        rt = NULL;
         CHECK_RC(weft_registry_register_func(reg, fn_a(), "va_runtime",
                                              "iFiiV", NULL),
                  WEFT_ERR_CONFLICT);
@@ -417,6 +469,8 @@ static void test_callback_vaargs_metadata(void)
                      (const void *)&dummy_cb_sig, "vFpp", 2, &again),
                  WEFT_OK);
         CHECK(again == arg);
+        weft_registry_entry_release(arg);
+        arg = NULL;
         CHECK_RC(weft_registry_register_func_with_callback_arg(
                      reg, fn_b(), "va_arg", "iFppppA",
                      (const void *)&dummy_cb_sig, "vFpp", 3, NULL),
@@ -433,14 +487,18 @@ static void test_callback_vaargs_metadata(void)
                      WEFT_VAARGS_NULL_TERMINATED, 'p', 1, &again),
                  WEFT_OK);
         CHECK(again == pol);
+        weft_registry_entry_release(pol);
+        pol = NULL;
         CHECK_RC(weft_registry_register_func_with_vaargs_policy(
                      reg, fn_a(), "va_policy", "iFiiV",
                      WEFT_VAARGS_NULL_TERMINATED, 'p', 0, NULL),
                  WEFT_ERR_CONFLICT);
+        /* NULL_TERMINATED only supports 'p'; other element types are
+         * rejected before the conflict/metadata comparison (task 3.3). */
         CHECK_RC(weft_registry_register_func_with_vaargs_policy(
                      reg, fn_a(), "va_policy", "iFiiV",
                      WEFT_VAARGS_NULL_TERMINATED, 'i', 1, NULL),
-                 WEFT_ERR_CONFLICT);
+                 WEFT_ERR_UNSUPPORTED);
         CHECK_RC(weft_registry_register_func_with_vaargs_policy(
                      reg, fn_a(), "va_policy", "iFiiV",
                      WEFT_VAARGS_NONE, 0, 0, NULL),
@@ -593,6 +651,8 @@ static void test_unregister_tombstone(void)
     CHECK(first->token == 42);
     CHECK_RC(weft_registry_find_by_token(reg, 42, &e), WEFT_OK);
     CHECK(e == first);
+    weft_registry_entry_release(e);
+    e = NULL;
     CHECK(weft_registry_entry_is_valid(first) == 1);
     /* Duplicate token is a conflict. */
     CHECK_RC(weft_registry_register_func(reg, fn_b(), "other", "vFv", &second),
@@ -625,10 +685,14 @@ static void test_unregister_tombstone(void)
     CHECK_RC(weft_registry_find_by_token(reg, 42, &e), WEFT_OK);
     CHECK(e == first);
     CHECK(weft_registry_entry_is_valid(e) == 0);
+    weft_registry_entry_release(e);
+    e = NULL;
     CHECK_RC(weft_registry_find_by_name_ex(reg, "gone", WEFT_REG_KIND_ANY, 1, &e),
              WEFT_OK);
     CHECK(e == first);
     CHECK(e != NULL && e->valid == 0);
+    weft_registry_entry_release(e);
+    e = NULL;
 
     /* Double unregister reports not found. */
     CHECK_RC(weft_registry_unregister(reg, fn_a(), "gone"),
@@ -643,10 +707,14 @@ static void test_unregister_tombstone(void)
     CHECK_RC(weft_registry_find_by_name(reg, "gone", WEFT_REG_KIND_FUNC, &e),
              WEFT_OK);
     CHECK(e == second);
+    weft_registry_entry_release(e);
+    e = NULL;
 
     /* Old tombstone token still resolves to invalid entry, not new one. */
     CHECK_RC(weft_registry_find_by_token(reg, 42, &e), WEFT_OK);
     CHECK(e == first && e->valid == 0);
+    weft_registry_entry_release(e);
+    e = NULL;
 
     /* Old tombstones do not trigger signature conflicts on reuse. */
     CHECK_RC(weft_registry_unregister(reg, fn_a(), "gone"), WEFT_OK);
@@ -715,6 +783,8 @@ static void test_bridge_token_lifecycle(void)
     CHECK(atomic_load(&e1->guest_bridge) == (void *)&v1);
     CHECK_RC(weft_registry_find_by_token(reg, t1, &q), WEFT_OK);
     CHECK(q == e1 && weft_registry_entry_is_valid(q) == 1);
+    weft_registry_entry_release(q);
+    q = NULL;
 
     /* Next auto token strictly increases. */
     CHECK_RC(weft_registry_register_func(reg, fn_b(), "tok_b", "vFv", &e2),
@@ -728,6 +798,8 @@ static void test_bridge_token_lifecycle(void)
     CHECK_RC(weft_registry_unregister(reg, fn_a(), "tok_a"), WEFT_OK);
     CHECK_RC(weft_registry_find_by_token(reg, t1, &q), WEFT_OK);
     CHECK(q == e1 && weft_registry_entry_is_valid(q) == 0);
+    weft_registry_entry_release(q);
+    q = NULL;
     CHECK(atomic_load(&e1->guest_bridge) == (void *)&v1);
 
     /* prune reclaims tombstones; old token now safely returns NOT_FOUND. */
@@ -741,6 +813,8 @@ static void test_bridge_token_lifecycle(void)
     CHECK_RC(weft_registry_find_by_name(reg, "tok_b", WEFT_REG_KIND_FUNC, &q),
              WEFT_OK);
     CHECK(q == e2);
+    weft_registry_entry_release(q);
+    q = NULL;
     CHECK_RC(weft_registry_prune(reg, NULL), WEFT_OK); /* nothing to remove */
 
     /* Auto tokens continue monotonically after prune (no tombstone reuse). */
@@ -811,9 +885,13 @@ static void test_lifecycle_foreach(void)
     CHECK_RC(weft_registry_find_by_name(reg2, "same", WEFT_REG_KIND_FUNC, &e),
              WEFT_OK);
     CHECK(e != NULL && e->entry == fn_b());
+    weft_registry_entry_release(e);
+    e = NULL;
     CHECK_RC(weft_registry_find_by_name(reg1, "same", WEFT_REG_KIND_FUNC, &e),
              WEFT_OK);
     CHECK(e != NULL && e->entry == fn_a());
+    weft_registry_entry_release(e);
+    e = NULL;
 
     /* foreach visits active entries only unless include_invalid. */
     CHECK_RC(weft_registry_register_func(reg1, fn_b(), "two", "iFi", NULL),
@@ -856,6 +934,8 @@ static void test_lifecycle_foreach(void)
     /* reg2 untouched by reg1 clear. */
     CHECK_RC(weft_registry_find_by_name(reg2, "same", WEFT_REG_KIND_ANY, &e),
              WEFT_OK);
+    weft_registry_entry_release(e);
+    e = NULL;
     /* Reuse reg1 after clear. */
     CHECK_RC(weft_registry_register_func(reg1, fn_a(), "two", "vFv", &out),
              WEFT_OK);
@@ -863,6 +943,8 @@ static void test_lifecycle_foreach(void)
     CHECK_RC(weft_registry_find_by_name(reg1, "two", WEFT_REG_KIND_FUNC, &e),
              WEFT_OK);
     CHECK(e == out);
+    weft_registry_entry_release(e);
+    e = NULL;
 
     weft_registry_destroy(reg1);
     weft_registry_destroy(reg2);
@@ -913,6 +995,8 @@ static void *conc_worker(void *arg)
                                        &q) != WEFT_OK ||
             q == NULL || q->entry != fn_a())
             a->errors++;
+        if (q != NULL)
+            weft_registry_entry_release(q);
     }
 
     for (i = 0; i < CONC_ITERS; i++) {
@@ -935,11 +1019,15 @@ static void *conc_worker(void *arg)
             found != out) {
             a->errors++;
         }
+        if (found != NULL)
+            weft_registry_entry_release(found);
         found = NULL;
         if (weft_registry_find_by_entry(a->reg, entry, "iFi", &found) != WEFT_OK ||
             found != out) {
             a->errors++;
         }
+        if (found != NULL)
+            weft_registry_entry_release(found);
         /* Query a shared entry while others mutate the registry. */
         found = NULL;
         if (weft_registry_find_by_name(a->reg, "shared_fn", WEFT_REG_KIND_FUNC,
@@ -947,6 +1035,8 @@ static void *conc_worker(void *arg)
             found == NULL || found->entry != fn_a()) {
             a->errors++;
         }
+        if (found != NULL)
+            weft_registry_entry_release(found);
         /* Register and unregister a second symbol. */
         if (weft_registry_register_func(a->reg, entry2, name2, "vFv", NULL) != WEFT_OK)
             a->errors++;
@@ -1000,6 +1090,7 @@ static void *bridge_reader(void *arg)
             atomic_load(&q->token) != a->token ||
             atomic_load(&q->valid) != 1)
             a->errors++;
+        weft_registry_entry_release(q);
     }
     pthread_barrier_wait(a->barrier); /* C: active reads done */
     pthread_barrier_wait(a->barrier); /* D: unregister done */
@@ -1016,6 +1107,7 @@ static void *bridge_reader(void *arg)
             atomic_load(&q->token) != a->token ||
             atomic_load(&q->valid) != 0)
             a->errors++;
+        weft_registry_entry_release(q);
     }
     pthread_barrier_wait(a->barrier); /* E: done */
     return NULL;
@@ -1108,9 +1200,12 @@ static void test_concurrency(void)
         if (rc == WEFT_ERR_NOT_FOUND)
             continue; /* allowed before the first registrant lands */
         if (rc != WEFT_OK || q == NULL || q->entry != fn_a()) {
+            if (q != NULL)
+                weft_registry_entry_release(q);
             total_errors++;
             break;
         }
+        weft_registry_entry_release(q);
     }
 
     for (i = 0; i < CONC_THREADS; i++) {
@@ -1124,6 +1219,8 @@ static void test_concurrency(void)
              WEFT_OK);
     CHECK(e != NULL && e->entry == fn_a());
     shared = e;
+    weft_registry_entry_release(e);
+    e = NULL;
     /* Everything else was unregistered, so only the shared entry remains. */
     {
         int count = 0;
@@ -1134,6 +1231,456 @@ static void test_concurrency(void)
     CHECK(weft_registry_entry_is_valid(shared) == 0);
     CHECK_RC(weft_registry_find_by_name(reg, "shared_fn", WEFT_REG_KIND_FUNC, &e),
              WEFT_ERR_NOT_FOUND);
+
+    weft_registry_destroy(reg);
+}
+
+/* ------------------------------------------------------------------ */
+/* Task 3.1 red contract: registry entry lifetime across prune/destroy  */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Task 3.3 unified lifetime contract: ALL find_by_* calls (legacy names and
+ * _acquire aliases) return an entry with an acquired reference. Concurrent
+ * unregister+prune/destroy therefore cannot free the entry until the caller
+ * calls weft_registry_entry_release(); foreach pins its whole snapshot for the
+ * traversal. The probes below use the legacy find API directly (no weakening
+ * to a separate variant), poison freed heap chunks to detect any premature
+ * free, and validate identity fields remain intact across prune/destroy until
+ * release. Under ASan/TSan the same paths run cleanly.
+ */
+static void *g_groom_bufs[192];
+static size_t g_groom_count;
+
+__attribute__((noinline)) static const char *entry_name_snapshot(
+    const weft_reg_entry *e)
+{
+    const char *name;
+    memcpy(&name, (const void *)&e->name, sizeof(name));
+    return name;
+}
+
+__attribute__((noinline)) static const char *entry_sig_snapshot(
+    const weft_reg_entry *e)
+{
+    const char *sig;
+    memcpy(&sig, (const void *)&e->signature, sizeof(sig));
+    return sig;
+}
+
+static void groom_freed_heap(void)
+{
+    size_t sz;
+
+    g_groom_count = 0;
+    for (sz = 8; sz <= 1024 && g_groom_count < 160; sz += 8) {
+        void *p = malloc(sz);
+        if (p != NULL) {
+            memset(p, 0x41, sz);
+            g_groom_bufs[g_groom_count++] = p;
+        }
+    }
+    for (; sz <= 4096 && g_groom_count < 192; sz *= 2) {
+        void *p = malloc(sz);
+        if (p != NULL) {
+            memset(p, 0x41, sz);
+            g_groom_bufs[g_groom_count++] = p;
+        }
+    }
+}
+
+static void release_groomed_heap(void)
+{
+    while (g_groom_count > 0)
+        free(g_groom_bufs[--g_groom_count]);
+}
+
+static uint64_t registry_mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static int run_child_probe(const char *name, int (*fn)(void))
+{
+    pid_t pid = fork();
+    int status = 0;
+    uint64_t deadline;
+    int timed_out = 0;
+
+    if (pid < 0) {
+        fprintf(stderr, "FAIL child probe %s: fork failed\n", name);
+        return 0;
+    }
+    if (pid == 0) {
+        int rc;
+        (void)setpgid(0, 0);
+        alarm(20);
+        rc = fn();
+        _exit(rc);
+    }
+    (void)setpgid(pid, pid);
+    deadline = registry_mono_ms() + 30000;
+    for (;;) {
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid)
+            break;
+        if (r < 0) {
+            fprintf(stderr, "FAIL child probe %s: waitpid failed\n", name);
+            return 0;
+        }
+        if (registry_mono_ms() >= deadline) {
+            timed_out = 1;
+            (void)kill(-pid, SIGKILL);
+            (void)kill(pid, SIGKILL);
+            (void)waitpid(pid, &status, 0);
+            break;
+        }
+        {
+            struct timespec ts = {0, 1000000};
+            nanosleep(&ts, NULL);
+        }
+    }
+    (void)kill(-pid, SIGKILL);
+    if (timed_out) {
+        fprintf(stderr, "FAIL child probe %s: timed out\n", name);
+        return 0;
+    }
+    if (WIFEXITED(status)) {
+        if (WEXITSTATUS(status) != 0) {
+            fprintf(stderr, "FAIL child probe %s: exit=%d\n", name,
+                    WEXITSTATUS(status));
+            return 0;
+        }
+        return 1;
+    }
+    if (WIFSIGNALED(status))
+        fprintf(stderr, "FAIL child probe %s: signal=%d\n", name,
+                WTERMSIG(status));
+    else
+        fprintf(stderr, "FAIL child probe %s: abnormal status=%d\n", name,
+                status);
+    return 0;
+}
+
+typedef struct foreach_prune_state {
+    weft_registry *reg;
+    const weft_reg_entry *keeper;
+    const weft_reg_entry *victim;
+    const char *keeper_name;
+    const char *keeper_sig;
+    const char *victim_name;
+    const char *victim_sig;
+    int visits;
+    int pruned;
+    int saw_keeper;
+    int saw_victim;
+    int ok;
+} foreach_prune_state;
+
+static int foreach_prune_visitor(const weft_reg_entry *entry, void *user)
+{
+    foreach_prune_state *s = (foreach_prune_state *)user;
+
+    s->visits++;
+    if (entry == s->keeper)
+        s->saw_keeper = 1;
+    else if (entry == s->victim)
+        s->saw_victim = 1;
+    if (!s->pruned) {
+        size_t removed = 0;
+        s->pruned = 1;
+        /* Order-independent: always free the known entry that is NOT the one
+         * currently being visited, so the remaining snapshot entry becomes
+         * stale and must be checked on its later visit. */
+        if (entry == s->keeper) {
+            if (weft_registry_unregister(s->reg, fn_b(), "victim") !=
+                WEFT_OK)
+                s->ok = 0;
+        } else if (entry == s->victim) {
+            if (weft_registry_unregister(s->reg, fn_a(), "keeper") !=
+                WEFT_OK)
+                s->ok = 0;
+        } else {
+            s->ok = 0;
+        }
+        if (weft_registry_prune(s->reg, &removed) != WEFT_OK ||
+            removed == 0)
+            s->ok = 0;
+        groom_freed_heap();
+        return 0;
+    }
+    if (entry == s->keeper) {
+        s->saw_keeper = 1;
+        if (entry_name_snapshot(entry) != s->keeper_name ||
+            entry_sig_snapshot(entry) != s->keeper_sig)
+            s->ok = 0;
+    } else if (entry == s->victim) {
+        s->saw_victim = 1;
+        if (entry_name_snapshot(entry) != s->victim_name ||
+            entry_sig_snapshot(entry) != s->victim_sig)
+            s->ok = 0;
+    }
+    return 0;
+}
+
+static int foreach_prune_child(void)
+{
+    weft_registry *reg = NULL;
+    weft_reg_entry *victim = NULL;
+    weft_reg_entry *keeper = NULL;
+    foreach_prune_state s;
+    int rc;
+
+    if (weft_registry_create(&reg) != WEFT_OK || reg == NULL)
+        return 1;
+    if (weft_registry_register_func(reg, fn_b(), "victim", "iFi", &victim) !=
+            WEFT_OK ||
+        weft_registry_register_func(reg, fn_a(), "keeper", "iFi", &keeper) !=
+            WEFT_OK)
+        return 2;
+    if (victim == NULL || keeper == NULL)
+        return 3;
+
+    memset(&s, 0, sizeof(s));
+    s.reg = reg;
+    s.keeper = keeper;
+    s.victim = victim;
+    s.keeper_name = keeper->name;
+    s.keeper_sig = keeper->signature;
+    s.victim_name = victim->name;
+    s.victim_sig = victim->signature;
+    s.ok = 1;
+    rc = weft_registry_foreach(reg, 0, foreach_prune_visitor, &s);
+    if (rc != WEFT_OK)
+        return 40;
+    if (!s.pruned)
+        return 41;
+    if (s.visits < 2)
+        return 42;
+    if (!s.saw_keeper || !s.saw_victim)
+        return 43;
+    if (!s.ok)
+        return 44; /* stale snapshot entry fields were poisoned/changed */
+    release_groomed_heap();
+    weft_registry_destroy(reg);
+    return 0;
+}
+
+typedef struct find_race_state {
+    weft_registry *reg;
+    const weft_reg_entry *entry;
+    const char *saved_name;
+    pthread_barrier_t *barrier;
+    int mode; /* 0 = unregister+prune, 1 = destroy */
+} find_race_state;
+
+static void *find_race_freer(void *opaque)
+{
+    find_race_state *s = (find_race_state *)opaque;
+
+    pthread_barrier_wait(s->barrier);
+    if (s->mode == 0) {
+        (void)weft_registry_unregister(s->reg, fn_a(), "target");
+        (void)weft_registry_prune(s->reg, NULL);
+    } else {
+        weft_registry_destroy(s->reg);
+    }
+    groom_freed_heap();
+    pthread_barrier_wait(s->barrier);
+    return NULL;
+}
+
+static int find_race_child(int mode)
+{
+    weft_registry *reg = NULL;
+    weft_reg_entry *out = NULL;
+    const weft_reg_entry *found = NULL;
+    pthread_barrier_t barrier;
+    pthread_t th;
+    find_race_state s;
+    int rc = 0;
+
+    if (weft_registry_create(&reg) != WEFT_OK || reg == NULL)
+        return 11;
+    if (weft_registry_register_func(reg, fn_a(), "target", "iFi", &out) !=
+            WEFT_OK ||
+        out == NULL)
+        return 12;
+    if (weft_registry_find_by_name(reg, "target", WEFT_REG_KIND_FUNC,
+                                   &found) != WEFT_OK ||
+        found == NULL)
+        return 13;
+
+    if (pthread_barrier_init(&barrier, NULL, 2) != 0)
+        return 14;
+    memset(&s, 0, sizeof(s));
+    s.reg = reg;
+    s.entry = found;
+    s.saved_name = found->name;
+    s.barrier = &barrier;
+    s.mode = mode;
+    if (pthread_create(&th, NULL, find_race_freer, &s) != 0)
+        return 15;
+
+    pthread_barrier_wait(&barrier);
+    pthread_barrier_wait(&barrier);
+    /* The other thread has retired the entry (and optionally the registry),
+     * but our acquired reference must keep the identity fields intact. */
+    if (entry_name_snapshot(found) != s.saved_name)
+        rc = 20; /* stale entry pointer was freed/poisoned */
+    weft_registry_entry_release(found);
+    pthread_join(th, NULL);
+    pthread_barrier_destroy(&barrier);
+    release_groomed_heap();
+    if (mode == 0)
+        weft_registry_destroy(reg);
+    return rc;
+}
+
+static int find_prune_child(void) { return find_race_child(0); }
+static int find_destroy_child(void) { return find_race_child(1); }
+
+typedef struct foreach_destroy_state {
+    weft_registry *reg;
+    const char *first_name;
+    const char *second_name;
+    int visits;
+    int destroyed;
+    int ok;
+} foreach_destroy_state;
+
+static int foreach_destroy_visitor(const weft_reg_entry *entry, void *user)
+{
+    foreach_destroy_state *s = (foreach_destroy_state *)user;
+
+    s->visits++;
+    if (!s->destroyed) {
+        s->destroyed = 1;
+        /* Destroying the registry from a foreach visitor must not invalidate
+         * the snapshot entries still owned by the traversal. */
+        weft_registry_destroy(s->reg);
+        return 0;
+    }
+    if (s->visits == 2) {
+        if (entry == NULL || entry->name == NULL ||
+            (strcmp(entry->name, s->first_name) != 0 &&
+             strcmp(entry->name, s->second_name) != 0) ||
+            entry->signature == NULL ||
+            strcmp(entry->signature, "iFi") != 0)
+            s->ok = 0;
+    }
+    return 0;
+}
+
+static void test_entry_acquire_release_contract(void)
+{
+    weft_registry *reg = NULL;
+    weft_reg_entry *out = NULL;
+    const weft_reg_entry *e = NULL;
+    size_t removed = 0;
+
+    /* Unified acquire/release contract: legacy find_by_* returns a pinned
+     * entry that stays valid across unregister + prune until released. */
+    CHECK_RC(weft_registry_create(&reg), WEFT_OK);
+    if (reg == NULL)
+        return;
+    CHECK_RC(weft_registry_register_func(reg, fn_a(), "life", "iFi", &out),
+             WEFT_OK);
+    CHECK_RC(weft_registry_find_by_name(reg, "life", WEFT_REG_KIND_FUNC, &e),
+             WEFT_OK);
+    CHECK(e == out);
+    CHECK_RC(weft_registry_unregister(reg, fn_a(), "life"), WEFT_OK);
+    CHECK_RC(weft_registry_prune(reg, &removed), WEFT_OK);
+    CHECK(removed == 1);
+    if (e != NULL) {
+        CHECK(strcmp(e->name, "life") == 0);
+        CHECK(e->signature != NULL && strcmp(e->signature, "iFi") == 0);
+        CHECK(e->parsed != NULL);
+        CHECK(weft_registry_entry_is_valid(e) == 0);
+        weft_registry_entry_release(e);
+        e = NULL;
+    }
+    CHECK_RC(weft_registry_find_by_name(reg, "life", WEFT_REG_KIND_ANY, &e),
+             WEFT_ERR_NOT_FOUND);
+    CHECK(e == NULL);
+
+    /* foreach snapshot survives destroy called inside the visitor. */
+    {
+        weft_registry *r2 = NULL;
+        weft_reg_entry *o1 = NULL;
+        weft_reg_entry *o2 = NULL;
+        foreach_destroy_state s;
+
+        CHECK_RC(weft_registry_create(&r2), WEFT_OK);
+        if (r2 != NULL) {
+            CHECK_RC(weft_registry_register_func(r2, fn_a(), "one", "iFi", &o1),
+                     WEFT_OK);
+            CHECK_RC(weft_registry_register_func(r2, fn_b(), "two", "iFi", &o2),
+                     WEFT_OK);
+            memset(&s, 0, sizeof(s));
+            s.reg = r2;
+            s.first_name = "one";
+            s.second_name = "two";
+            s.ok = 1;
+            CHECK_RC(weft_registry_foreach(r2, 0, foreach_destroy_visitor, &s),
+                     WEFT_OK);
+            CHECK(s.destroyed == 1 && s.visits == 2 && s.ok == 1);
+        }
+    }
+    weft_registry_destroy(reg);
+}
+
+static void test_entry_lifetime_prune_and_destroy(void)
+{
+    CHECK(run_child_probe("foreach_prune", foreach_prune_child));
+    CHECK(run_child_probe("find_prune", find_prune_child));
+    CHECK(run_child_probe("find_destroy", find_destroy_child));
+    test_entry_acquire_release_contract();
+}
+
+static void test_token_reservation_out_of_order(void)
+{
+    weft_registry *reg = NULL;
+    weft_reg_entry *ea = NULL;
+    weft_reg_entry *eb = NULL;
+    weft_reg_entry *ec = NULL;
+    uint32_t t1 = 0, t2 = 0, t3 = 0, t4 = 0;
+
+    CHECK_RC(weft_registry_create(&reg), WEFT_OK);
+    if (reg == NULL)
+        return;
+    CHECK_RC(weft_registry_register_func(reg, fn_a(), "res_a", "vFv", &ea),
+             WEFT_OK);
+    CHECK_RC(weft_registry_register_func(reg, fn_b(), "res_b", "iFi", &eb),
+             WEFT_OK);
+    CHECK_RC(weft_registry_reserve_token(reg, &t1), WEFT_OK);
+    CHECK_RC(weft_registry_reserve_token(reg, &t2), WEFT_OK);
+    CHECK(t1 != 0 && t2 > t1);
+
+    /* Publish the later reservation first; the earlier reserved token must
+     * still be accepted out of order (concurrent registration race). */
+    CHECK_RC(weft_registry_set_bridge(reg, fn_b(), "res_b", (void *)0x200, t2),
+             WEFT_OK);
+    CHECK_RC(weft_registry_set_bridge(reg, fn_a(), "res_a", (void *)0x100, t1),
+             WEFT_OK);
+    CHECK(atomic_load(&ea->token) == t1);
+    CHECK(atomic_load(&eb->token) == t2);
+
+    /* A released reservation spends the token permanently: it can never be
+     * reused by a later explicit set_bridge. */
+    CHECK_RC(weft_registry_reserve_token(reg, &t3), WEFT_OK);
+    weft_registry_release_token(reg, t3);
+    CHECK_RC(weft_registry_register_func(reg, fn_c(), "res_c", "iFi", &ec),
+             WEFT_OK);
+    CHECK_RC(weft_registry_set_bridge(reg, fn_c(), "res_c", (void *)0x300, t3),
+             WEFT_ERR_CONFLICT);
+    CHECK_RC(weft_registry_reserve_token(reg, &t4), WEFT_OK);
+    CHECK(t4 > t3);
+    CHECK_RC(weft_registry_set_bridge(reg, fn_c(), "res_c", (void *)0x300, t4),
+             WEFT_OK);
+    CHECK(atomic_load(&ec->token) == t4);
 
     weft_registry_destroy(reg);
 }
@@ -1149,6 +1696,8 @@ int main(void)
     test_lifecycle_foreach();
     test_concurrent_bridge_token();
     test_concurrency();
+    test_entry_lifetime_prune_and_destroy();
+    test_token_reservation_out_of_order();
 
     if (g_fail != 0) {
         fprintf(stderr, "registry tests: %d passed, %d failed\n", g_pass, g_fail);

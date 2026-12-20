@@ -245,10 +245,19 @@ static void test_promotions_and_runtime_signature(void)
     CHECK(weft_va_parse_runtime_signature("iii", &p, err,
                                           sizeof(err)) < 0);
     CHECK(p == NULL && err[0] != '\0');
+    /* Runtime signatures are complete signatures and must not retain a
+     * trailing variadic marker; fixed hostfunc signatures such as "iFiiV"
+     * remain legal in weft_sig_parse() itself. */
     err[0] = '\0';
     CHECK(weft_va_parse_runtime_signature("iFiiV", &p, err,
-                                          sizeof(err)) < 0);
-    CHECK(p == NULL);
+                                          sizeof(err)) == WEFT_ERR_SIGNATURE);
+    CHECK(p == NULL && err[0] != '\0');
+    CHECK(strstr(err, "V") != NULL || strstr(err, "trailing") != NULL ||
+          strstr(err, "variadic") != NULL);
+    err[0] = '\0';
+    CHECK(weft_va_parse_runtime_signature("iFpV", &p, err,
+                                          sizeof(err)) == WEFT_ERR_SIGNATURE);
+    CHECK(p == NULL && err[0] != '\0');
     CHECK(weft_va_parse_runtime_signature(NULL, &p, err, sizeof(err)) < 0);
     CHECK(weft_va_parse_runtime_signature("iFv", NULL, err,
                                           sizeof(err)) < 0);
@@ -907,6 +916,11 @@ static void test_runtime_plan_and_policy(void)
         /* invalid runtime signature rejected */
         CHECK(weft_vaargs_plan_parse("iFiV", "iii", -1, &plan, err,
                                      sizeof(err)) < 0);
+        /* runtime callback signature with trailing V is rejected (ABI-08) */
+        err[0] = '\0';
+        CHECK(weft_vaargs_plan_parse("iFiV", "iFiiV", -1, &plan, err,
+                                     sizeof(err)) == WEFT_ERR_SIGNATURE);
+        CHECK(err[0] != '\0');
         /* callback_arg plan callback_arg with no fixed args fails safely */
         CHECK(weft_vaargs_plan_parse("iFV", "vFp", -1, &plan, err,
                                      sizeof(err)) == WEFT_OK);
@@ -946,6 +960,32 @@ static void test_runtime_plan_and_policy(void)
                                             (weft_vaargs_policy)99,
                                             'p', 0, &plan, err,
                                             sizeof(err)) < 0);
+        /* malformed policy/type values match registration-time validation */
+        err[0] = '\0';
+        CHECK(weft_vaargs_plan_parse_policy("iFpV",
+                                            WEFT_VAARGS_NULL_TERMINATED,
+                                            'Z', 0, &plan, err,
+                                            sizeof(err)) == WEFT_ERR_INVALID);
+        CHECK(err[0] != '\0');
+        CHECK(weft_vaargs_plan_parse_policy("iFpV",
+                                            WEFT_VAARGS_NULL_TERMINATED,
+                                            0, 0, &plan, err,
+                                            sizeof(err)) == WEFT_ERR_INVALID);
+        CHECK(weft_vaargs_plan_parse_policy("iFpV",
+                                            WEFT_VAARGS_NULL_TERMINATED,
+                                            'p', 2, &plan, err,
+                                            sizeof(err)) == WEFT_ERR_INVALID);
+        CHECK(weft_vaargs_plan_parse_policy("iFpV", WEFT_VAARGS_NONE,
+                                            'p', 0, &plan, err,
+                                            sizeof(err)) == WEFT_ERR_INVALID);
+        /* shared validator helper directly */
+        CHECK(weft_vaargs_policy_validate(WEFT_VAARGS_NULL_TERMINATED, 'p', 1,
+                                          err, sizeof(err)) == WEFT_OK);
+        CHECK(weft_vaargs_policy_validate(WEFT_VAARGS_NULL_TERMINATED, 'i', 1,
+                                          err, sizeof(err)) ==
+              WEFT_ERR_UNSUPPORTED);
+        CHECK(weft_vaargs_policy_validate(WEFT_VAARGS_NONE, 0, 0, err,
+                                          sizeof(err)) == WEFT_OK);
     }
 
     /* policy scan: fixed tag + 2 pointers + NULL; both terminator modes */

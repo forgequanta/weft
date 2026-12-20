@@ -199,9 +199,21 @@ resolve_selector() {
     return 1
 }
 
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/weft-run-all.XXXXXX")"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/weft-run-all.XXXXXX")" || {
+    echo "[FAIL] run_all.setup: mktemp failed under ${TMPDIR:-/tmp}" >&2
+    exit 1
+}
+ACTIVE_SUITE_PID=""
 cleanup() {
-    rm -rf "$TMP_DIR"
+    trap - EXIT INT TERM
+    if [ -n "${ACTIVE_SUITE_PID:-}" ]; then
+        kill -TERM "-$ACTIVE_SUITE_PID" 2>/dev/null || true
+        sleep 0.2
+        kill -KILL "-$ACTIVE_SUITE_PID" 2>/dev/null || true
+        wait "$ACTIVE_SUITE_PID" 2>/dev/null || true
+        ACTIVE_SUITE_PID=""
+    fi
+    [ -n "${TMP_DIR:-}" ] && rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT INT TERM
 
@@ -244,25 +256,51 @@ run_suite() {
         return 1
     fi
 
-    if command -v timeout >/dev/null 2>&1; then
-        if [ "${#preload_cmd[@]}" -gt 0 ]; then
-            timeout "$SUITE_TIMEOUT" "${preload_cmd[@]}" "$suite_run" \
-                "${extra_args[@]}" >"$RUN_LOG" 2>&1
-        elif [ "${#extra_args[@]}" -gt 0 ]; then
-            timeout "$SUITE_TIMEOUT" "$suite_run" "${extra_args[@]}" >"$RUN_LOG" 2>&1
-        else
-            timeout "$SUITE_TIMEOUT" "$suite_run" >"$RUN_LOG" 2>&1
-        fi
+    local suite_tmp="$TMP_DIR/suite-tmp/${suite_name}.$$"
+    mkdir -p "$suite_tmp"
+    local -a run_cmd=()
+    if [ "${#preload_cmd[@]}" -gt 0 ]; then
+        run_cmd=("${preload_cmd[@]}" "TMPDIR=$suite_tmp" "$suite_run" "${extra_args[@]}")
     else
-        if [ "${#preload_cmd[@]}" -gt 0 ]; then
-            "${preload_cmd[@]}" "$suite_run" "${extra_args[@]}" >"$RUN_LOG" 2>&1
-        elif [ "${#extra_args[@]}" -gt 0 ]; then
-            "$suite_run" "${extra_args[@]}" >"$RUN_LOG" 2>&1
-        else
-            "$suite_run" >"$RUN_LOG" 2>&1
-        fi
+        run_cmd=(env "TMPDIR=$suite_tmp" "$suite_run" "${extra_args[@]}")
     fi
-    RUN_RC=$?
+
+    if command -v setsid >/dev/null 2>&1; then
+        # Launch the suite as a new session/process-group leader so a timeout
+        # can terminate the suite and all descendants (including helper/guest
+        # processes) without leaving orphans behind.
+        setsid "${run_cmd[@]}" >"$RUN_LOG" 2>&1 &
+        local suite_pid=$!
+        ACTIVE_SUITE_PID="$suite_pid"
+        local start_ms now_ms limit_ms timed_out=0
+        start_ms="$(date +%s%3N)"
+        limit_ms=$((SUITE_TIMEOUT * 1000))
+        while kill -0 "$suite_pid" 2>/dev/null; do
+            now_ms="$(date +%s%3N)"
+            if [ $((now_ms - start_ms)) -ge "$limit_ms" ]; then
+                timed_out=1
+                break
+            fi
+            sleep 0.1
+        done
+        if [ "$timed_out" -eq 1 ]; then
+            kill -TERM "-$suite_pid" 2>/dev/null || true
+            sleep 0.5
+            kill -KILL "-$suite_pid" 2>/dev/null || true
+            wait "$suite_pid" 2>/dev/null || true
+            RUN_RC=124
+        else
+            wait "$suite_pid"
+            RUN_RC=$?
+        fi
+        ACTIVE_SUITE_PID=""
+    elif command -v timeout >/dev/null 2>&1; then
+        timeout -k 5 "$SUITE_TIMEOUT" "${run_cmd[@]}" >"$RUN_LOG" 2>&1
+        RUN_RC=$?
+    else
+        "${run_cmd[@]}" >"$RUN_LOG" 2>&1
+        RUN_RC=$?
+    fi
     if [ "$RUN_RC" -eq 124 ] || [ "$RUN_RC" -eq 137 ]; then
         echo "[FAIL] $suite_name: timeout after ${SUITE_TIMEOUT}s" >>"$RUN_LOG"
     fi
@@ -275,6 +313,10 @@ run_suite() {
     RUN_PASS_COUNT="$(grep -c '^\[PASS\]' "$RUN_LOG" || true)"
     RUN_FAIL_COUNT="$(grep -c '^\[FAIL\]' "$RUN_LOG" || true)"
     RUN_SKIP_COUNT="$(grep -c '^\[SKIP\]' "$RUN_LOG" || true)"
+    rm -rf "$suite_tmp"
+    if suite_failed "$RUN_RC" "$RUN_PASS_COUNT" "$RUN_FAIL_COUNT" "$RUN_SKIP_COUNT"; then
+        return 1
+    fi
     return 0
 }
 
@@ -296,6 +338,31 @@ suite_failed() {
 }
 
 if [ "$SELF_CHECK" -eq 1 ]; then
+    # Real-suite tamper checks below need a working compiler/zig and both
+    # build artifacts.  Validate these before running so missing dependencies
+    # fail audibly instead of being misclassified as a successful tamper FAIL.
+    self_check_missing=()
+    if ! command -v "$CC_BIN" >/dev/null 2>&1; then
+        self_check_missing+=("host C compiler not found: $CC_BIN")
+    fi
+    SELF_CHECK_ZIG="${ZIG:-zig}"
+    if ! command -v "$SELF_CHECK_ZIG" >/dev/null 2>&1; then
+        self_check_missing+=("zig compiler not found: $SELF_CHECK_ZIG (set ZIG)")
+    fi
+    if [ ! -s "$WEFT_BUILD_DIR/libweft.so" ]; then
+        self_check_missing+=("missing or empty $WEFT_BUILD_DIR/libweft.so")
+    fi
+    if [ ! -s "$WEFT_BUILD_DIR/libweft-engine.so" ]; then
+        self_check_missing+=("missing or empty $WEFT_BUILD_DIR/libweft-engine.so")
+    fi
+    if [ "${#self_check_missing[@]}" -ne 0 ]; then
+        echo "[FAIL] self-check: required dependencies missing for real suite --tamper checks:" >&2
+        for missing_dep in "${self_check_missing[@]}"; do
+            echo "[FAIL] self-check:   $missing_dep" >&2
+        done
+        exit 1
+    fi
+
     DUMMY_RUN="$SUITES_DIR/dummy/run.sh"
     if [ ! -x "$DUMMY_RUN" ]; then
         echo "[FAIL] self-check: dummy suite is missing or not executable: $DUMMY_RUN"
@@ -335,6 +402,73 @@ if [ "$SELF_CHECK" -eq 1 ]; then
         exit 1
     fi
     echo "[PASS] self-check: tampered dummy suite failed as expected (rc=$neg_rc, fail=$neg_fail)"
+
+    # 2b. Real-suite negative self-checks: each real suite's --tamper mode
+    # must actually build and reach its injected tamper assertion, emit that
+    # specific [FAIL], and return non-zero. Compile/link/setup failures or
+    # unknown-argument exits (e.g. rc=2/127) are NOT acceptable tamper PASSes.
+    tamper_expected_pattern() {
+        case "$1" in
+            abi)
+                printf '%s\n' '^\[FAIL\] abi\.sum_i2:.*expected 8'
+                ;;
+            callbacks)
+                printf '%s\n' '^\[FAIL\] callbacks\.scalar:.*expected 26'
+                ;;
+            loader)
+                printf '%s\n' '^\[FAIL\] loader\.tamper: intentional negative self-check failure'
+                ;;
+            deps_check)
+                printf '%s\n' '^\[FAIL\] deps_check\.(bad_symbol|bad_dependency|negative_self_check): tamper:'
+                ;;
+            *)
+                return 1
+                ;;
+        esac
+    }
+
+    for tamper_name in abi callbacks loader deps_check; do
+        tamper_run="$SUITES_DIR/$tamper_name/run.sh"
+        if [ ! -x "$tamper_run" ]; then
+            echo "[FAIL] self-check: real suite missing or not executable: $tamper_run"
+            exit 1
+        fi
+        run_suite "real-tamper-$tamper_name" "$tamper_run" --tamper
+        tamper_rc="$RUN_RC"
+        tamper_pass="$RUN_PASS_COUNT"
+        tamper_fail="$RUN_FAIL_COUNT"
+        tamper_skip="$RUN_SKIP_COUNT"
+        tamper_log="$TMP_DIR/real-tamper-${tamper_name}.log"
+        tamper_pattern="$(tamper_expected_pattern "$tamper_name")"
+        if [ "$tamper_rc" -eq 0 ]; then
+            echo "[FAIL] self-check: real suite $tamper_name --tamper returned 0 (expected non-zero)"
+            exit 1
+        fi
+        case "$tamper_rc" in
+            2|124|126|127|137)
+                echo "[FAIL] self-check: real suite $tamper_name --tamper exited rc=$tamper_rc (argument/timeout/exec failure, not a tamper business FAIL)"
+                exit 1
+                ;;
+        esac
+        if [ "$tamper_fail" -eq 0 ] && ! grep -q '^\[FAIL\]' "$tamper_log"; then
+            echo "[FAIL] self-check: real suite $tamper_name --tamper emitted no [FAIL] (rc=$tamper_rc)"
+            exit 1
+        fi
+        if grep -qE '^\[FAIL\] (abi|callbacks|loader|deps_check)\.(compile|link|setup|args|fixture)[^:]*:' "$tamper_log" || \
+           grep -qiE 'compiler not found|failed to compile|failed to link|missing .*libweft' "$tamper_log"; then
+            echo "[FAIL] self-check: real suite $tamper_name --tamper failed during setup/compile/link, not at its tamper assertion (rc=$tamper_rc)"
+            exit 1
+        fi
+        if ! grep -qE "$tamper_pattern" "$tamper_log"; then
+            echo "[FAIL] self-check: real suite $tamper_name --tamper did not emit expected tamper failure /$tamper_pattern/ (rc=$tamper_rc, fail=$tamper_fail)"
+            exit 1
+        fi
+        if ! suite_failed "$tamper_rc" "$tamper_pass" "$tamper_fail" "$tamper_skip"; then
+            echo "[FAIL] self-check: runner accepted failed real suite $tamper_name --tamper (rc=$tamper_rc pass=$tamper_pass fail=$tamper_fail)"
+            exit 1
+        fi
+        echo "[PASS] self-check: real suite $tamper_name --tamper failed as expected (rc=$tamper_rc, fail=$tamper_fail)"
+    done
 
     # 3. Marker-only negative self-checks for suite_failed().
     mk_fake_suite() {
@@ -396,7 +530,9 @@ if [ -n "$DYNAREC_MODE" ]; then
     cat >"$INTERPOSER_SRC" <<'EOF'
 #define _GNU_SOURCE 1
 #include <dlfcn.h>
+#include <errno.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "weft.h"
@@ -439,11 +575,19 @@ weft_ctx *weft_load(const weft_config *cfg)
             weft_config local;
             memset(&local, 0, sizeof(local));
             local.dynarec = forced;
+            fprintf(stderr,
+                    "[INFO] dynarec_interposer: prog=%s source=default "
+                    "dynarec=%d\n",
+                    program_invocation_short_name, forced);
             return real(&local);
         }
         if (cfg->dynarec == -1) {
             weft_config local = *cfg;
             local.dynarec = forced;
+            fprintf(stderr,
+                    "[INFO] dynarec_interposer: prog=%s source=cfg-1 "
+                    "dynarec=%d\n",
+                    program_invocation_short_name, forced);
             return real(&local);
         }
     }
@@ -541,8 +685,10 @@ for dm in "${MODES[@]}"; do
         fi
 
         run_suite "$suite_name" "$suite_path" "${extra[@]}"
+        suite_run_rc=$?
 
-        if suite_failed "$RUN_RC" "$RUN_PASS_COUNT" "$RUN_FAIL_COUNT" "$RUN_SKIP_COUNT"; then
+        if [ "$suite_run_rc" -ne 0 ] || \
+           suite_failed "$RUN_RC" "$RUN_PASS_COUNT" "$RUN_FAIL_COUNT" "$RUN_SKIP_COUNT"; then
             echo "[FAIL] suite $suite_name failed (rc=$RUN_RC, pass=$RUN_PASS_COUNT, fail=$RUN_FAIL_COUNT, skip=$RUN_SKIP_COUNT)"
             MODE_FAILED=$((MODE_FAILED + 1))
             MODE_FAILED_NAMES+=("$suite_name")

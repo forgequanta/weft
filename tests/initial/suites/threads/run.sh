@@ -49,11 +49,8 @@ if [ "${WEFT_NO_FORK:-0}" = "1" ]; then
     NO_FORK=1
 fi
 
-# Keep build artifacts under <build>/mktemp when possible.
-MKTEMP_BASE="$BUILD_DIR/mktemp"
-mkdir -p "$MKTEMP_BASE" 2>/dev/null || MKTEMP_BASE="${TMPDIR:-/tmp}"
-TMP_DIR="$(mktemp -d "$MKTEMP_BASE/threads.XXXXXX")" || {
-    echo "[FAIL] threads: mktemp failed under $MKTEMP_BASE"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/weft-threads.XXXXXX")" || {
+    echo "[FAIL] threads: mktemp failed under ${TMPDIR:-/tmp}"
     exit 1
 }
 cleanup() {
@@ -62,6 +59,8 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 GUEST_SO="$TMP_DIR/guest_threads.so"
+GUEST_CB_SO="$TMP_DIR/guest_callbacks.so"
+GUEST_SLOW_INIT_SO="$TMP_DIR/guest_slow_init.so"
 HOST_OBJ="$TMP_DIR/host_threads.o"
 HOST_BIN="$TMP_DIR/host_threads"
 
@@ -70,6 +69,18 @@ if ! "$INITIAL_DIR/build_guest.sh" \
     "$SCRIPT_DIR/guest_threads.c" "$GUEST_SO" \
     -pthread -Wl,--no-as-needed -lpthread; then
     echo "[FAIL] threads.compile: failed to build guest_threads.so"
+    exit 1
+fi
+if ! "$INITIAL_DIR/build_guest.sh" \
+    "$SCRIPT_DIR/guest_callbacks.c" "$GUEST_CB_SO" \
+    -pthread -Wl,--no-as-needed -lpthread; then
+    echo "[FAIL] threads.compile: failed to build guest_callbacks.so"
+    exit 1
+fi
+if ! "$INITIAL_DIR/build_guest.sh" \
+    "$SCRIPT_DIR/guest_slow_init.c" "$GUEST_SLOW_INIT_SO" \
+    -pthread -Wl,--no-as-needed -lpthread; then
+    echo "[FAIL] threads.compile: failed to build guest_slow_init.so"
     exit 1
 fi
 
@@ -106,9 +117,11 @@ if [ "$NO_FORK" -eq 1 ]; then
 fi
 
 export WEFT_THREADS_GUEST_SO="$GUEST_SO"
-timeout 180 "$HOST_BIN" --guest "$GUEST_SO" "${RUN_ARGS[@]}"
+export WEFT_THREADS_GUEST_CB_SO="$GUEST_CB_SO"
+export WEFT_THREADS_GUEST_SLOW_INIT_SO="$GUEST_SLOW_INIT_SO"
+timeout -k 5 180 "$HOST_BIN" --guest "$GUEST_SO" "${RUN_ARGS[@]}"
 rc=$?
-if [ "$rc" -eq 124 ]; then
+if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
     echo "[FAIL] threads.timeout: host runner exceeded 180s"
     exit 1
 fi

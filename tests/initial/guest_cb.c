@@ -22,6 +22,9 @@
  *   int         cb_va_call(int (*f)(int,int,...), int a, int b, int c)    iFpiii
  *   int         cb_va_null(int (*f)(int,...), int tag,
  *                         const char *a, const char *b, const char *c)    iFpippp
+ *   int         cb_va_arg(int (*f)(void*,void*,const char*,void*,va_list),
+ *                        void *p0, void *p1, const char *fmt, void *p3,
+ *                        int a, double d)                                 iFpppppid
  *
  * NULL callback contract:
  *   - cb_multi / cb_four / cb_eight return -1 for invalid count/array or
@@ -35,6 +38,7 @@
  */
 
 #include <pthread.h>
+#include <stdarg.h>
 #include <stddef.h>
 #include <string.h>
 #include <time.h>
@@ -278,4 +282,30 @@ int cb_va_null(int (*f)(int, ...), int tag, const char *a, const char *b,
         return -1;
     }
     return f(tag, a, b, c);
+}
+
+/* Selected-fixed-arg runtime-signature callback with a trailing x86_64
+ * va_list ('A'): pass a guest va_list to a callback registered with
+ * weft_register_hostfunc_with_callback_arg(). */
+typedef int (*cb_va_arg_fn)(void *, void *, const char *, void *, va_list);
+
+static int cb_va_arg_helper(cb_va_arg_fn f, void *p0, void *p1,
+                            const char *fmt, void *p3, ...)
+{
+    va_list ap;
+    int r;
+
+    if (f == NULL) {
+        return -1;
+    }
+    va_start(ap, p3);
+    r = f(p0, p1, fmt, p3, ap);
+    va_end(ap);
+    return r;
+}
+
+int cb_va_arg(cb_va_arg_fn f, void *p0, void *p1, const char *fmt, void *p3,
+              int a, double d)
+{
+    return cb_va_arg_helper(f, p0, p1, fmt, p3, a, d);
 }

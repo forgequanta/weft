@@ -10,23 +10,53 @@
 #include <pthread.h>
 #include <stdarg.h>
 #include <math.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "bridge/weft_bridge.h"
 #include "bridge/vaargs.h"
 #include "abi/classify.h"
+#include "abi/vaargs.h"
 #include "abi/weft_abi.h"
 #include "registry/weft_registry.h"
 #include "sig/weft_sig.h"
 #include "stub/weft_stub.h"
+#include "../../fixtures/mock_engine/mock_engine_test_helpers.h"
 
 static int g_pass = 0;
 static int g_fail = 0;
+static int g_skipped = 0;
+
+#ifndef WEFT_TEST_SKIP_RETURN_CODE
+#define WEFT_TEST_SKIP_RETURN_CODE 77
+#endif
+
+static int test_force_no_engine(void)
+{
+    const char *v = getenv("WEFT_FORCE_NO_ENGINE");
+    return v != NULL && v[0] != '\0' && strcmp(v, "0") != 0;
+}
+
+static int test_force_no_zig(void)
+{
+    const char *v = getenv("WEFT_FORCE_NO_ZIG");
+    return v != NULL && v[0] != '\0' && strcmp(v, "0") != 0;
+}
+
+static int test_zig_available(void)
+{
+    if (test_force_no_zig())
+        return 0;
+    return system("command -v zig >/dev/null 2>&1") == 0;
+}
 
 #define CHECK(cond)                                                        \
     do {                                                                   \
@@ -459,7 +489,6 @@ static void test_scalars_pointers(void)
     test_guest_call gc;
     weft_bridge_frame out;
     weft_abi_value args[4];
-    weft_abi_value ret;
     char err[256];
     uint32_t token;
     int guest_int = 50;
@@ -480,8 +509,12 @@ static void test_scalars_pointers(void)
              WEFT_OK);
     CHECK(ent != NULL);
     token = atomic_load(&ent->token);
+    weft_registry_entry_release(ent);
+    ent = NULL;
     CHECK_RC(weft_hostfunc_find_by_token(reg, token, &ent), WEFT_OK);
     CHECK(ent != NULL);
+    weft_registry_entry_release(ent);
+    ent = NULL;
 
     parse_ok("iFiii", &sig);
     args[0] = val_int(7);
@@ -749,6 +782,8 @@ static int dispatch_one(weft_registry *reg, const char *name,
     if (rc != WEFT_OK)
         return rc;
     token = atomic_load(&ent->token);
+    weft_registry_entry_release(ent);
+    ent = NULL;
     if (parse_ok(sigstr, &sig) != WEFT_OK)
         return -999;
     rc = build_guest_call(sig, args, sret_buf, sret_size, &gc);
@@ -1258,6 +1293,8 @@ static void test_errors(void)
     CHECK_RC(weft_hostfunc_unregister(reg, (const void *)&host_add3, "gone"),
              WEFT_OK);
     CHECK(weft_registry_entry_is_valid(ent) == 0);
+    weft_registry_entry_release(ent);
+    ent = NULL;
     err[0] = '\0';
     CHECK_RC(weft_bridge_dispatch_frame(reg, token, &gc.frame, &out, err,
                                         sizeof(err)),
@@ -1635,6 +1672,97 @@ static void test_lifecycle_reuse(void)
 }
 
 
+/* ---- Task 3.2 red contract (ABI-08): runtime callback tail 'V' rejected --- */
+
+static int g_tail_v_host_calls;
+static int g_tail_v_sig_calls;
+
+static int host_tail_v(int a, int b, int c, int d, int e)
+{
+    g_tail_v_host_calls++;
+    return a + b + c + d + e;
+}
+
+static void cb_tail_v_sig(void *ctx, char *out_sig)
+{
+    (void)ctx;
+    g_tail_v_sig_calls++;
+    strcpy(out_sig, "iFiiV");
+}
+
+static void test_runtime_signature_tail_v_rejected_direct(void)
+{
+    weft_registry *reg = NULL;
+    const weft_reg_entry *ent = NULL;
+    weft_sig_parsed *fixed = NULL;
+    unsigned char stack_mem[8192] __attribute__((aligned(16)));
+    weft_x64_call_frame packed;
+    weft_bridge_frame out;
+    weft_abi_value fixed_args[2];
+    weft_sig_type var_types[2];
+    weft_abi_value var_vals[2];
+    char err[256];
+    int rc;
+    int i;
+
+    CHECK_RC(weft_registry_create(&reg), WEFT_OK);
+    if (reg == NULL)
+        return;
+    CHECK_RC(weft_hostfunc_register_with_callback(
+                 reg, (const void *)&host_tail_v, "tail_v_hook", "iFiiV",
+                 (const void *)&cb_tail_v_sig, "vFpp", &ent),
+             WEFT_OK);
+    if (ent == NULL)
+        return;
+    parse_ok("iFiiV", &fixed);
+    memset(&packed, 0, sizeof(packed));
+    packed.stack = stack_mem + 16;
+    packed.stack_size = sizeof(stack_mem) - 16;
+    fixed_args[0] = val_int(1);
+    fixed_args[1] = val_int(2);
+    memset(var_types, 0, sizeof(var_types));
+    var_types[0].kind = WEFT_SIG_I32;
+    var_types[0].array_count = 1;
+    var_types[1].kind = WEFT_SIG_I32;
+    var_types[1].array_count = 1;
+    var_vals[0] = val_int(3);
+    var_vals[1] = val_int(4);
+    err[0] = '\0';
+    rc = weft_va_build_call_frame(fixed, fixed_args, var_types, var_vals, 2,
+                                  NULL, 0, &packed, err, sizeof(err));
+    CHECK_RC(rc, WEFT_OK);
+    memset(&out, 0, sizeof(out));
+    out.regs.rdi = packed.iregs[0];
+    out.regs.rsi = packed.iregs[1];
+    out.regs.rdx = packed.iregs[2];
+    out.regs.rcx = packed.iregs[3];
+    out.regs.r8 = packed.iregs[4];
+    out.regs.r9 = packed.iregs[5];
+    for (i = 0; i < 8; i++) {
+        out.regs.xmm[i][0] = packed.xmm[i][0];
+        out.regs.xmm[i][1] = packed.xmm[i][1];
+    }
+    out.regs.rsp = (uint64_t)(uintptr_t)(stack_mem + 8);
+    {
+        weft_bridge_frame in = out;
+        memset(&out, 0, sizeof(out));
+        g_tail_v_host_calls = 0;
+        g_tail_v_sig_calls = 0;
+        rc = weft_bridge_call_direct((const void *)&host_tail_v,
+                                     ent->parsed, ent, &in, &out, err,
+                                     sizeof(err));
+        CHECK(rc != WEFT_OK);
+        if (rc == WEFT_OK)
+            fprintf(stderr,
+                    "RED 3.2 ABI-08: direct bridge accepted runtime signature "
+                    "\"iFiiV\" with trailing V (host calls=%d)\n",
+                    g_tail_v_host_calls);
+        CHECK(g_tail_v_host_calls == 0);
+    }
+    weft_sig_free(fixed);
+    weft_registry_destroy(reg);
+}
+
 /* ======================================================================
  * 10. Real libweft-engine integration (task 4.5, production callback bridge)
  *
@@ -1692,11 +1820,44 @@ typedef struct test_engine_api {
 
 static weft_engine *g_eng_global = NULL;
 static void *g_eng_guest_add = NULL;
+static void *g_eng_guest_corrupt_bases = NULL;
 static test_engine_call_fn g_eng_call = NULL;
+
+static void eng_dummy_ld1(void) {}
+static void eng_dummy_uld(void) {}
+static void eng_dummy_ldn(void) {}
+static void eng_dummy_ldi(void) {}
+static void eng_dummy_ld2(void) {}
 
 static int eng_host_scale(int x)
 {
     return x * 10 + 7;
+}
+
+/* Task 3.2 LIF-14 probe: blocking host callback used while engine cleanup
+ * races with an in-flight bridge invocation. */
+static atomic_int g_cleanup_host_entered;
+static atomic_int g_cleanup_host_release;
+
+static uint64_t callback_mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static int eng_host_cleanup_block(int x)
+{
+    uint64_t deadline = callback_mono_ms() + 5000;
+
+    atomic_store_explicit(&g_cleanup_host_entered, 1, memory_order_release);
+    while (!atomic_load_explicit(&g_cleanup_host_release,
+                                 memory_order_acquire)) {
+        if (callback_mono_ms() >= deadline)
+            return -1;
+        usleep(1000);
+    }
+    return x + 1;
 }
 
 static int eng_host_combine(int a, int b)
@@ -1771,6 +1932,14 @@ static long double eng_host_ld_inc(long double x)
     return x + 3.0L;
 }
 
+static int g_eng_ld2_calls = 0;
+
+static long double eng_host_ld_inc2(long double x)
+{
+    g_eng_ld2_calls++;
+    return x + 3.0L;
+}
+
 static void eng_va_sig_cb(void *ctx, char *out_sig)
 {
     if ((int)(intptr_t)ctx == 17)
@@ -1792,6 +1961,62 @@ static int eng_host_reenter(int a, int b)
         g_eng_call(g_eng_global, g_eng_guest_add, &regs) != WEFT_OK)
         return -2;
     return (int)regs.rax * 2;
+}
+
+/* Task 4.9/4.10 reentrant state-save contract and gap inventory:
+ *
+ * Direct black-box coverage in this test:
+ *   - emu->segs_offs[_FS] and emu->segs_offs[_GS]: inner guest executes
+ *     ARCH_SET_FS/ARCH_SET_GS via raw syscall; outer checks ARCH_GET_FS/GET_GS
+ *     after nested weft_engine_call returns and restores its original bases.
+ *     This is the current red probe (inner modification leaks to outer).
+ *   - Cross-checking the callback path also exercises saved GPR/RIP/EFLAGS/
+ *     x87/MMX/XMM state via existing integration assertions.
+ *
+ * Not directly triggered here (black-box unstable or host-environment
+ * dependent) and therefore explicit 4.10 requirements:
+ *   - emu->tlsdata pointer/TLS resize: a guest __tls_get_addr resize can replace
+ *     and free the old tlsdata block. 4.10 must NOT blindly restore a stale
+ *     freed pointer; it needs an explicit policy (retain/migrate the new block,
+ *     move FS/GS base consistently, or reject resize during nested calls) and
+ *     tests for that policy.
+ *   - emu->segs[6] selectors and segldt[16]/seggdt[16]: 64-bit arch_prctl only
+ *     changes segs_offs; selector/GDT-modifying paths need 32-bit compat or
+ *     loader-specific setup and are not stably controllable from this fixture.
+ *   - emu->critical_section, deferred_signal_processing, deferred_signal_count,
+ *     deferred_signal_pending[], deferred_siginfo[]: holding a critical section
+ *     across an arbitrary guest->host->guest callback depends on wrapped-libc
+ *     timing and host signals. 4.10 must save/restore or define a clear policy
+ *     so an inner call cannot leave processing=1, stale pending bits/counts or
+ *     overwrite outer deferred siginfo; acceptance needs a controlled internal
+ *     or signal-injection test.
+ *   - Compile-time conditionals: xSPSave/old_savedsp (RV64/PPC64LE),
+ *     old_xmm/old_ymm/oldregs/prev2_ip (HAVE_TRACE), win64_teb (_WIN32), and
+ *     BOX64EC suspend/callret/jit/mxcsr/fpcr/fpsr fields. 4.10 must either
+ *     save/restore them under their #ifdef branches or document the supported
+ *     platform policy and add build-specific coverage where enabled.
+ *
+ * Acceptance for 4.10: this FS/GS red probe must turn green (outer rc==0) and
+ * the policy/contract above must be reflected in implementation/tests without
+ * weakening the no-host-stack/segment-restoration guarantees.
+ */
+typedef struct reentrant_probe_result {
+    int rc;
+    int ival;
+} reentrant_probe_result;
+
+static int eng_host_reenter_corrupt_bases(void)
+{
+    weft_guest_regs regs;
+    int rc;
+    if (!g_eng_global || !g_eng_guest_corrupt_bases || !g_eng_call)
+        return -1;
+    memset(&regs, 0, sizeof(regs));
+    regs.rflags = 0x202;
+    rc = g_eng_call(g_eng_global, g_eng_guest_corrupt_bases, &regs);
+    if (rc != WEFT_OK)
+        return -2;
+    return (int)regs.rax;
 }
 
 typedef struct eng_dispatch_ctx {
@@ -1845,6 +2070,40 @@ static int eng_test_dispatch(void *user, const void *host_entry,
 
 static const char *const g_eng_guest_src =
     "#include <stdint.h>\n"
+    "static long raw_arch_prctl(long code, unsigned long addr) {\n"
+    "    long ret;\n"
+    "    __asm__ volatile(\"syscall\" : \"=a\"(ret) : \"a\"(158L), \"D\"(code), \"S\"(addr) : \"rcx\", \"r11\", \"memory\");\n"
+    "    return ret;\n"
+    "}\n"
+    "static unsigned char guest_fs_alt[4096] __attribute__((aligned(16)));\n"
+    "static unsigned char guest_gs_alt[4096] __attribute__((aligned(16)));\n"
+    "int guest_reenter_corrupt_bases(void) {\n"
+    "    unsigned long fs_alt = (unsigned long)(uintptr_t)(guest_fs_alt + 1024);\n"
+    "    unsigned long gs_alt = (unsigned long)(uintptr_t)(guest_gs_alt + 1024);\n"
+    "    if (raw_arch_prctl(0x1002, fs_alt) != 0) return -1;\n"
+    "    if (raw_arch_prctl(0x1001, gs_alt) != 0) return -2;\n"
+    "    *(volatile unsigned long *)(uintptr_t)fs_alt = 0x5a5a;\n"
+    "    return 0;\n"
+    "}\n"
+    "int guest_reenter_outer_bases(int (*cb)(void)) {\n"
+    "    unsigned long before_fs = 0, before_gs = 0;\n"
+    "    unsigned long after_fs = 0, after_gs = 0;\n"
+    "    int cb_rc;\n"
+    "    if (raw_arch_prctl(0x1003, (unsigned long)(uintptr_t)&before_fs) != 0) return -10;\n"
+    "    if (raw_arch_prctl(0x1004, (unsigned long)(uintptr_t)&before_gs) != 0) return -11;\n"
+    "    cb_rc = cb();\n"
+    "    if (cb_rc != 0) {\n"
+    "        raw_arch_prctl(0x1002, before_fs);\n"
+    "        raw_arch_prctl(0x1001, before_gs);\n"
+    "        return -20 + cb_rc;\n"
+    "    }\n"
+    "    if (raw_arch_prctl(0x1003, (unsigned long)(uintptr_t)&after_fs) != 0) return -12;\n"
+    "    if (raw_arch_prctl(0x1004, (unsigned long)(uintptr_t)&after_gs) != 0) return -13;\n"
+    "    raw_arch_prctl(0x1002, before_fs);\n"
+    "    raw_arch_prctl(0x1001, before_gs);\n"
+    "    if (after_fs != before_fs || after_gs != before_gs) return 1;\n"
+    "    return 0;\n"
+    "}\n"
     "struct Pair { int a; int b; };\n"
     "int add(int a, int b) { return a + b; }\n"
     "int call_host_scale(int (*fn)(int), int x) {\n"
@@ -1876,24 +2135,135 @@ static const char *const g_eng_guest_src =
     "double call_host_ld_inc(long double (*fn)(long double)) {\n"
     "    long double (*volatile f)(long double) = fn;\n"
     "    long double r = f(2.5L); return (double)r;\n"
+    "}\n"
+    "double call_host_ld_stale(long double (*fn)(long double)) {\n"
+    "    long double (*volatile f)(long double) = fn;\n"
+    "    long double r;\n"
+    "    __asm__ volatile(\"fld1\" ::: \"st\");\n"
+    "    r = f(2.5L);\n"
+    "    return (double)r;\n"
+    "}\n"
+    "double call_host_ld_stale_then_live(long double (*fn)(long double), long double (*ok)(long double)) {\n"
+    "    long double (*volatile f)(long double) = fn;\n"
+    "    long double (*volatile g)(long double) = ok;\n"
+    "    long double a, b;\n"
+    "    __asm__ volatile(\"fld1\" ::: \"st\");\n"
+    "    a = f(2.5L);\n"
+    "    b = g(2.5L);\n"
+    "    return (double)a * 100.0 + (double)b;\n"
+    "}\n"
+    "long double guest_return_ld(void) { return 1.5L + 0.25L; }\n"
+    "int guest_no_x87(void) { return 7; }\n"
+    "struct LD1 { long double d; };\n"
+    "union ULD { long double d; };\n"
+    "struct LDN { struct LD1 x; };\n"
+    "struct LDI { long double d; int i; };\n"
+    "struct LD2 { long double a; long double b; };\n"
+    "double call_ld1_stale(struct LD1 (*fn)(struct LD1)) {\n"
+    "    struct LD1 v; struct LD1 r; v.d = 2.5L; r = fn(v); return (double)r.d;\n"
+    "}\n"
+    "double call_uld_stale(union ULD (*fn)(union ULD)) {\n"
+    "    union ULD v; union ULD r; v.d = 2.5L; r = fn(v); return (double)r.d;\n"
+    "}\n"
+    "double call_ldn_stale(struct LDN (*fn)(struct LDN)) {\n"
+    "    struct LDN v; struct LDN r; v.x.d = 2.5L; r = fn(v); return (double)r.x.d;\n"
+    "}\n"
+    "int call_ldi_stale(struct LDI (*fn)(struct LDI)) {\n"
+    "    struct LDI v; struct LDI r; double top = 0.0;\n"
+    "    v.d = 2.5L; v.i = 1;\n"
+    "    __asm__ volatile(\"fld1\" ::: \"st\");\n"
+    "    r = fn(v); (void)r;\n"
+    "    __asm__ volatile(\"fstpl %0\" : \"=m\"(top));\n"
+    "    return top == 1.0 ? 42 : 0;\n"
+    "}\n"
+    "int call_ld2_stale(struct LD2 (*fn)(struct LD2)) {\n"
+    "    struct LD2 v; struct LD2 r; double top = 0.0;\n"
+    "    v.a = 2.5L; v.b = 1.5L;\n"
+    "    __asm__ volatile(\"fld1\" ::: \"st\");\n"
+    "    r = fn(v); (void)r;\n"
+    "    __asm__ volatile(\"fstpl %0\" : \"=m\"(top));\n"
+    "    return top == 1.0 ? 42 : 0;\n"
     "}\n";
+
+static char g_bridge_tmpdir[PATH_MAX];
+static char g_bridge_src_path[PATH_MAX];
+static char g_bridge_so_path[PATH_MAX];
+static int g_bridge_cleanup_registered = 0;
+
+static void bridge_cleanup_temp(void)
+{
+    if (g_bridge_src_path[0] != '\0') {
+        unlink(g_bridge_src_path);
+        g_bridge_src_path[0] = '\0';
+    }
+    if (g_bridge_so_path[0] != '\0') {
+        unlink(g_bridge_so_path);
+        g_bridge_so_path[0] = '\0';
+    }
+    if (g_bridge_tmpdir[0] != '\0') {
+        rmdir(g_bridge_tmpdir);
+        g_bridge_tmpdir[0] = '\0';
+    }
+}
+
+static void bridge_cleanup_signal(int sig)
+{
+    bridge_cleanup_temp();
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void bridge_register_cleanup(void)
+{
+    if (g_bridge_cleanup_registered)
+        return;
+    atexit(bridge_cleanup_temp);
+    signal(SIGINT, bridge_cleanup_signal);
+    signal(SIGTERM, bridge_cleanup_signal);
+    signal(SIGABRT, bridge_cleanup_signal);
+    signal(SIGSEGV, bridge_cleanup_signal);
+    signal(SIGBUS, bridge_cleanup_signal);
+    signal(SIGFPE, bridge_cleanup_signal);
+    g_bridge_cleanup_registered = 1;
+}
 
 static int build_engine_guest(char *src_path, size_t src_cap, char *so_path,
                               size_t so_cap)
 {
     FILE *fp;
     char cmd[PATH_MAX * 4];
+    const char *base;
+    char tmpl[PATH_MAX];
     if (system("command -v zig >/dev/null 2>&1") != 0) {
         printf("[SKIP] bridge.engine: zig not found; guest fixture not built\n");
         return 0;
     }
-    snprintf(src_path, src_cap, "/tmp/weft_bridge_guest_%ld.c", (long)getpid());
-    snprintf(so_path, so_cap, "/tmp/weft_bridge_guest_%ld.so", (long)getpid());
+    if (g_bridge_tmpdir[0] == '\0') {
+        base = getenv("TMPDIR");
+        if (base == NULL || base[0] == '\0')
+            base = "/tmp";
+        if (snprintf(tmpl, sizeof(tmpl), "%s/weft-bridge-XXXXXX", base) >=
+                (int)sizeof(tmpl) ||
+            mkdtemp(tmpl) == NULL) {
+            fprintf(stderr, "FAIL bridge.engine: mkdtemp under TMPDIR failed: %s\n",
+                    strerror(errno));
+            return -1;
+        }
+        snprintf(g_bridge_tmpdir, sizeof(g_bridge_tmpdir), "%s", tmpl);
+        snprintf(g_bridge_src_path, sizeof(g_bridge_src_path), "%s/guest.c",
+                 g_bridge_tmpdir);
+        snprintf(g_bridge_so_path, sizeof(g_bridge_so_path), "%s/guest.so",
+                 g_bridge_tmpdir);
+        bridge_register_cleanup();
+    }
+    snprintf(src_path, src_cap, "%s", g_bridge_src_path);
+    snprintf(so_path, so_cap, "%s", g_bridge_so_path);
     fp = fopen(src_path, "w");
     if (fp == NULL) {
-        printf("[SKIP] bridge.engine: cannot create %s (%s)\n", src_path,
-               strerror(errno));
-        return 0;
+        fprintf(stderr, "FAIL bridge.engine: cannot create %s (%s)\n",
+                src_path, strerror(errno));
+        bridge_cleanup_temp();
+        return -1;
     }
     fputs(g_eng_guest_src, fp);
     fclose(fp);
@@ -1902,7 +2272,7 @@ static int build_engine_guest(char *src_path, size_t src_cap, char *so_path,
              so_path, src_path);
     if (system(cmd) != 0) {
         fprintf(stderr, "FAIL bridge.engine: zig guest compile failed\n");
-        unlink(src_path);
+        bridge_cleanup_temp();
         return -1;
     }
     return 1;
@@ -2066,6 +2436,72 @@ static int eng_call_ld_inc(const test_engine_api *api, weft_engine *e,
     return WEFT_OK;
 }
 
+static int eng_call_ld_stale(const test_engine_api *api, weft_engine *e,
+                             void *fn, void *host_fn, double *out)
+{
+    return eng_call_ld_inc(api, e, fn, host_fn, out);
+}
+
+static int eng_call_ld_stale_then_live(const test_engine_api *api,
+                                       weft_engine *e, void *fn,
+                                       void *stale_host, void *live_host,
+                                       double *out)
+{
+    weft_guest_regs r;
+    memset(&r, 0, sizeof(r));
+    r.rdi = (uint64_t)(uintptr_t)stale_host;
+    r.rsi = (uint64_t)(uintptr_t)live_host;
+    r.rflags = 0x202;
+    int rc = api->call(e, fn, &r);
+    if (rc != WEFT_OK)
+        return rc;
+    *out = bits_f64(r.xmm[0][0]);
+    return WEFT_OK;
+}
+
+static int eng_call_direct_x87(const test_engine_api *api, weft_engine *e,
+                               void *fn, unsigned char x87[16], int *rax_out)
+{
+    weft_guest_regs r;
+    memset(&r, 0, sizeof(r));
+    r.x87_ret = x87;
+    r.rflags = 0x202;
+    int rc = api->call(e, fn, &r);
+    if (rax_out != NULL)
+        *rax_out = (int)r.rax;
+    return rc;
+}
+
+static int eng_call_ptr_d(const test_engine_api *api, weft_engine *e,
+                          void *fn, void *ptr, double *out)
+{
+    weft_guest_regs r;
+    memset(&r, 0, sizeof(r));
+    r.rdi = (uint64_t)(uintptr_t)ptr;
+    r.rflags = 0x202;
+    int rc = api->call(e, fn, &r);
+    if (rc != WEFT_OK)
+        return rc;
+    *out = bits_f64(r.xmm[0][0]);
+    return WEFT_OK;
+}
+
+static int eng_call_ptr_i(const test_engine_api *api, weft_engine *e,
+                          void *fn, void *ptr, int *out)
+{
+    weft_guest_regs r;
+    memset(&r, 0, sizeof(r));
+    r.rdi = (uint64_t)(uintptr_t)ptr;
+    r.rflags = 0x202;
+    int rc = api->call(e, fn, &r);
+    if (rc != WEFT_OK)
+        return rc;
+    *out = (int)r.rax;
+    return WEFT_OK;
+}
+
+
+
 typedef struct eng_mt_arg {
     const test_engine_api *api;
     weft_engine *e;
@@ -2099,11 +2535,24 @@ static int run_engine_integration_mode(const test_engine_api *api,
     void *call_scale = NULL, *call_combine = NULL, *call_dscale = NULL;
     void *call_dcombine = NULL, *call_pair = NULL, *call_pair_swap = NULL;
     void *call_mix = NULL, *call_va = NULL, *call_ld_inc = NULL;
+    void *call_ld_stale = NULL;
+    void *call_ld_stale_live = NULL;
     void *guest_add = NULL;
+    void *guest_return_ld = NULL;
+    void *guest_no_x87 = NULL;
+    void *call_ld1_stale = NULL;
+    void *call_uld_stale = NULL;
+    void *call_ldn_stale = NULL;
+    void *call_ldi_stale = NULL;
+    void *call_ld2_stale = NULL;
+    void *guest_corrupt_bases = NULL;
+    void *call_outer_bases = NULL;
     int rc, ival = 0;
     double dval = 0.0;
 
     memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = sizeof(cfg);
+    cfg.abi_version = WEFT_ABI_VERSION;
     cfg.dynarec = dynarec;
     cfg.exit_policy = WEFT_EXIT_LINUX;
     rc = api->init(&cfg, &e);
@@ -2127,23 +2576,55 @@ static int run_engine_integration_mode(const test_engine_api *api,
     call_mix = api->dlsym(e, h, "call_host_mix");
     call_va = api->dlsym(e, h, "call_host_va");
     call_ld_inc = api->dlsym(e, h, "call_host_ld_inc");
+    call_ld_stale = api->dlsym(e, h, "call_host_ld_stale");
+    call_ld_stale_live = api->dlsym(e, h, "call_host_ld_stale_then_live");
+    guest_return_ld = api->dlsym(e, h, "guest_return_ld");
+    guest_no_x87 = api->dlsym(e, h, "guest_no_x87");
+    call_ld1_stale = api->dlsym(e, h, "call_ld1_stale");
+    call_uld_stale = api->dlsym(e, h, "call_uld_stale");
+    call_ldn_stale = api->dlsym(e, h, "call_ldn_stale");
+    call_ldi_stale = api->dlsym(e, h, "call_ldi_stale");
+    call_ld2_stale = api->dlsym(e, h, "call_ld2_stale");
+    guest_corrupt_bases = api->dlsym(e, h, "guest_reenter_corrupt_bases");
+    call_outer_bases = api->dlsym(e, h, "guest_reenter_outer_bases");
     guest_add = api->dlsym(e, h, "add");
     CHECK(call_scale && call_combine && call_dscale && call_dcombine &&
               call_pair && call_pair_swap && call_mix && call_va &&
-              call_ld_inc && guest_add);
+              call_ld_inc && call_ld_stale && call_ld_stale_live &&
+              guest_return_ld && guest_no_x87 && call_ld1_stale &&
+              call_uld_stale && call_ldn_stale && call_ldi_stale &&
+              call_ld2_stale && guest_corrupt_bases && call_outer_bases &&
+              guest_add);
     if (!call_scale || !call_combine || !call_dscale || !call_dcombine ||
         !call_pair || !call_pair_swap || !call_mix || !call_va ||
-        !call_ld_inc || !guest_add) {
+        !call_ld_inc || !call_ld_stale || !call_ld_stale_live ||
+        !guest_return_ld || !guest_no_x87 || !call_ld1_stale ||
+        !call_uld_stale || !call_ldn_stale || !call_ldi_stale ||
+        !call_ld2_stale || !guest_corrupt_bases || !call_outer_bases ||
+        !guest_add) {
         api->dlclose(e, h);
         api->cleanup(e);
         return 0;
     }
 
-    /* ---- A. scalar fallback without dispatcher ---- */
+    /* ---- A. no dispatcher: explicit safe scalar whitelist only ---- */
     {
+        /* Task 3.5: the old NBL->box64 primitive wrapper lookup fallback is
+         * gone. Without a dispatcher only the tiny explicit safe scalar
+         * whitelist (iFi/iFii/dFd/dFdd) is accepted; iFS/iFb/iFI and complex
+         * signatures fail without reaching io_convert/XCB wrappers. */
         void *bad = api->make_bridge(e, (const void *)&eng_host_scale,
                                      "iFH{ii}", 900);
         CHECK(bad == NULL && api->dlerror(e)[0] != '\0');
+        CHECK(api->make_bridge(e, (const void *)&eng_host_scale, "iFS", 901) ==
+                  NULL &&
+              api->dlerror(e)[0] != '\0');
+        CHECK(api->make_bridge(e, (const void *)&eng_host_scale, "iFb", 902) ==
+                  NULL &&
+              api->dlerror(e)[0] != '\0');
+        CHECK(api->make_bridge(e, (const void *)&eng_host_scale, "iFI", 903) ==
+                  NULL &&
+              api->dlerror(e)[0] != '\0');
         void *b1 = api->make_bridge(e, (const void *)&eng_host_scale, "iFi",
                                     101);
         CHECK(b1 != NULL && b1 != (void *)&eng_host_scale);
@@ -2177,6 +2658,45 @@ static int run_engine_integration_mode(const test_engine_api *api,
     rc = eng_call_d_pdd(api, e, call_dcombine, (void *)&eng_host_dcombine, 4.0,
                         3.0, &dval);
     CHECK(rc == WEFT_OK && dval == 10.5);
+
+    /* Task 4.8: engine exports x87 result directly into regs.x87_ret with
+     * zeroed padding; empty x87 stack and early entry==NULL failure clear all
+     * 16 bytes. */
+    {
+        unsigned char x87[16];
+        unsigned char bin[16];
+        unsigned char expect[16];
+        long double want = 1.75L;
+        int i;
+        memset(x87, 0xA5, sizeof(x87));
+        rc = eng_call_direct_x87(api, e, guest_return_ld, x87, &ival);
+        CHECK(rc == WEFT_OK);
+        memcpy(bin, &want, sizeof(bin));
+        memset(expect, 0, sizeof(expect));
+        CHECK(weft_long_double_binary128_to_x87(bin, expect, NULL, 0) ==
+              WEFT_OK);
+        CHECK(memcmp(x87, expect, 10) == 0);
+        for (i = 10; i < 16; ++i)
+            CHECK(x87[i] == 0);
+
+        memset(x87, 0xA5, sizeof(x87));
+        rc = eng_call_direct_x87(api, e, guest_no_x87, x87, &ival);
+        CHECK(rc == WEFT_OK && ival == 7);
+        for (i = 0; i < 16; ++i)
+            CHECK(x87[i] == 0);
+
+        {
+            weft_guest_regs badr;
+            memset(&badr, 0, sizeof(badr));
+            memset(x87, 0xA5, sizeof(x87));
+            badr.x87_ret = x87;
+            badr.rflags = 0x202;
+            rc = api->call(e, NULL, &badr);
+            CHECK(rc == WEFT_ERR_INVALID);
+            for (i = 0; i < 16; ++i)
+                CHECK(x87[i] == 0);
+        }
+    }
 
     /* reentrant host -> guest -> host via fallback wrapper */
     g_eng_global = e;
@@ -2223,6 +2743,58 @@ static int run_engine_integration_mode(const test_engine_api *api,
         CHECK_RC(weft_registry_create(&reg), WEFT_OK);
         dctx.reg = reg;
         CHECK_RC(api->set_dispatcher(e, eng_test_dispatch, &dctx), WEFT_OK);
+
+        /* Task 4.8: x87 aggregate return classification and failure zeroing.
+         * D/H{D}/U{D}/H{H{D}} are x87-class and must push zero ST0; H{Di} and
+         * H{DD} are MEMORY/sret aggregates and must not touch ST0. */
+        {
+            void *b1 = api->make_bridge(e, (const void *)&eng_dummy_ld1,
+                                        "H{D}FH{D}", 211);
+            void *bu = api->make_bridge(e, (const void *)&eng_dummy_uld,
+                                        "U{D}FU{D}", 212);
+            void *bn = api->make_bridge(e, (const void *)&eng_dummy_ldn,
+                                        "H{H{D}}FH{H{D}}", 213);
+            void *bi = api->make_bridge(e, (const void *)&eng_dummy_ldi,
+                                        "H{Di}FH{Di}", 214);
+            void *b2 = api->make_bridge(e, (const void *)&eng_dummy_ld2,
+                                        "H{DD}FH{DD}", 215);
+            CHECK(b1 && bu && bn && bi && b2);
+            CHECK_RC(api->invalidate_bridge(e, (const void *)&eng_dummy_ld1,
+                                            "H{D}FH{D}"),
+                     WEFT_OK);
+            CHECK_RC(api->invalidate_bridge(e, (const void *)&eng_dummy_uld,
+                                            "U{D}FU{D}"),
+                     WEFT_OK);
+            CHECK_RC(api->invalidate_bridge(e, (const void *)&eng_dummy_ldn,
+                                            "H{H{D}}FH{H{D}}"),
+                     WEFT_OK);
+            CHECK_RC(api->invalidate_bridge(e, (const void *)&eng_dummy_ldi,
+                                            "H{Di}FH{Di}"),
+                     WEFT_OK);
+            CHECK_RC(api->invalidate_bridge(e, (const void *)&eng_dummy_ld2,
+                                            "H{DD}FH{DD}"),
+                     WEFT_OK);
+            dval = -1.0;
+            rc = eng_call_ptr_d(api, e, call_ld1_stale,
+                                (void *)&eng_dummy_ld1, &dval);
+            CHECK(rc == WEFT_OK && fabs(dval) <= 1e-9);
+            dval = -1.0;
+            rc = eng_call_ptr_d(api, e, call_uld_stale,
+                                (void *)&eng_dummy_uld, &dval);
+            CHECK(rc == WEFT_OK && fabs(dval) <= 1e-9);
+            dval = -1.0;
+            rc = eng_call_ptr_d(api, e, call_ldn_stale,
+                                (void *)&eng_dummy_ldn, &dval);
+            CHECK(rc == WEFT_OK && fabs(dval) <= 1e-9);
+            ival = 0;
+            rc = eng_call_ptr_i(api, e, call_ldi_stale,
+                                (void *)&eng_dummy_ldi, &ival);
+            CHECK(rc == WEFT_OK && ival == 42);
+            ival = 0;
+            rc = eng_call_ptr_i(api, e, call_ld2_stale,
+                                (void *)&eng_dummy_ld2, &ival);
+            CHECK(rc == WEFT_OK && ival == 42);
+        }
 
         br_pair = api->make_bridge(e, (const void *)&eng_host_pair,
                                    "iFH{ii}", 201);
@@ -2287,6 +2859,8 @@ static int run_engine_integration_mode(const test_engine_api *api,
         CHECK_RC(weft_registry_find_by_name(reg, "eng_va", WEFT_REG_KIND_FUNC,
                                             &ent),
                  WEFT_OK);
+        weft_registry_entry_release(ent);
+        ent = NULL;
         CHECK_RC(weft_registry_set_bridge(reg, (const void *)&eng_host_va,
                                           "eng_va", br_va, 205),
                  WEFT_OK);
@@ -2299,16 +2873,58 @@ static int run_engine_integration_mode(const test_engine_api *api,
         {
             void *br_ld = api->make_bridge(e, (const void *)&eng_host_ld_inc,
                                            "DFD", 206);
+            void *br_ld2 = api->make_bridge(e, (const void *)&eng_host_ld_inc2,
+                                            "DFD", 207);
             int ld_before = g_eng_ld_calls;
-            CHECK(br_ld != NULL);
+            int ld2_before = g_eng_ld2_calls;
+            CHECK(br_ld != NULL && br_ld2 != NULL);
             CHECK_RC(weft_hostfunc_register_bridge(
                          reg, (const void *)&eng_host_ld_inc, "eng_ld", "DFD",
                          br_ld, 206, &ent),
+                     WEFT_OK);
+            CHECK_RC(weft_hostfunc_register_bridge(
+                         reg, (const void *)&eng_host_ld_inc2, "eng_ld2", "DFD",
+                         br_ld2, 207, &ent),
                      WEFT_OK);
             rc = eng_call_ld_inc(api, e, call_ld_inc,
                                  (void *)&eng_host_ld_inc, &dval);
             CHECK(rc == WEFT_OK && dval == 5.5 &&
                   g_eng_ld_calls == ld_before + 1);
+
+            /* Task 3.2 red contract (LIF-19): a tombstoned/failed x87 ('D')
+             * callback zero-return path must clear the guest x87 return
+             * state. Pre-3.5 zero_return only clears rax/rdx/xmm, so the
+             * guest's preloaded st(0)=1.0 survives. */
+            CHECK_RC(api->invalidate_bridge(e, (const void *)&eng_host_ld_inc,
+                                            "DFD"),
+                     WEFT_OK);
+            dval = -1.0;
+            rc = eng_call_ld_stale(api, e, call_ld_stale,
+                                   (void *)&eng_host_ld_inc, &dval);
+            CHECK(rc == WEFT_OK);
+            if (rc == WEFT_OK && fabs(dval) > 1e-9)
+                fprintf(stderr,
+                        "RED 3.2 LIF-19: stale x87 callback returned %g "
+                        "(expected 0; zero_return does not clear x87)\n",
+                        dval);
+            CHECK(fabs(dval) <= 1e-9);
+            CHECK(g_eng_ld_calls == ld_before + 1);
+
+            /* Task 4.7 regression: after the failed/tombstoned D callback
+             * pushed its zero result and the guest popped it, a subsequent
+             * live D callback must return normally on the same x87 stack. */
+            dval = -1.0;
+            rc = eng_call_ld_stale_then_live(
+                api, e, call_ld_stale_live, (void *)&eng_host_ld_inc,
+                (void *)&eng_host_ld_inc2, &dval);
+            CHECK(rc == WEFT_OK);
+            if (rc == WEFT_OK && fabs(dval - 5.5) > 1e-9)
+                fprintf(stderr,
+                        "RED 4.7 x87 stack: stale D callback followed by live "
+                        "D callback returned %g, expected 5.5\n",
+                        dval);
+            CHECK(fabs(dval - 5.5) <= 1e-9);
+            CHECK(g_eng_ld2_calls == ld2_before + 1);
         }
 
         /* registry tombstone: old pointer must fail safely, host not called */
@@ -2351,8 +2967,85 @@ static int run_engine_integration_mode(const test_engine_api *api,
                   NULL &&
               api->dlerror(e)[0] != '\0');
 
-        /* fallback path still honours tombstone after dispatcher is cleared */
+        /* Task 4.9 red probe: nested guest->host->guest FS/GS base save and
+         * restore across weft_engine_call. Run in a forked child with alarm
+         * timeout so a segment-state bug during 4.10 development cannot kill
+         * the whole test process. */
+        {
+            void *br_tls = api->make_bridge(
+                e, (const void *)&eng_host_reenter_corrupt_bases, "iFv", 310);
+            int fds[2];
+            pid_t pid;
+            reentrant_probe_result probe;
+            ssize_t rd;
+            int status = 0;
+            CHECK(br_tls != NULL);
+            CHECK_RC(weft_hostfunc_register_bridge(
+                         reg,
+                         (const void *)&eng_host_reenter_corrupt_bases,
+                         "eng_tls_reenter", "iFv", br_tls, 310, &ent),
+                     WEFT_OK);
+            g_eng_guest_corrupt_bases = guest_corrupt_bases;
+            memset(&probe, 0, sizeof(probe));
+            probe.rc = WEFT_ERR_INVALID;
+            probe.ival = -1;
+            if (pipe(fds) != 0) {
+                CHECK(0);
+            } else {
+                pid = fork();
+                CHECK(pid >= 0);
+                if (pid == 0) {
+                    ssize_t wr;
+                    close(fds[0]);
+                    alarm(10);
+                    probe.ival = -1;
+                    probe.rc = eng_call_ptr_i(
+                        api, e, call_outer_bases,
+                        (void *)&eng_host_reenter_corrupt_bases, &probe.ival);
+                    wr = write(fds[1], &probe, sizeof(probe));
+                    (void)wr;
+                    close(fds[1]);
+                    _exit(0);
+                }
+                close(fds[1]);
+                rd = read(fds[0], &probe, sizeof(probe));
+                close(fds[0]);
+                while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+                    ;
+                if (WIFSIGNALED(status)) {
+                    fprintf(stderr,
+                            "RED 4.9 reentrant: FS/GS segment probe child "
+                            "killed by signal %d\n",
+                            WTERMSIG(status));
+                    CHECK(0);
+                } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
+                           rd != (ssize_t)sizeof(probe)) {
+                    fprintf(stderr,
+                            "FAIL 4.9 reentrant probe child exit=0x%x rd=%zd\n",
+                            status, (long)rd);
+                    CHECK(0);
+                } else {
+                    rc = probe.rc;
+                    ival = probe.ival;
+                    CHECK(rc == WEFT_OK);
+                    if (rc == WEFT_OK && ival != 0)
+                        fprintf(stderr,
+                                "RED 4.9 reentrant: inner guest FS/GS "
+                                "base/segment modification leaked to outer "
+                                "call (outer rc=%d)\n",
+                                ival);
+                    CHECK(rc == WEFT_OK && ival == 0);
+                }
+            }
+            g_eng_guest_corrupt_bases = NULL;
+        }
+
+        /* Clearing the dispatcher blocks new bridge creation and stale bridge
+         * calls still fail safely via the tombstone path. */
         CHECK_RC(api->set_dispatcher(e, NULL, NULL), WEFT_OK);
+        CHECK(api->make_bridge(e, (const void *)&eng_host_cleanup_block,
+                               "iFS", 302) == NULL &&
+              api->dlerror(e)[0] != '\0');
         CHECK_RC(api->invalidate_bridge(e, (const void *)&eng_host_scale2,
                                         "iFi"),
                  WEFT_OK);
@@ -2373,17 +3066,208 @@ static int run_engine_integration_mode(const test_engine_api *api,
     return 0;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Task 3.2 LIF-14 red probe: engine cleanup releases callback entries while */
+/* a bridge invocation / old bridge pointer is still reachable.              */
+/* ------------------------------------------------------------------------- */
+
+typedef struct cleanup_call_arg {
+    const test_engine_api *api;
+    weft_engine *e;
+    void *guest_fn;
+    int rc;
+    int value;
+} cleanup_call_arg;
+
+static void *cleanup_guest_call_thread(void *opaque)
+{
+    cleanup_call_arg *a = (cleanup_call_arg *)opaque;
+
+    a->rc = eng_call_i_pi(a->api, a->e, a->guest_fn,
+                          (void *)&eng_host_cleanup_block, 5, &a->value);
+    return NULL;
+}
+
+typedef struct cleanup_engine_arg {
+    const test_engine_api *api;
+    weft_engine *e;
+    atomic_int done;
+} cleanup_engine_arg;
+
+static void *cleanup_engine_thread(void *opaque)
+{
+    cleanup_engine_arg *a = (cleanup_engine_arg *)opaque;
+
+    a->api->cleanup(a->e);
+    atomic_store_explicit(&a->done, 1, memory_order_release);
+    return NULL;
+}
+
+static int engine_cleanup_inflight_child(const test_engine_api *api,
+                                         const char *guest_so)
+{
+    weft_engine_config cfg;
+    weft_engine *e = NULL;
+    void *h = NULL;
+    void *call_scale = NULL;
+    cleanup_call_arg ca;
+    cleanup_engine_arg ea;
+    pthread_t call_th, cleanup_th;
+    uint64_t deadline;
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = sizeof(cfg);
+    cfg.abi_version = WEFT_ABI_VERSION;
+    cfg.dynarec = 0;
+    cfg.exit_policy = WEFT_EXIT_LINUX;
+    atomic_store(&g_cleanup_host_entered, 0);
+    atomic_store(&g_cleanup_host_release, 0);
+    if (api->init(&cfg, &e) != WEFT_OK || e == NULL)
+        return 1;
+    h = api->dlopen(e, guest_so, RTLD_NOW);
+    if (h == NULL) {
+        api->cleanup(e);
+        return 2;
+    }
+    call_scale = api->dlsym(e, h, "call_host_scale");
+    if (call_scale == NULL || api->make_bridge(
+                                  e, (const void *)&eng_host_cleanup_block,
+                                  "iFi", 991) == NULL) {
+        api->dlclose(e, h);
+        api->cleanup(e);
+        return 3;
+    }
+    ca.api = api;
+    ca.e = e;
+    ca.guest_fn = call_scale;
+    ca.rc = -999;
+    ca.value = 0;
+    if (pthread_create(&call_th, NULL, cleanup_guest_call_thread, &ca) != 0) {
+        api->dlclose(e, h);
+        api->cleanup(e);
+        return 4;
+    }
+    deadline = callback_mono_ms() + 3000;
+    while (!atomic_load_explicit(&g_cleanup_host_entered,
+                                 memory_order_acquire)) {
+        if (callback_mono_ms() >= deadline) {
+            atomic_store(&g_cleanup_host_release, 1);
+            pthread_join(call_th, NULL);
+            api->dlclose(e, h);
+            api->cleanup(e);
+            return 5;
+        }
+        usleep(1000);
+    }
+
+    /* Run engine cleanup while the host callback (and therefore the callback
+     * bridge entry record) is still in flight. Cleanup must not free the
+     * bridge record/context out from under the active call; release the host
+     * after a bounded wait if cleanup legitimately blocks waiting for it. */
+    ea.api = api;
+    ea.e = e;
+    atomic_store(&ea.done, 0);
+    if (pthread_create(&cleanup_th, NULL, cleanup_engine_thread, &ea) != 0) {
+        atomic_store(&g_cleanup_host_release, 1);
+        pthread_join(call_th, NULL);
+        api->dlclose(e, h);
+        api->cleanup(e);
+        return 6;
+    }
+    deadline = callback_mono_ms() + 300;
+    while (!atomic_load_explicit(&ea.done, memory_order_acquire) &&
+           callback_mono_ms() < deadline)
+        usleep(1000);
+    atomic_store_explicit(&g_cleanup_host_release, 1,
+                          memory_order_release);
+    pthread_join(call_th, NULL);
+    pthread_join(cleanup_th, NULL);
+    return 0;
+}
+
+static int run_engine_cleanup_probe_fork(const test_engine_api *api,
+                                         const char *guest_so)
+{
+    pid_t pid = fork();
+    int status = 0;
+    uint64_t deadline;
+    int timed_out = 0;
+
+    if (pid < 0) {
+        fprintf(stderr, "FAIL bridge.engine LIF-14: fork failed\n");
+        return 0;
+    }
+    if (pid == 0) {
+        int rc;
+        (void)setpgid(0, 0);
+        alarm(15);
+        rc = engine_cleanup_inflight_child(api, guest_so);
+        _exit(rc);
+    }
+    (void)setpgid(pid, pid);
+    deadline = callback_mono_ms() + 10000;
+    for (;;) {
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid)
+            break;
+        if (r < 0) {
+            fprintf(stderr, "FAIL bridge.engine LIF-14: waitpid failed\n");
+            return 0;
+        }
+        if (callback_mono_ms() >= deadline) {
+            timed_out = 1;
+            (void)kill(-pid, SIGKILL);
+            (void)kill(pid, SIGKILL);
+            (void)waitpid(pid, &status, 0);
+            break;
+        }
+        usleep(1000);
+    }
+    (void)kill(-pid, SIGKILL);
+    if (timed_out) {
+        fprintf(stderr,
+                "RED 3.2 LIF-14: engine cleanup with in-flight bridge "
+                "invocation timed out (deadlock/hang)\n");
+        return 0;
+    }
+    if (WIFEXITED(status)) {
+        if (WEXITSTATUS(status) != 0) {
+            fprintf(stderr,
+                    "RED 3.2 LIF-14: engine cleanup with in-flight bridge "
+                    "failed exit=%d\n",
+                    WEXITSTATUS(status));
+            return 0;
+        }
+        return 1;
+    }
+    if (WIFSIGNALED(status)) {
+        fprintf(stderr,
+                "RED 3.2 LIF-14: engine cleanup with in-flight bridge crashed "
+                "(signal=%d)\n",
+                WTERMSIG(status));
+        return 0;
+    }
+    return 0;
+}
+
 static void test_real_engine_integration(void)
 {
-    void *lib;
+    void *lib = NULL;
     test_engine_api api;
     char src_path[PATH_MAX], so_path[PATH_MAX];
     int built;
 
+    if (test_force_no_engine()) {
+        printf("[SKIP] bridge.engine: WEFT_FORCE_NO_ENGINE is set; engine "
+               "integration not run\n");
+        g_skipped++;
+        return;
+    }
     lib = open_real_engine();
     if (lib == NULL) {
         printf("[SKIP] bridge.engine: libweft-engine.so not available (%s)\n",
                dlerror());
+        g_skipped++;
         return;
     }
     if (!load_engine_api(lib, &api)) {
@@ -2394,11 +3278,18 @@ static void test_real_engine_integration(void)
         dlclose(lib);
         return;
     }
+    if (!test_zig_available()) {
+        printf("[SKIP] bridge.engine: zig not available (set "
+               "WEFT_FORCE_NO_ZIG to force)\n");
+        g_skipped++;
+        dlclose(lib);
+        return;
+    }
     built = build_engine_guest(src_path, sizeof(src_path), so_path,
                                sizeof(so_path));
     if (built <= 0) {
         if (built == 0)
-            g_pass++; /* explicit SKIP recorded above */
+            g_skipped++; /* explicit SKIP recorded above */
         else
             g_fail++;
         dlclose(lib);
@@ -2407,14 +3298,548 @@ static void test_real_engine_integration(void)
 
     run_engine_integration_mode(&api, so_path, 0);
     run_engine_integration_mode(&api, so_path, 1);
+    CHECK(run_engine_cleanup_probe_fork(&api, so_path));
 
-    unlink(src_path);
-    unlink(so_path);
+    bridge_cleanup_temp();
     dlclose(lib);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Task 2.1 red contract (design D2): callback module engine bridge          */
+/* ------------------------------------------------------------------------- */
+
+typedef weft_ctx *(*d2cb_load_fn)(const weft_config *);
+typedef int (*d2cb_unload_fn)(weft_ctx *);
+typedef int (*d2cb_register_fn)(weft_ctx *, const void *, const char *,
+                                const char *);
+typedef const char *(*d2cb_dlerror_fn)(weft_ctx *);
+typedef int (*mock_counter_fn)(void);
+
+static int d2cb_dummy_host_a(int x)
+{
+    return x + 1;
+}
+
+static int d2cb_dummy_host_b(int x)
+{
+    return x + 2;
+}
+
+/* Task 2.3 D1 red contract: singleton context + shared callback namespace.
+ * With the old multi-ctx model two weft_load() calls return distinct handles
+ * with independent registries, so the same hostfunc name can be registered
+ * against two different entries on "different contexts". The singleton
+ * contract requires the same pointer/refcount and a name conflict. */
+static int d3_child_cross_ctx_conflict(const char *dir)
+{
+    char libpath[1200];
+    void *lh;
+    d2cb_load_fn load_fn;
+    d2cb_unload_fn unload_fn;
+    d2cb_register_fn register_fn;
+    d2cb_dlerror_fn dlerror_fn;
+    weft_ctx *w1;
+    weft_ctx *w2;
+    const void *entry_a = (const void *)(uintptr_t)&d2cb_dummy_host_a;
+    const void *entry_b = (const void *)(uintptr_t)&d2cb_dummy_host_b;
+    int rc1;
+    int rc2;
+    int bad = 0;
+
+    alarm(25);
+    snprintf(libpath, sizeof(libpath), "%s/libweft.so", dir);
+    lh = dlopen(libpath, RTLD_NOW | RTLD_LOCAL);
+    if (lh == NULL) {
+        fprintf(stderr, "callback D1 child: dlopen %s failed: %s\n",
+                libpath, dlerror());
+        return 1;
+    }
+    load_fn = (d2cb_load_fn)dlsym(lh, "weft_load");
+    unload_fn = (d2cb_unload_fn)dlsym(lh, "weft_unload");
+    register_fn = (d2cb_register_fn)dlsym(lh, "weft_register_hostfunc");
+    dlerror_fn = (d2cb_dlerror_fn)dlsym(lh, "weft_dlerror");
+    if (!load_fn || !unload_fn || !register_fn || !dlerror_fn) {
+        fprintf(stderr, "callback D1 child: missing libweft API symbols\n");
+        dlclose(lh);
+        return 2;
+    }
+    w1 = load_fn(NULL);
+    if (w1 == NULL) {
+        fprintf(stderr, "callback D1 child: first weft_load failed: %s\n",
+                dlerror_fn(NULL) ? dlerror_fn(NULL) : "(no error)");
+        dlclose(lh);
+        return 3;
+    }
+    w2 = load_fn(NULL);
+    if (w2 == NULL) {
+        fprintf(stderr, "callback D1 child: second weft_load failed: %s\n",
+                dlerror_fn(NULL) ? dlerror_fn(NULL) : "(no error)");
+        unload_fn(w1);
+        dlclose(lh);
+        return 4;
+    }
+    if (w2 != w1) {
+        fprintf(stderr,
+                "bridge_callback D1 RED: repeated weft_load returned distinct "
+                "ctx pointers (%p != %p) instead of one singleton handle\n",
+                (void *)w1, (void *)w2);
+        bad = 1;
+    }
+    rc1 = register_fn(w1, entry_a, "d1_same_name", "iFi");
+    if (rc1 != WEFT_OK) {
+        fprintf(stderr,
+                "callback D1 child: first hostfunc registration failed "
+                "(rc=%d): %s\n",
+                rc1, dlerror_fn(w1) ? dlerror_fn(w1) : "(no error)");
+        bad = 1;
+    }
+    rc2 = register_fn(w2, entry_b, "d1_same_name", "iFi");
+    if (w2 == w1) {
+        if (rc2 == WEFT_OK) {
+            fprintf(stderr,
+                    "bridge_callback D1 RED: singleton context accepted the "
+                    "same hostfunc name for a different entry (cross-ctx "
+                    "namespace/search still present)\n");
+            bad = 1;
+        }
+    } else {
+        fprintf(stderr,
+                "bridge_callback D1 RED: cross-ctx callback registration was "
+                "allowed on separate handles (second rc=%d)\n", rc2);
+        if (rc2 == WEFT_OK)
+            bad = 1;
+    }
+    (void)unload_fn(w1);
+    if (w2 != w1)
+        (void)unload_fn(w2);
+    else
+        (void)unload_fn(w2);
+    dlclose(lh);
+    return bad ? 20 : 0;
+}
+
+/*
+ * Scenario A:
+ *   1. weft_load fails without engine; after full 13-symbol mock engine is
+ *      installed, retrying weft_load succeeds (load-time retry).
+ *   2. Unlink the engine file. First hostfunc registration must reuse the full
+ *      table resolved by the unified bridge at load time and succeed; current
+ *      callback_api.c instead performs its own $ORIGIN dlopen, fails and
+ *      permanently caches g_engine_resolved=1 (red evidence).
+ *   3. Restore the file and register a second hostfunc; must succeed too.
+ */
+static int d2cb_child_callback_bridge_contract(const char *dir,
+                                               const char *engine_backup,
+                                               const char *flag_file)
+{
+    char libpath[1200];
+    char engine_dest[1200];
+    void *lh;
+    d2cb_load_fn load_fn;
+    d2cb_unload_fn unload_fn;
+    d2cb_register_fn register_fn;
+    d2cb_dlerror_fn dlerror_fn;
+    weft_ctx *w;
+    const void *entry_a = (const void *)(uintptr_t)&d2cb_dummy_host_a;
+    const void *entry_b = (const void *)(uintptr_t)&d2cb_dummy_host_b;
+    int rc;
+    const char *err;
+
+    alarm(25);
+    snprintf(libpath, sizeof(libpath), "%s/libweft.so", dir);
+    snprintf(engine_dest, sizeof(engine_dest), "%s/libweft-engine.so", dir);
+    lh = dlopen(libpath, RTLD_NOW | RTLD_LOCAL);
+    if (lh == NULL) {
+        fprintf(stderr, "callback D2 child: dlopen %s failed: %s\n", libpath,
+                dlerror());
+        return 1;
+    }
+    load_fn = (d2cb_load_fn)dlsym(lh, "weft_load");
+    unload_fn = (d2cb_unload_fn)dlsym(lh, "weft_unload");
+    register_fn = (d2cb_register_fn)dlsym(lh, "weft_register_hostfunc");
+    dlerror_fn = (d2cb_dlerror_fn)dlsym(lh, "weft_dlerror");
+    if (!load_fn || !unload_fn || !register_fn || !dlerror_fn) {
+        fprintf(stderr,
+                "callback D2 child: missing libweft API symbols\n");
+        return 2;
+    }
+
+    w = load_fn(NULL);
+    if (w != NULL) {
+        fprintf(stderr,
+                "callback D2 child: weft_load unexpectedly succeeded without "
+                "any engine library\n");
+        unload_fn(w);
+        return 3;
+    }
+    if (mock_copy_file(engine_backup, engine_dest) != 0) {
+        fprintf(stderr,
+                "callback D2 child: cannot install full mock engine\n");
+        return 4;
+    }
+    w = load_fn(NULL);
+    if (w == NULL) {
+        fprintf(stderr,
+                "bridge_callback D2 RED: weft_load did not retry after engine "
+                "library appeared: %s\n",
+                dlerror_fn(NULL) ? dlerror_fn(NULL) : "(no dlerror)");
+        return 10;
+    }
+
+    if (unlink(engine_dest) != 0) {
+        fprintf(stderr, "callback D2 child: cannot unlink engine: %s\n",
+                strerror(errno));
+        return 5;
+    }
+
+    /* Under the unified bridge the registration uses the full table already
+     * resolved at load and never reopens libweft-engine.so. The preloaded
+     * interposer fails any late per-module dlopen while the flag exists, so
+     * current callback_api.c latches its empty g_engine_resolved=1 state. */
+    if (mock_touch_file(flag_file) != 0) {
+        fprintf(stderr, "callback D2 child: cannot create dlopen flag file\n");
+        return 8;
+    }
+    rc = register_fn(w, entry_a, "d2_host_a", "iFi");
+    unlink(flag_file);
+    if (rc != WEFT_OK) {
+        err = dlerror_fn(w);
+        fprintf(stderr,
+                "callback D2 child: first registration with per-module "
+                "dlopen failure failed (rc=%d): %s\n",
+                rc, err ? err : "(no dlerror)");
+    }
+    if (mock_copy_file(engine_backup, engine_dest) != 0) {
+        fprintf(stderr, "callback D2 child: cannot restore mock engine\n");
+        return 6;
+    }
+    {
+        int rc2 = register_fn(w, entry_b, "d2_host_b", "iFi");
+        if (rc != WEFT_OK || rc2 != WEFT_OK) {
+            const char *e2 = dlerror_fn(w);
+            fprintf(stderr,
+                    "bridge_callback D2 RED: callback module did not reuse "
+                    "the full-table bridge resolved at weft_load and "
+                    "permanently cached its own resolution failure "
+                    "(first rc=%d, retry rc=%d): %s\n",
+                    rc, rc2, e2 ? e2 : "(no dlerror)");
+            unload_fn(w);
+            return 20;
+        }
+    }
+    if (unload_fn(w) != WEFT_OK) {
+        fprintf(stderr, "callback D2 child: weft_unload failed\n");
+        return 7;
+    }
+    dlclose(lh);
+    return 0;
+}
+
+/* Scenario B: partial engine missing weft_engine_call must be rejected at
+ * weft_load by the full-table bridge; its callback hooks must not be called. */
+static int d2cb_child_callback_incomplete_engine(const char *dir)
+{
+    char libpath[1200];
+    char engpath[1200];
+    void *lh;
+    void *eh;
+    d2cb_load_fn load_fn;
+    d2cb_unload_fn unload_fn;
+    d2cb_register_fn register_fn;
+    d2cb_dlerror_fn dlerror_fn;
+    mock_counter_fn resolver_calls_fn = NULL;
+    mock_counter_fn bridge_calls_fn = NULL;
+    weft_ctx *w;
+    const void *entry_a = (const void *)(uintptr_t)&d2cb_dummy_host_a;
+    int rc;
+    const char *err;
+
+    alarm(25);
+    snprintf(libpath, sizeof(libpath), "%s/libweft.so", dir);
+    snprintf(engpath, sizeof(engpath), "%s/libweft-engine.so", dir);
+    lh = dlopen(libpath, RTLD_NOW | RTLD_LOCAL);
+    if (lh == NULL) {
+        fprintf(stderr, "callback incomplete child: dlopen %s failed: %s\n",
+                libpath, dlerror());
+        return 1;
+    }
+    load_fn = (d2cb_load_fn)dlsym(lh, "weft_load");
+    unload_fn = (d2cb_unload_fn)dlsym(lh, "weft_unload");
+    register_fn = (d2cb_register_fn)dlsym(lh, "weft_register_hostfunc");
+    dlerror_fn = (d2cb_dlerror_fn)dlsym(lh, "weft_dlerror");
+    if (!load_fn || !unload_fn || !register_fn || !dlerror_fn) {
+        fprintf(stderr,
+                "callback incomplete child: missing libweft API symbols\n");
+        return 2;
+    }
+
+    w = load_fn(NULL);
+    if (w != NULL) {
+        rc = register_fn(w, entry_a, "d2_incomplete_host", "iFi");
+        fprintf(stderr,
+                "bridge_callback D2 RED: incomplete mock engine missing "
+                "weft_engine_call was accepted through a partial symbol table "
+                "(weft_load=%p register rc=%d)\n", w, rc);
+        unload_fn(w);
+        return 30;
+    }
+    err = dlerror_fn(NULL);
+    if (err == NULL || err[0] == '\0') {
+        fprintf(stderr,
+                "callback incomplete child: load failure had no diagnostic\n");
+        return 31;
+    }
+    eh = dlopen(engpath, RTLD_NOW | RTLD_LOCAL);
+    if (eh != NULL) {
+        resolver_calls_fn =
+            (mock_counter_fn)dlsym(eh, "mock_engine_set_resolver_calls");
+        bridge_calls_fn =
+            (mock_counter_fn)dlsym(eh, "mock_engine_make_bridge_calls");
+        if ((resolver_calls_fn != NULL && resolver_calls_fn() != 0) ||
+            (bridge_calls_fn != NULL && bridge_calls_fn() != 0)) {
+            fprintf(stderr,
+                    "bridge_callback D2 RED: callback hooks were invoked for "
+                    "an incomplete engine (resolver=%d bridge=%d)\n",
+                    resolver_calls_fn ? resolver_calls_fn() : -1,
+                    bridge_calls_fn ? bridge_calls_fn() : -1);
+            return 32;
+        }
+        dlclose(eh);
+    }
+    dlclose(lh);
+    return 0;
+}
+
+static int d2cb_run_child_mode(void)
+{
+    const char *mode = getenv("WEFT_D2_MODE");
+    const char *dir = getenv("WEFT_D2_DIR");
+    const char *backup = getenv("WEFT_D2_ENGINE_BACKUP");
+    const char *flag = getenv("WEFT_D2_FAIL_ENGINE_FLAG");
+
+    if (mode == NULL || dir == NULL)
+        return 126;
+    if (strcmp(mode, "callback_bridge") == 0)
+        return d2cb_child_callback_bridge_contract(dir, backup, flag);
+    if (strcmp(mode, "callback_incomplete") == 0)
+        return d2cb_child_callback_incomplete_engine(dir);
+    if (strcmp(mode, "cross_ctx") == 0)
+        return d3_child_cross_ctx_conflict(dir);
+    return 127;
+}
+
+static void test_d2_engine_bridge_retry_contract(void)
+{
+    char tmpdir[512];
+    char cache_dir[1200];
+    char incomplete_dir[1200];
+    char libweft_src[1024];
+    char engine_src[1200];
+    char preload_src[1200];
+    char engine_backup[1200];
+    char incomplete_so[1200];
+    char preload_so[1200];
+    char flag_file[1200];
+    char dest[1200];
+    const char *root = mock_repo_root();
+    int status;
+
+    if (!mock_make_tmpdir("weft_cb_d2", tmpdir, sizeof(tmpdir))) {
+        fprintf(stderr,
+                "bridge_callback D2 setup: cannot create temp dir under "
+                "TMPDIR=%s\n",
+                getenv("TMPDIR") ? getenv("TMPDIR") : "(unset)");
+        CHECK(0);
+        return;
+    }
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", tmpdir);
+    snprintf(incomplete_dir, sizeof(incomplete_dir), "%s/incomplete", tmpdir);
+    if (mkdir(cache_dir, 0700) != 0 || mkdir(incomplete_dir, 0700) != 0) {
+        fprintf(stderr,
+                "bridge_callback D2 setup: mkdir failed under TMPDIR=%s: %s\n",
+                getenv("TMPDIR") ? getenv("TMPDIR") : "(unset)",
+                strerror(errno));
+        CHECK(0);
+        mock_remove_tree(tmpdir);
+        return;
+    }
+    if (!mock_find_build_file("libweft.so", libweft_src,
+                              sizeof(libweft_src))) {
+        fprintf(stderr, "bridge_callback D2 setup: libweft.so not found\n");
+        CHECK(0);
+        mock_remove_tree(tmpdir);
+        return;
+    }
+    snprintf(engine_src, sizeof(engine_src),
+             "%s/tests/fixtures/mock_engine/mock_engine.c", root);
+    snprintf(preload_src, sizeof(preload_src),
+             "%s/tests/fixtures/mock_engine/mock_dlopen_preload.c", root);
+    snprintf(engine_backup, sizeof(engine_backup), "%s/full_engine.so", tmpdir);
+    snprintf(incomplete_so, sizeof(incomplete_so), "%s/incomplete_engine.so",
+             tmpdir);
+    snprintf(preload_so, sizeof(preload_so), "%s/mock_dlopen_preload.so",
+             tmpdir);
+    snprintf(flag_file, sizeof(flag_file), "%s/fail_engine_dlopen.flag",
+             tmpdir);
+    if (mock_compile_shared(engine_src, engine_backup, "") != 0 ||
+        mock_compile_shared(engine_src, incomplete_so, "-DMOCK_OMIT_CALL") !=
+            0 ||
+        mock_compile_shared(preload_src, preload_so, "") != 0) {
+        fprintf(stderr,
+                "bridge_callback D2 setup: failed to compile mock fixtures\n");
+        CHECK(0);
+        mock_remove_tree(tmpdir);
+        return;
+    }
+    snprintf(dest, sizeof(dest), "%s/libweft.so", cache_dir);
+    if (mock_copy_file(libweft_src, dest) != 0) {
+        CHECK(0);
+        mock_remove_tree(tmpdir);
+        return;
+    }
+    snprintf(dest, sizeof(dest), "%s/libweft.so", incomplete_dir);
+    if (mock_copy_file(libweft_src, dest) != 0) {
+        CHECK(0);
+        mock_remove_tree(tmpdir);
+        return;
+    }
+    snprintf(dest, sizeof(dest), "%s/libweft-engine.so", incomplete_dir);
+    if (mock_copy_file(incomplete_so, dest) != 0) {
+        CHECK(0);
+        mock_remove_tree(tmpdir);
+        return;
+    }
+
+    fflush(NULL);
+    status = mock_run_self_mode("callback_bridge", cache_dir, engine_backup,
+                                flag_file, preload_so, 30000);
+    if (status == -2)
+        fprintf(stderr, "D2 callback bridge: child timed out\n");
+    else if (status >= 0 && WIFSIGNALED(status))
+        fprintf(stderr, "D2 callback bridge: child died by signal %d\n",
+                WTERMSIG(status));
+    CHECK(mock_status_ok(status));
+
+    fflush(NULL);
+    status = mock_run_self_mode("callback_incomplete", incomplete_dir, NULL,
+                                flag_file, preload_so, 30000);
+    if (status == -2)
+        fprintf(stderr, "D2 callback incomplete: child timed out\n");
+    else if (status >= 0 && WIFSIGNALED(status))
+        fprintf(stderr, "D2 callback incomplete: child died by signal %d\n",
+                WTERMSIG(status));
+    CHECK(mock_status_ok(status));
+
+    mock_remove_tree(tmpdir);
+}
+
+static void test_d1_cross_ctx_callback_isolation(void)
+{
+    char tmpdir[512];
+    char dir[1200];
+    char libweft_src[1024];
+    char engine_src[1200];
+    char engine_so[1200];
+    char dest[1200];
+    const char *root = mock_repo_root();
+    int status;
+
+    if (!mock_make_tmpdir("weft_cb_d1", tmpdir, sizeof(tmpdir))) {
+        fprintf(stderr,
+                "bridge_callback D1 setup: cannot create temp dir under "
+                "TMPDIR=%s\n",
+                getenv("TMPDIR") ? getenv("TMPDIR") : "(unset)");
+        CHECK(0);
+        return;
+    }
+    snprintf(dir, sizeof(dir), "%s/dir", tmpdir);
+    if (mkdir(dir, 0700) != 0) {
+        fprintf(stderr, "bridge_callback D1 setup: mkdir failed: %s\n",
+                strerror(errno));
+        CHECK(0);
+        mock_remove_tree(tmpdir);
+        return;
+    }
+    if (!mock_find_build_file("libweft.so", libweft_src,
+                              sizeof(libweft_src))) {
+        fprintf(stderr, "bridge_callback D1 setup: libweft.so not found\n");
+        CHECK(0);
+        mock_remove_tree(tmpdir);
+        return;
+    }
+    snprintf(engine_src, sizeof(engine_src),
+             "%s/tests/fixtures/mock_engine/mock_engine.c", root);
+    snprintf(engine_so, sizeof(engine_so), "%s/libweft-engine.so", dir);
+    if (mock_compile_shared(engine_src, engine_so, "") != 0) {
+        fprintf(stderr,
+                "bridge_callback D1 setup: failed to compile mock engine\n");
+        CHECK(0);
+        mock_remove_tree(tmpdir);
+        return;
+    }
+    snprintf(dest, sizeof(dest), "%s/libweft.so", dir);
+    if (mock_copy_file(libweft_src, dest) != 0) {
+        CHECK(0);
+        mock_remove_tree(tmpdir);
+        return;
+    }
+
+    fflush(NULL);
+    status = mock_run_self_mode("cross_ctx", dir, NULL, NULL, NULL, 30000);
+    if (status == -2)
+        fprintf(stderr, "D1 callback cross-ctx: child timed out\n");
+    else if (status >= 0 && WIFSIGNALED(status))
+        fprintf(stderr, "D1 callback cross-ctx: child died by signal %d\n",
+                WTERMSIG(status));
+    CHECK(mock_status_ok(status));
+    mock_remove_tree(tmpdir);
+}
+
+static void test_cif_cache_cleanup_on_unregister(void)
+{
+    weft_registry *reg = NULL;
+    weft_sig_parsed *p = NULL;
+    weft_stub_cif *cif = NULL;
+    weft_stub_cif_cache_stats before;
+    weft_stub_cif_cache_stats seeded;
+    weft_stub_cif_cache_stats after;
+    char err[128];
+
+    CHECK_RC(weft_registry_create(&reg), WEFT_OK);
+    if (reg == NULL)
+        return;
+    CHECK_RC(weft_hostfunc_register(reg, (const void *)&host_add3,
+                                    "cache_unreg", "iFiii", NULL),
+             WEFT_OK);
+    weft_stub_cif_cache_clear();
+    weft_stub_cif_cache_stats_get(&before);
+    CHECK(parse_ok("iFiii", &p) == WEFT_OK);
+    err[0] = '\0';
+    CHECK(weft_stub_cif_from_sig_cached(p, &cif, err, sizeof(err)) ==
+          WEFT_OK);
+    CHECK(cif != NULL);
+    weft_stub_cif_destroy(cif);
+    weft_sig_free(p);
+    weft_stub_cif_cache_stats_get(&seeded);
+    CHECK(seeded.entries == 1);
+    CHECK(seeded.live_cifs == before.live_cifs + 1);
+    CHECK_RC(weft_hostfunc_unregister(reg, (const void *)&host_add3,
+                                      "cache_unreg"),
+             WEFT_OK);
+    weft_stub_cif_cache_stats_get(&after);
+    CHECK(after.entries == 0);
+    CHECK(after.clears == seeded.clears + 1);
+    CHECK(after.live_cifs == before.live_cifs);
+    weft_registry_destroy(reg);
 }
 
 int main(void)
 {
+    if (getenv("WEFT_D2_MODE") != NULL)
+        return d2cb_run_child_mode();
+
+    test_d1_cross_ctx_callback_isolation();
+    test_d2_engine_bridge_retry_contract();
     test_scalars_pointers();
     test_register_overflow();
     test_structs_and_sret();
@@ -2425,13 +3850,17 @@ int main(void)
     test_reentrancy();
     test_multithread();
     test_lifecycle_reuse();
+    test_cif_cache_cleanup_on_unregister();
+    test_runtime_signature_tail_v_rejected_direct();
     test_real_engine_integration();
 
     if (g_fail != 0) {
-        fprintf(stderr, "bridge callback tests: %d passed, %d failed\n", g_pass,
-                g_fail);
+        fprintf(stderr,
+                "bridge callback tests: %d passed, %d failed, %d skipped\n",
+                g_pass, g_fail, g_skipped);
         return 1;
     }
-    printf("bridge callback tests: %d passed, %d failed\n", g_pass, g_fail);
-    return 0;
+    printf("bridge callback tests: %d passed, %d failed, %d skipped\n",
+           g_pass, g_fail, g_skipped);
+    return g_skipped > 0 ? WEFT_TEST_SKIP_RETURN_CODE : 0;
 }

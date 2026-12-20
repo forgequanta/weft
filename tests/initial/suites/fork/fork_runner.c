@@ -19,7 +19,9 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -28,6 +30,48 @@
 
 #include "common.h"
 #include "weft.h"
+
+/* Task 2.9: observe process-wide pthread_atfork registrations across
+ * load/unload cycles. The executable is linked with --export-dynamic so these
+ * interposed wrappers also observe calls from libweft.so/libweft-engine.so. */
+static _Atomic int g_pthread_atfork_calls;
+
+typedef int (*real_atfork_fn)(void (*)(void), void (*)(void), void (*)(void));
+typedef int (*real_register_atfork_fn)(void (*)(void), void (*)(void),
+                                       void (*)(void), void*);
+static real_atfork_fn g_real_pthread_atfork;
+static real_register_atfork_fn g_real_register_atfork;
+static pthread_once_t g_real_atfork_once = PTHREAD_ONCE_INIT;
+
+static void resolve_real_atfork(void)
+{
+    g_real_pthread_atfork =
+        (real_atfork_fn)dlsym(RTLD_NEXT, "pthread_atfork");
+    g_real_register_atfork =
+        (real_register_atfork_fn)dlsym(RTLD_NEXT, "__register_atfork");
+}
+
+int pthread_atfork(void (*prepare)(void), void (*parent)(void),
+                   void (*child)(void))
+{
+    pthread_once(&g_real_atfork_once, resolve_real_atfork);
+    atomic_fetch_add_explicit(&g_pthread_atfork_calls, 1,
+                              memory_order_relaxed);
+    if (g_real_pthread_atfork != NULL)
+        return g_real_pthread_atfork(prepare, parent, child);
+    return -1;
+}
+
+int __register_atfork(void (*prepare)(void), void (*parent)(void),
+                      void (*child)(void), void *dso_handle)
+{
+    pthread_once(&g_real_atfork_once, resolve_real_atfork);
+    atomic_fetch_add_explicit(&g_pthread_atfork_calls, 1,
+                              memory_order_relaxed);
+    if (g_real_register_atfork != NULL)
+        return g_real_register_atfork(prepare, parent, child, dso_handle);
+    return -1;
+}
 
 typedef int (*guest_ii_fn)(int, int);
 typedef int (*guest_v_fn)(void);
@@ -78,16 +122,34 @@ static int count_open_fds(void)
     return n > 0 ? n - 1 : 0;
 }
 
+static int env_case_timeout_ms(void)
+{
+    const char *env = getenv("WEFT_CASE_TIMEOUT");
+    if (env != NULL && env[0] != '\0') {
+        char *end = NULL;
+        long sec = strtol(env, &end, 10);
+        if (end != NULL && *end == '\0' && sec > 0 && sec <= 120)
+            return (int)(sec * 1000);
+    }
+    return 0;
+}
+
 /* Returns 0 if pid exited/terminated, -1 on error, -2 on timeout. */
 static int wait_with_timeout(pid_t pid, int timeout_ms, int *status)
 {
     struct timespec start, now;
 
+    int env_ms = env_case_timeout_ms();
+    if (env_ms > 0)
+        timeout_ms = env_ms;
     clock_gettime(CLOCK_MONOTONIC, &start);
     for (;;) {
         pid_t r = waitpid(pid, status, WNOHANG);
-        if (r == pid)
+        if (r == pid) {
+            if (WIFSIGNALED(*status))
+                (void)kill(-pid, SIGKILL);
             return 0;
+        }
         if (r < 0) {
             if (errno == EINTR)
                 continue;
@@ -98,9 +160,11 @@ static int wait_with_timeout(pid_t pid, int timeout_ms, int *status)
             (long long)(now.tv_sec - start.tv_sec) * 1000LL +
             (long long)(now.tv_nsec - start.tv_nsec) / 1000000LL;
         if (elapsed_ms >= timeout_ms) {
-            kill(pid, SIGKILL);
+            (void)kill(-pid, SIGKILL);
+            (void)kill(pid, SIGKILL);
             while (waitpid(pid, status, 0) < 0 && errno == EINTR)
                 ;
+            (void)kill(-pid, SIGKILL);
             return -2;
         }
         {
@@ -198,6 +262,47 @@ static int case_guest_atfork_register(void)
 
 /* Host forks after Weft initialization; child calls guest, unloads Weft and
  * exits with code 77.  Parent remains alive and keeps calling guest. */
+/* Task 2.9 red contract: repeated engine init/cleanup must not keep adding
+ * pthread_atfork entries (old contexts' child callbacks) to the process. */
+static int case_atfork_single_registration(void)
+{
+    int before, after, delta, i;
+    const char *name = "fork.atfork_single_registration";
+
+    if (g_env.ctx != NULL) {
+        if (weft_unload(g_env.ctx) != WEFT_OK) {
+            TEST_FAIL(name, "cannot release inherited parent context");
+            return CASE_FAIL;
+        }
+        g_env.ctx = NULL;
+        g_env.handle = NULL;
+    }
+    before = atomic_load_explicit(&g_pthread_atfork_calls,
+                                  memory_order_relaxed);
+    for (i = 0; i < 8; i++) {
+        weft_ctx *w = weft_load(NULL);
+        if (w == NULL) {
+            TEST_FAIL(name, "weft_load cycle %d failed", i);
+            return CASE_FAIL;
+        }
+        if (weft_unload(w) != WEFT_OK) {
+            TEST_FAIL(name, "weft_unload cycle %d failed", i);
+            return CASE_FAIL;
+        }
+    }
+    after = atomic_load_explicit(&g_pthread_atfork_calls,
+                                 memory_order_relaxed);
+    delta = after - before;
+    if (delta > 1) {
+        TEST_FAIL(name,
+                  "pthread_atfork registrations grew by %d across 8 "
+                  "load/unload cycles (expected single registration)",
+                  delta);
+        return CASE_FAIL;
+    }
+    return CASE_PASS;
+}
+
 static int case_host_fork_child_unload(void)
 {
     pid_t pid;
@@ -213,6 +318,7 @@ static int case_host_fork_child_unload(void)
     }
     if (pid == 0) {
         int v;
+        (void)setpgid(0, 0);
         alarm(15);
         v = g_env.add(1, 2);
         if (v != 3)
@@ -224,6 +330,7 @@ static int case_host_fork_child_unload(void)
             _exit(80);
         _exit(77);
     }
+    (void)setpgid(pid, pid);
 
     wr = wait_with_timeout(pid, 15000, &status);
     if (wr == -2) {
@@ -267,10 +374,12 @@ static int case_guest_exit45_parent_alive(void)
         return CASE_FAIL;
     }
     if (pid == 0) {
+        (void)setpgid(0, 0);
         alarm(15);
         g_env.exit45_direct();
         _exit(99);
     }
+    (void)setpgid(pid, pid);
 
     wr = wait_with_timeout(pid, 15000, &status);
     if (wr == -2) {
@@ -367,22 +476,23 @@ static int case_guest_clone_child_call(void)
 typedef struct {
     const char *name;
     int (*fn)(void);
-    /* vfork/clone may have platform-specific semantics; signal/unsupported
-     * results are recorded as [SKIP] instead of a false [FAIL]. */
-    int allow_signal_skip;
 } fork_case;
 
+/* Only an explicit CASE_SKIP returned by the case itself (unsupported/refused
+ * primitive) may be reported as [SKIP]. A child killed by any signal,
+ * including SIGSEGV, is always a real failure. */
 static const fork_case k_cases[] = {
-    { "fork.guest_basic", case_basic_guest, 0 },
-    { "fork.guest_fork_child_call", case_guest_fork_child_call, 0 },
-    { "fork.guest_fork_exit45", case_guest_fork_exit45, 0 },
-    { "fork.atfork_pthread", case_guest_atfork_pthread, 0 },
-    { "fork.atfork_register", case_guest_atfork_register, 0 },
-    { "fork.host_fork_child_unload", case_host_fork_child_unload, 0 },
-    { "fork.guest_exit45_parent_alive", case_guest_exit45_parent_alive, 0 },
-    { "fork.host_vfork_exit", case_host_vfork_exit, 0 },
-    { "fork.guest_vfork_child_call", case_guest_vfork_child_call, 1 },
-    { "fork.guest_clone_child_call", case_guest_clone_child_call, 1 },
+    { "fork.guest_basic", case_basic_guest },
+    { "fork.guest_fork_child_call", case_guest_fork_child_call },
+    { "fork.guest_fork_exit45", case_guest_fork_exit45 },
+    { "fork.atfork_pthread", case_guest_atfork_pthread },
+    { "fork.atfork_register", case_guest_atfork_register },
+    { "fork.atfork_single_registration", case_atfork_single_registration },
+    { "fork.host_fork_child_unload", case_host_fork_child_unload },
+    { "fork.guest_exit45_parent_alive", case_guest_exit45_parent_alive },
+    { "fork.host_vfork_exit", case_host_vfork_exit },
+    { "fork.guest_vfork_child_call", case_guest_vfork_child_call },
+    { "fork.guest_clone_child_call", case_guest_clone_child_call },
 };
 
 static int run_case_direct(const fork_case *tc)
@@ -429,6 +539,7 @@ static int run_case_isolated(const fork_case *tc)
         int baseline;
         int after;
 
+        (void)setpgid(0, 0);
         alarm(20);
         baseline = count_open_fds();
         rc = tc->fn();
@@ -443,6 +554,7 @@ static int run_case_isolated(const fork_case *tc)
             _exit(CASE_SKIP);
         _exit(rc == CASE_PASS ? 0 : 1);
     }
+    (void)setpgid(pid, pid);
 
     wr = wait_with_timeout(pid, 25000, &status);
     if (wr == -2) {
@@ -468,13 +580,6 @@ static int run_case_isolated(const fork_case *tc)
             return 1;
         }
         printf("[PASS] %s\n", tc->name);
-        fflush(stdout);
-        return 0;
-    }
-    if (tc->allow_signal_skip && WIFSIGNALED(status)) {
-        printf("[SKIP] %s: child died with signal %d (platform-specific "
-               "vfork/clone semantics)\n",
-               tc->name, WTERMSIG(status));
         fflush(stdout);
         return 0;
     }

@@ -43,7 +43,10 @@ if [ "${WEFT_COMPILE_ONLY:-0}" = "1" ]; then
 fi
 
 CC_BIN="${CC:-cc}"
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/weft-dummy.XXXXXX")"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/weft-dummy.XXXXXX")" || {
+    echo "[FAIL] dummy.setup: mktemp failed under ${TMPDIR:-/tmp}" >&2
+    exit 1
+}
 cleanup() {
     rm -rf "$TMP_DIR"
 }
@@ -66,10 +69,17 @@ fi
 # Keep build dir visible to future suites/examples; dummy itself is host-only.
 : "$BUILD_DIR"
 
-if [ "${#RUN_ARGS[@]}" -gt 0 ]; then
-    "$BIN" "${RUN_ARGS[@]}"
+DUMMY_TIMEOUT="${WEFT_DUMMY_SUITE_TIMEOUT:-60}"
+TIMEOUT_BIN="${TIMEOUT:-timeout}"
+if command -v "$TIMEOUT_BIN" >/dev/null 2>&1; then
+    "$TIMEOUT_BIN" -k 5 "$DUMMY_TIMEOUT" "$BIN" "${RUN_ARGS[@]}"
+    rc=$?
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+        echo "[FAIL] dummy.timeout: runner timed out after ${DUMMY_TIMEOUT}s"
+        exit 1
+    fi
 else
-    "$BIN"
+    "$BIN" "${RUN_ARGS[@]}"
+    rc=$?
 fi
-rc=$?
 exit "$rc"

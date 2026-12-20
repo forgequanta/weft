@@ -11,6 +11,7 @@
 #include <sched.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <time.h>
 
 /* Per-thread guest TLS storage (initial-exec / general-dynamic chosen by libc). */
 static __thread long g_tls_value = 0;
@@ -289,4 +290,293 @@ int guest_stack_depth_probe(int depth)
     if (depth < 0 || depth > 1024)
         return -1;
     return stack_depth_recurse(depth);
+}
+
+/* Task 6.5 red contract: huge guest pthread stack attributes must be rejected
+ * explicitly instead of truncating stacksize to int and creating a thread with
+ * the wrong stack. Returns 0 if pthread_create unexpectedly succeeded. */
+static void *huge_stack_worker(void *opaque)
+{
+    int *ran = (int *)opaque;
+    if (ran != NULL)
+        *ran = 1;
+    return NULL;
+}
+
+int guest_pthread_huge_stack(uint64_t stacksize)
+{
+    pthread_attr_t attr;
+    pthread_t tid;
+    int ran = 0;
+    int rc;
+
+    rc = pthread_attr_init(&attr);
+    if (rc != 0)
+        return rc;
+    rc = pthread_attr_setstacksize(&attr, (size_t)stacksize);
+    if (rc != 0) {
+        pthread_attr_destroy(&attr);
+        return rc;
+    }
+    rc = pthread_create(&tid, &attr, huge_stack_worker, &ran);
+    pthread_attr_destroy(&attr);
+    if (rc != 0)
+        return rc;
+    pthread_join(tid, NULL);
+    return ran ? 0 : 9001;
+}
+
+/* Task 6.7 review fix fixtures: guest TLS destructor on owner thread, guest
+ * pthread worker quiesce, stack attribute boundaries and failure rollback. */
+extern int __cxa_thread_atexit_impl(void (*)(void *), void *, void *);
+
+static void guest_tls_dtor_cb(void *p)
+{
+    if (p != NULL)
+        *(volatile int *)p = 0x5a5a;
+}
+
+int guest_register_tls_dtor(int *out)
+{
+    if (out != NULL)
+        *out = 0;
+    return __cxa_thread_atexit_impl(guest_tls_dtor_cb, out, NULL);
+}
+
+static void guest_worker_tls_dtor_cb(void *p)
+{
+    if (p != NULL)
+        *(volatile int *)p = 0x6b6b;
+}
+
+struct guest_dtor_worker_arg {
+    int *out;
+    int iters;
+};
+
+static struct guest_dtor_worker_arg g_dtor_args[4];
+
+static void *guest_dtor_worker_main(void *opaque)
+{
+    struct guest_dtor_worker_arg *a =
+        (struct guest_dtor_worker_arg *)opaque;
+    int i;
+
+    for (i = 0; i < a->iters; i++)
+        sched_yield();
+    (void)__cxa_thread_atexit_impl(guest_worker_tls_dtor_cb, a->out, NULL);
+    for (i = 0; i < a->iters; i++)
+        sched_yield();
+    return NULL;
+}
+
+int guest_spawn_detached_dtors(int *out0, int *out1, int *out2, int iters)
+{
+    pthread_attr_t attr;
+    pthread_t tid;
+    int rc;
+    int *outs[3];
+    int i;
+
+    if (out0 != NULL)
+        *out0 = -1;
+    if (out1 != NULL)
+        *out1 = -1;
+    if (out2 != NULL)
+        *out2 = -1;
+    outs[0] = out0;
+    outs[1] = out1;
+    outs[2] = out2;
+    rc = pthread_attr_init(&attr);
+    if (rc != 0)
+        return rc;
+    rc = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (rc != 0) {
+        pthread_attr_destroy(&attr);
+        return rc;
+    }
+    for (i = 0; i < 3; i++) {
+        g_dtor_args[i].out = outs[i];
+        g_dtor_args[i].iters = iters > 0 ? iters : 1;
+        rc = pthread_create(&tid, &attr, guest_dtor_worker_main,
+                            &g_dtor_args[i]);
+        if (rc != 0)
+            break;
+    }
+    pthread_attr_destroy(&attr);
+    return rc;
+}
+
+static char g_boundary_stack[64];
+
+int guest_pthread_attr_setstack_boundary(uint64_t stacksize,
+                                         uint64_t *out_get)
+{
+    pthread_attr_t attr;
+    void *addr = NULL;
+    size_t sz = 0;
+    int rc;
+
+    rc = pthread_attr_init(&attr);
+    if (rc != 0)
+        return rc;
+    rc = pthread_attr_setstack(&attr, g_boundary_stack, (size_t)stacksize);
+    if (rc == 0) {
+        if (pthread_attr_getstack(&attr, &addr, &sz) != 0)
+            rc = 9002;
+        else if (out_get != NULL)
+            *out_get = (uint64_t)sz;
+    }
+    pthread_attr_destroy(&attr);
+    return rc;
+}
+
+int guest_pthread_attr_setstacksize_rc(uint64_t stacksize)
+{
+    pthread_attr_t attr;
+    int rc;
+
+    rc = pthread_attr_init(&attr);
+    if (rc != 0)
+        return rc;
+    rc = pthread_attr_setstacksize(&attr, (size_t)stacksize);
+    pthread_attr_destroy(&attr);
+    return rc;
+}
+
+int guest_pthread_failed_create(int *ran)
+{
+    pthread_attr_t attr;
+    pthread_t tid;
+    int rc;
+
+    if (ran != NULL)
+        *ran = 0;
+    rc = pthread_attr_init(&attr);
+    if (rc != 0)
+        return rc;
+    rc = pthread_attr_setstack(&attr, g_boundary_stack,
+                               (size_t)1024u * 1024u * 1024u);
+    if (rc == 0) {
+        rc = pthread_create(&tid, &attr, huge_stack_worker, ran);
+        if (rc == 0)
+            pthread_join(tid, NULL);
+    } else {
+        rc = -1000 - rc;
+    }
+    pthread_attr_destroy(&attr);
+    return rc;
+}
+
+int guest_pthread_failed_create_guarded(int *ran)
+{
+    pthread_attr_t attr;
+    pthread_t tid;
+    int rc;
+
+    if (ran != NULL)
+        *ran = 0;
+    rc = pthread_attr_init(&attr);
+    if (rc != 0)
+        return rc;
+    rc = pthread_attr_setstacksize(&attr, (size_t)64u * 1024u * 1024u);
+    if (rc == 0) {
+        rc = pthread_create(&tid, &attr, huge_stack_worker, ran);
+        if (rc == 0)
+            pthread_join(tid, NULL);
+    }
+    pthread_attr_destroy(&attr);
+    return rc;
+}
+
+struct guest_slow_arg {
+    int *dtor_count;
+    volatile int *started;
+    volatile int *finished;
+    int ms;
+};
+
+static struct guest_slow_arg g_slow_arg;
+
+static void guest_slow_dtor(void *p)
+{
+    if (p != NULL)
+        (*(volatile int *)p)++;
+}
+
+static void *guest_slow_main(void *opaque)
+{
+    struct guest_slow_arg *a = (struct guest_slow_arg *)opaque;
+    struct timespec ts;
+
+    (void)__cxa_thread_atexit_impl(guest_slow_dtor, a->dtor_count, NULL);
+    if (a->started != NULL)
+        *a->started = 1;
+    ts.tv_sec = a->ms / 1000;
+    ts.tv_nsec = (long)(a->ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+    if (a->finished != NULL)
+        *a->finished = 1;
+    return NULL;
+}
+
+int guest_spawn_slow_worker(int *dtor_count, volatile int *started,
+                            volatile int *finished, int ms)
+{
+    pthread_attr_t attr;
+    pthread_t tid;
+    int rc;
+
+    if (dtor_count != NULL)
+        *dtor_count = 0;
+    if (started != NULL)
+        *started = 0;
+    if (finished != NULL)
+        *finished = 0;
+    g_slow_arg.dtor_count = dtor_count;
+    g_slow_arg.started = started;
+    g_slow_arg.finished = finished;
+    g_slow_arg.ms = ms;
+    rc = pthread_attr_init(&attr);
+    if (rc != 0)
+        return rc;
+    rc = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (rc == 0)
+        rc = pthread_create(&tid, &attr, guest_slow_main, &g_slow_arg);
+    pthread_attr_destroy(&attr);
+    return rc;
+}
+
+int guest_sleep_with_start(int ms, volatile int *started)
+{
+    struct timespec ts;
+    if (started != NULL)
+        *started = 1;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+    return 321;
+}
+
+static int *g_fini_counter;
+
+static void guest_fini_tls_dtor(void *p)
+{
+    if (p != NULL)
+        (*(volatile int *)p)++;
+}
+
+__attribute__((destructor)) static void guest_fini_register_tls(void)
+{
+    if (g_fini_counter != NULL)
+        (void)__cxa_thread_atexit_impl(guest_fini_tls_dtor, g_fini_counter,
+                                       NULL);
+}
+
+int guest_register_tls_dtor_in_fini(int *counter)
+{
+    if (counter != NULL)
+        *counter = 0;
+    g_fini_counter = counter;
+    return 0;
 }

@@ -1,15 +1,15 @@
 # Weft 打包与许可证审计
 
-本文档说明 Weft 的构建依赖、SDK tarball / Debian `.deb` 产物结构与内容、安装/卸载、验证脚本、许可证清单、版本/ABI/回滚策略以及已知限制。对应任务 `openspec/changes/weft-generic-nbl/tasks.md` 7.4。
+本文档说明 Weft 的构建依赖、SDK tarball / Debian `.deb` 产物结构与内容、安装/卸载、验证脚本、许可证清单、版本/ABI/回滚策略以及已知限制。对应 `openspec/changes/weft-runtime-hardening/` 的打包验收与任务 7.4 文档一致性同步。
 
 ## 1. 构建依赖与环境
 
-当前打包面向本机 LoongArch64 / Loongnix 25（glibc 2.43），只读取已有构建产物，不重建 box64、不修改系统库、不需要 root：
+当前打包面向本机 LoongArch64 / Loongnix 25（glibc 2.43），只读取已有构建产物，不修改系统库、不需要 root：
 
 | 依赖 | 用途 | 本机实测 |
 | --- | --- | --- |
-| `build/libweft.so` | 公开 API 动态库 | 由标准 CMake 构建生成（`weft` target） |
-| `build/libweft-engine.so` | box64 派生嵌入式引擎 | 由 box64 fork 的 `weft-engine` target 构建生成 |
+| `build/libweft.so` | 公开 API 动态库 | 由标准根 CMake 构建生成（`weft` target） |
+| `build/libweft-engine.so` | box64 派生嵌入式引擎 | 由标准根 CMake 经 `cmake/WeftEngine.cmake` 自动构建 box64 `weft-engine` 并输出到 `build/` |
 | `dpkg-deb` | 构建/检查 `.deb` | 1.22.21；缺失时 `build_package.sh` 自动回退 `ar` + `tar` 手工构造 |
 | `tar` / `gzip` | 构建 SDK tarball | GNU tar 1.35 / gzip 1.13 |
 | `ar` | 无 `dpkg-deb` 时的 `.deb` 回退 | GNU binutils `ar` |
@@ -17,12 +17,23 @@
 | `cc`, `nm`, `readelf`, `ldd`, `file`, `sha256sum` | smoke 与审计 | 系统工具 |
 | 系统 `libffi.so.8`（`libffi8` 3.4.8-2，MIT-like） | 运行时依赖，不随包分发 | `/usr/lib/loongarch64-linux-gnu/libffi.so.8` |
 
-构建命令（在仓库根执行；若 `build/libweft*.so` 缺失，打包脚本会给出提示并退出，不会自动重建 box64）：
+构建命令（在仓库根执行；标准根 CMake 通过 `cmake/WeftEngine.cmake` 的 `ExternalProject` 自动配置并构建 `third_party/box64` 的 `weft-engine` target，把 `libweft.so` 与 `libweft-engine.so` 输出到同一构建目录；`build/box64/` 只是自动管理的引擎子构建目录，不需要也不要另行手工配置 `cmake -S third_party/box64 -B build/box64`。`third_party/box64` 子模块缺失或引擎配置/编译失败会使根构建非零失败并给出诊断。打包脚本只读取已有产物，不会重建引擎，若 `build/libweft*.so` 缺失会给出提示并退出）：
 
 ```sh
 cd /home/wgq/workspace/weft
+rm -rf build
 cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build build -j
+test -f build/libweft.so && test -f build/libweft-engine.so
+```
+
+干净目录/非默认构建目录也可用于打包验收（`verify_package.sh` 与 `build_package.sh` 都识别 `WEFT_BUILD_DIR`，默认 `<repo>/build`）：
+
+```sh
+rm -rf build-doc-clean
+cmake -S . -B build-doc-clean -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build-doc-clean -j
+WEFT_BUILD_DIR="$PWD/build-doc-clean" packaging/verify_package.sh
 ```
 
 打包脚本：
@@ -90,7 +101,7 @@ Description: Native LoongArch64 x86_64 dynamic loader runtime (Weft)
 
 `postinst` 仅在真实安装的 `configure` 阶段尝试 `ldconfig`（失败不致命）；`postrm` 在 `remove`/`purge` 时尝试 `ldconfig`。验证过程只使用 `dpkg-deb -x` 解包到临时目录，不执行维护脚本、不写入 `/usr/local`。
 
-`libweft.so` 不 `DT_NEEDED` 引擎库，而是在运行时（`weft_load` 等路径）从自身 `$ORIGIN` 以 `dlopen(..., RTLD_NOW | RTLD_LOCAL)` 加载同目录的 `libweft-engine.so`；因此两个库必须同目录部署。`libweft.so` 的 NEEDED 仅系统库（`libffi.so.8`、`libm.so.6`、`libc.so.6`、`ld-linux-loongarch-lp64d.so.1`），`libweft-engine.so` 的 NEEDED 仅 `libc.so.6`、`libm.so.6`、`libresolv.so.2` 与 loader；均无 `libbox64.so`/`libbox64-shared.so`/`libnbl.so`。
+`libweft.so` 不 `DT_NEEDED` 引擎库，而是在运行时（`weft_load` 等路径）从自身 `$ORIGIN` 以 `dlopen(..., RTLD_NOW | RTLD_LOCAL)` 加载同目录的 `libweft-engine.so`；因此两个库必须同目录部署。`libweft.so` 的 NEEDED 仅系统库（`libffi.so.8`、`libm.so.6`、`libc.so.6`、`ld-linux-loongarch-lp64d.so.1`），`libweft-engine.so` 的 NEEDED 仅 `libc.so.6`、`ld-linux-loongarch-lp64d.so.1`、`libm.so.6`、`libresolv.so.2`；均无 `libbox64.so`/`libbox64-shared.so`/`libnbl.so`/`libpython3.so`。
 
 ## 3. 安装与卸载
 
@@ -142,19 +153,24 @@ rm -rf "$TMPD"
 
 ```sh
 packaging/verify_package.sh
+packaging/verify_package.sh --check-artifacts <libweft.so> <libweft-engine.so>
+WEFT_BUILD_DIR="$PWD/build-doc-clean" packaging/verify_package.sh
+tests/packaging/verify_package_selftest.sh
 ```
 
-脚本返回 0 并打印 `[PASS]` 摘要，失败打印 `[FAIL]` 并返回非 0。实际检查项：
+`verify_package.sh` 返回 0 并打印 `[PASS]` 摘要，失败打印 `[FAIL]` 并返回非 0；默认模式生成并审计完整 SDK/.deb（13 项检查），`--check-artifacts` 仅对给定的两个库执行第 6/7 项的精确动态依赖/符号白名单校验，供快速产物检查与负向夹具使用。`tests/packaging/verify_package_selftest.sh` 在临时目录编译假共享库/假 `nm` 输出并伪造 `DT_NEEDED`/传递 `ldd` 依赖，验证缺导出、额外导出、`my_*`/`my32_*`、未授权 LOCAL、非 `$ORIGIN` 的 RPATH/RUNPATH、`weft.map` 额外 wildcard 导出以及 `libbox64`/`libbox64-shared`/`libnbl`/`libpython3` 依赖都会被非零拒绝。实际检查项：
 
 1. **输入许可证/NBL 审计**：`THIRD-PARTY-NOTICES.txt` 含完整 box64 MIT 条款（版权、许可授予、声明保留条件、免责声明）与 NBL 不包含声明；`third_party/box64/LICENSE` 完整；`packaging/` 下无 ELF 二进制、无 `libnbl*`/`libbox64*` 文件名。
 2. **可重复构建**：删除 `build/packaging/` 后连续运行 `build_package.sh` 两次，比较两份产物的 sha256，必须完全一致；输出目录仅含两个预期产物。
 3. **产物清单**：SDK（11 文件 + `MANIFEST.sha256`，并校验 MANIFEST）与 `.deb` data（11 文件）精确匹配允许清单；无 `libnbl.so`/`libbox64-shared.so`/`libbox64.so`、无 `third_party/box64` 源码、无 `openspec/`、无 `tests/` 测试二进制；`.deb` control 仅 `control`/`postinst`/`postrm`，`dpkg-deb -I/-c` 可读（无 `dpkg-deb` 时用 `ar`/`tar` 回退验证）。
 4. **二进制文件审计**：解包树中除两个库外没有任何 ELF；两个库均为 ELF shared object，且与 `build/libweft.so`/`build/libweft-engine.so` 逐字节一致（`cmp`），防止被 NBL/box64 二进制替换。
 5. **许可证完整性**：SDK 与 `.deb` 中 `THIRD-PARTY-NOTICES.txt`、`LICENSE.box64.txt`、`WEFT-NOTICE.txt` 分别与仓库原件 `cmp` 一致，且 MIT 五段文本、NBL disclaimer、libffi 说明均在。
-6. **动态依赖**：对两个库检查 `readelf -d` 的 `NEEDED` 与 `ldd` 输出，不得出现 `libbox64`/`libnbl`/`libbox64-shared`；`RPATH/RUNPATH` 只能是 `$ORIGIN` 或不存在。
+6. **动态依赖**：对两个库检查 `readelf -d` 的 `DT_NEEDED` 与 `ldd` 输出，不得出现 `libbox64`、`libbox64-shared`、`libnbl`、`libpython3`（含经间接依赖出现在 `ldd` 中的情况）；`RPATH/RUNPATH` 只能是 `$ORIGIN` 或不存在。PASS 摘要打印实际 NEEDED 列表作为证明。
 7. **符号白名单**：
-   - `nm -D --defined-only libweft.so` 必须恰好 16 个 `weft_*` 导出（`load/unload/dlopen/dlclose/dlsym/dlsym_with_signature/method_stub/dlinfo/dlerror/register_hostfunc/.../handle_signal`），不得有其它符号；
-   - `nm -D --defined-only libweft-engine.so` 的 GLOBAL/WEAK（大写类型 `T/W/...`）符号必须全部为 `weft_engine_*`，并包含核心 11 个接口（`init/cleanup/dlopen/dlsym/dlclose/dlinfo/dlerror/call/make_callback_bridge/set_symbol_resolver/handle_signal`）。引擎 `.dynsym` 中另有 4 个 LOCAL（小写 `t`）glue 符号 `calloc`、`dlopen`、`dlsym`、`free`（box64 内部包装/别名实现，绑定为 LOCAL，不对外导出）；验证脚本显式过滤并记录 local 列表，只对 GLOBAL/WEAK 施加白名单。
+   - `nm -D --defined-only libweft.so` 必须恰好 16 个公开 `weft_*` 导出（`load/unload/dlopen/dlclose/dlsym/dlsym_with_signature/method_stub/dlinfo/dlerror/register_hostfunc/register_hostfunc_with_callback/register_hostfunc_with_callback_arg/register_hostfunc_with_vaargs_policy/register_hostdata/unregister_hostfunc/handle_signal`），类型为 GLOBAL/WEAK 函数；不得有其它 GLOBAL/WEAK/LOCAL 定义符号。根 `weft.map` 逐项列出这 16 个符号并 `local: *;`，不再使用 `weft_*`/`weft_engine_*` wildcard，因此新增任意 `weft_*` 函数不会自动泄漏。
+   - `nm -D --defined-only libweft-engine.so` 的 GLOBAL/WEAK（大写类型）符号必须恰好是 13 个约定接口：`init/cleanup/dlopen/dlsym/dlclose/dlinfo/dlerror/call/make_callback_bridge/set_symbol_resolver/handle_signal/set_callback_dispatcher/invalidate_callback_bridge`（含两个回调 bridge 接口），缺失或额外导出均失败。
+   - 引擎 `.dynsym` 中另有 4 个 LOCAL（小写 `t`）glue 符号 `calloc`、`dlopen`、`dlsym`、`free`（来自 box64 内部 `guestalloc.c`/`libdl.c` 定义，被引擎 version script 本地化，不对外导出）。脚本显式允许且仅允许这四个 LOCAL glue，并在文档与输出中记录；其它任何 LOCAL 符号（包括 `my_*`/`my32_*`）以及 `my_*`/`my32_*` GLOBAL/WEAK 符号都会被显式拒绝并返回非零。
+   - 上述 4 个引擎 LOCAL glue 的精确说明：它们是 box64 引擎内部替换/包装实现，保留在 `.dynsym` 中为 LOCAL 绑定、不参与动态符号解析；若未来可消除，需同步收缩脚本 `ENGINE_ALLOWED_LOCAL_GLUE` 白名单。
 8. **干净安装 smoke**：对 SDK 与 `.deb` 两个临时 prefix 各执行一次（见第 3.2 节），并检查 `ldd` 确认宿主链接的是 staged `libweft.so`；运行环境清除 `LD_PRELOAD`/`LD_LIBRARY_PATH`。
 9. **清理与幂等**：所有暂存/解包/临时宿主程序位于 `mktemp -d` 并在退出时删除；不触碰 `build/libweft*.so`、`third_party/box64`、系统库或系统目录。
 
@@ -171,8 +187,8 @@ packaging/verify_package.sh
 [PASS] binary audit: only expected ELF shared objects; byte-identical to build/libweft*.so
 [PASS] deb control archive: only control, postinst, postrm
 [PASS] license audit: THIRD-PARTY-NOTICES, box64 MIT LICENSE, Weft notice complete in SDK+deb
-[PASS] sdk deps/symbols: no libbox64/libnbl DT_NEEDED; libweft 16 weft_*; engine weft_engine_* (13|calloc dlopen dlsym free)
-[PASS] deb deps/symbols: no libbox64/libnbl DT_NEEDED; libweft 16 weft_*; engine weft_engine_* (13|calloc dlopen dlsym free)
+[PASS] sdk deps/symbols: libweft.so exports(16): <16 sorted weft_* names>; libweft-engine.so globals(13): <13 sorted weft_engine_* names>; allowed LOCAL glue: calloc dlopen dlsym free; NEEDED libweft.so=[libffi.so.8 libm.so.6 libc.so.6 ld-linux-loongarch-lp64d.so.1] libweft-engine.so=[libc.so.6 ld-linux-loongarch-lp64d.so.1 libm.so.6 libresolv.so.2]
+[PASS] deb deps/symbols: libweft.so exports(16): <16 sorted weft_* names>; libweft-engine.so globals(13): <13 sorted weft_engine_* names>; allowed LOCAL glue: calloc dlopen dlsym free; NEEDED libweft.so=[libffi.so.8 libm.so.6 libc.so.6 ld-linux-loongarch-lp64d.so.1] libweft-engine.so=[libc.so.6 ld-linux-loongarch-lp64d.so.1 libm.so.6 libresolv.so.2]
 [PASS] smoke guest: tests/initial/guest_basic.c compiled with zig
 [PASS] smoke: add(3,4)=7, staged libweft/engine loaded from prefix, unload ok
 [PASS] sdk smoke: clean staged install compiled/linked/ran add(3,4)=7 and loaded $ORIGIN engine
@@ -199,7 +215,7 @@ PASS: weft packaging verification complete (13 checks)
 ## 6. 版本、ABI 与回滚策略
 
 - **版本**：CMake 项目版本 `0.1.0`，打包脚本自动读取并支持 `WEFT_VERSION` 覆盖；Debian 包名 `weft`，架构字段使用系统 `dpkg --print-architecture`（`loong64`），SDK 文件名使用归一化 `loongarch64`。
-- **ABI**：公开 ABI 为 `libweft.so` 的 16 个 `weft_*` C 符号与 `include/weft*.h` 结构布局（`weft_config`/`weft_status`/`weft_exit_policy`/`weft_guest_regs` 等）；`libweft-engine.so` 为内部 ABI（`weft_engine_*`），与 `libweft.so` 必须成对升级/部署。包内不提供 `libweft-nbl-compat.so`（可选兼容层仍按 `docs/nbl-migration.md` 单独构建）。
+- **ABI**：公开 ABI 为 `libweft.so` 的 16 个 `weft_*` C 符号与 `include/weft*.h` 结构布局（`weft_config`/`weft_status`/`weft_exit_policy`/`weft_guest_regs` 等）；`weft_config` 调用前必须设置 `struct_size == sizeof(weft_config)` 与 `abi_version == WEFT_ABI_VERSION`，旧布局/缺字段初始化会被显式拒绝。`libweft-engine.so` 为内部 ABI（13 个 `weft_engine_*` 导出，config 同样带 `struct_size`/`abi_version`），与 `libweft.so` 必须成对升级/部署；本 change 未新增任何公开或引擎导出，`weft.map` 逐项白名单 + `local: *;` 锁定 16/13 导出。包内不提供 `libweft-nbl-compat.so`（可选兼容层仍按 `docs/nbl-migration.md` 单独构建）。
 - **回滚**：
   - 保留现有 `+rpc1`（旧 RPC/运行时）与 `+nbl-dev1`（NBL dev 运行时）包，不卸载/覆盖它们；Weft 安装路径为 `/usr/local`，与系统/应用自带 NBL 运行时可并存，不修改系统库或 NBL 二进制。
   - 若真实库接入或运行失败：移除/回退 Weft 包（`sudo dpkg -r weft` 或删除 `/usr/local` 下对应文件并 `ldconfig`），恢复应用指向旧 `+rpc1`/`+nbl-dev1` 运行时。
@@ -214,7 +230,8 @@ PASS: weft packaging verification complete (13 checks)
 - **引擎体积大**：`libweft-engine.so` 约 102 MiB（RelWithDebInfo，含符号未 strip），压缩后仍占数十 MiB；这是嵌入完整 box64 翻译器（含 dynarec）的代价。如需减小体积可在发布流水线中 strip（当前未做，以保留诊断信息）。
 - **安装到 `/usr/local`**：按任务要求 payload 使用 `/usr/local/{lib,include,share/doc}`；未提供 `/usr/lib` 或 systemd/ld.so.conf 变更；部分发行版需确认 `/usr/local/lib` 在动态链接器缓存路径中（本包 `postinst` 调 `ldconfig`，临时 prefix 使用 RPATH 不依赖）。
 - **无沙箱隔离**：Weft 与 guest 共享地址空间，**不是**恶意代码安全沙箱；guest 分配的指针（如 `FreeStr`）须由 guest 分配器释放。
-- **卸载契约**：调用 `weft_unload` 时必须无并发 guest 调用/回调；卸载后旧句柄/旧桩安全失败但不得继续依赖。
+- **卸载契约**：调用 `weft_unload` 时若仍有活动 guest 调用/callback/worker 或其它线程 pending TLS cleanup，预检返回 `WEFT_ERR_BUSY` 并完整回滚上下文状态（不释放/不卸载），需等待静默后重试；成功后旧句柄/旧桩安全失败但不得继续依赖。公共 `weft_dlclose` 对活动目标调用同样保守等待/BUSY，`RTLD_DEFAULT`/伪句柄/显式 handle 旧 stub 随实际卸载范围安全失效。
 - **不提供 32 位/multiarch 包**：仅本机 LoongArch64 原生；guest 是 x86_64 ELF `.so`，不支持 x86_64 可执行文件作为进程入口。
 - **验证不安装系统**：`verify_package.sh` 仅做临时 prefix smoke，不测试真实 `dpkg -i`/`apt` 维护脚本执行路径（`ldconfig` 调用只是无害 best-effort）。
-- **真实浏览器引擎床测**：打包本身不依赖 `/opt/baidunetdisk/libbrowserengine-x86_64.so`；相关接入与 soak 见 `docs/real-browserengine.md`。
+- **CTest / sanitizer 范围**：CTest 20 项带 `TIMEOUT`/`SKIP_RETURN_CODE=77`，`unit_runtime_thread` 134/0；ASan+UBSan stress 15/15 PASS、TSan stress 11 PASS/4 平台 SKIP/0 FAIL（4 个未插桩 box64 engine/JIT/信号路径夹具显式 SKIP，不计 PASS，plain 15/15 与纯 Weft TSan 夹具替代）；sanitizer 仅作用于测试/工具目标，不是发布库无竞争或安全沙箱证明，详见 `docs/testing.md` 第 8 章。
+- **真实浏览器引擎床测**：打包本身不依赖 `/opt/baidunetdisk/libbrowserengine-x86_64.so`；任务 7.3 已用该真实库完成 smoke/soak dynarec=0/1 回归（默认 wrapped 表 `libxcb-render`/`libxcb-render-util` 改 emulated 后通过；临时空 HOME 非自动登录业务、embedded Weft 无 x86 CLI re-exec/netdisk_service 等限制保留），详见 `docs/real-browserengine.md`。

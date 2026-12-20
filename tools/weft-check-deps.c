@@ -908,6 +908,8 @@ static void run_engine_check(const char *root_path, const char *explicit_paths,
 
     memset(res, 0, sizeof(*res));
     memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = sizeof(cfg);
+    cfg.abi_version = WEFT_ABI_VERSION;
 
     lib = find_engine_handle();
     if (!lib) {

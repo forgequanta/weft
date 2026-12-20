@@ -3,106 +3,79 @@
 #endif
 
 #include "signal/forward.h"
+#include "api/engine_bridge.h"
 #include "runtime/weft_runtime.h"
 
-#include <dlfcn.h>
-#include <pthread.h>
 #include <signal.h>
 #include <stddef.h>
-#include <stdio.h>
-#include <stdarg.h>
 #include <stdint.h>
-#include <string.h>
 
 /*
- * Public signal forwarding API (task 6.3b).
+ * Public signal forwarding API (task 6.3b / 6.4 / D2 centralized bridge).
  *
- * libweft.so does not link libweft-engine.so directly. weft_engine_handle_signal
- * is a weak reference; if it is unresolved we resolve it from a module linked
- * into the host or dlopen libweft-engine.so next to libweft.so ($ORIGIN) / from
- * the normal search path. This mirrors the loader/callback engine binding and
- * lets hosts link only -lweft.
+ * Signal forwarding reuses the full engine function table resolved by
+ * src/api/engine_bridge.c. weft_load() pre-resolves and caches the forwarding
+ * state; the handler fast path only reads the lock-free cached state and never
+ * resolves, locks, allocates or dlopens.
  */
 
-extern int weft_engine_handle_signal(weft_engine *e, int sig, siginfo_t *info,
-                                     ucontext_t *uc)
-    __attribute__((weak));
+#define WEFT_SIGNAL_FORWARD_UNRESOLVED 0
+#define WEFT_SIGNAL_FORWARD_READY 1
+#define WEFT_SIGNAL_FORWARD_UNAVAILABLE 2
 
-typedef int (*signal_engine_handle_fn)(weft_engine *, int, siginfo_t *,
-                                       ucontext_t *);
-
-static pthread_mutex_t g_signal_engine_lock = PTHREAD_MUTEX_INITIALIZER;
-static signal_engine_handle_fn g_signal_engine_handle = NULL;
-static void *g_signal_engine_dl_handle = NULL;
-static int g_signal_engine_resolved = 0;
+static volatile int g_signal_forward_state = WEFT_SIGNAL_FORWARD_UNRESOLVED;
 
 int weft_signal_forward_resolve(void)
 {
-    signal_engine_handle_fn fn = __atomic_load_n(&g_signal_engine_handle,
-                                                 __ATOMIC_ACQUIRE);
-    if (fn != NULL)
-        return 1;
-    if (__atomic_load_n(&g_signal_engine_resolved, __ATOMIC_ACQUIRE))
+    weft_engine_fns fns;
+    int ready;
+
+    /*
+     * A resolved engine bridge always wins over a previously cached failure:
+     * context/load retry resolves the bridge at load time and then calls here
+     * to refresh the signal cache for the new generation.
+     */
+    if (weft_engine_bridge_try_get(&fns)) {
+        ready = fns.handle_signal != NULL;
+        __atomic_store_n(&g_signal_forward_state,
+                         ready ? WEFT_SIGNAL_FORWARD_READY
+                               : WEFT_SIGNAL_FORWARD_UNAVAILABLE,
+                         __ATOMIC_RELEASE);
+        return ready;
+    }
+
+    /*
+     * Failure state is cached so repeated signal/error lookups never retry
+     * dlopen. A later weft_load() re-runs bridge resolution in context.c and
+     * calls this function again after the bridge becomes resolved.
+     */
+    if (__atomic_load_n(&g_signal_forward_state, __ATOMIC_ACQUIRE) !=
+        WEFT_SIGNAL_FORWARD_UNRESOLVED)
         return 0;
 
-    pthread_mutex_lock(&g_signal_engine_lock);
-    if (g_signal_engine_resolved) {
-        int ok = g_signal_engine_handle != NULL;
-        pthread_mutex_unlock(&g_signal_engine_lock);
-        return ok;
+    if (weft_engine_bridge_resolve(&fns, NULL, 0) != WEFT_OK ||
+        fns.handle_signal == NULL) {
+        __atomic_store_n(&g_signal_forward_state,
+                         WEFT_SIGNAL_FORWARD_UNAVAILABLE, __ATOMIC_RELEASE);
+        return 0;
     }
-    fn = weft_engine_handle_signal;
-    if (fn == NULL) {
-        Dl_info info;
-        char path[4096];
-        void *h = NULL;
-
-        memset(&info, 0, sizeof(info));
-        if (dladdr((const void *)&weft_handle_signal, &info) != 0 &&
-            info.dli_fname != NULL) {
-            const char *slash = strrchr(info.dli_fname, '/');
-            if (slash != NULL) {
-                size_t dlen = (size_t)(slash - info.dli_fname);
-                int n = snprintf(path, sizeof(path),
-                                 "%.*s/libweft-engine.so", (int)dlen,
-                                 info.dli_fname);
-                if (n > 0 && (size_t)n < sizeof(path))
-                    h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-            }
-        }
-        if (h == NULL)
-            h = dlopen("libweft-engine.so", RTLD_NOW | RTLD_LOCAL);
-        if (h != NULL) {
-            void *sym = dlsym(h, "weft_engine_handle_signal");
-            if (sym != NULL) {
-                g_signal_engine_dl_handle = h;
-                fn = (signal_engine_handle_fn)sym;
-            } else {
-                dlclose(h);
-            }
-        }
-    }
-    if (fn != NULL) {
-        __atomic_store_n(&g_signal_engine_handle, fn, __ATOMIC_RELEASE);
-        __atomic_store_n(&g_signal_engine_resolved, 1, __ATOMIC_RELEASE);
-    }
-    pthread_mutex_unlock(&g_signal_engine_lock);
-    return fn != NULL;
+    __atomic_store_n(&g_signal_forward_state, WEFT_SIGNAL_FORWARD_READY,
+                     __ATOMIC_RELEASE);
+    return 1;
 }
 
-static void signal_error(const weft_ctx *w, const char *fmt, ...)
+/* Pure TLS fixed-string error path: no locks, heap allocation or libc
+ * formatting. The key normalization matches the historical validator
+ * behavior so forged pointers never become valid context keys. */
+static void signal_error(const weft_ctx *w, const char *text)
 {
-    va_list ap;
     uintptr_t addr = (uintptr_t)w;
     const weft_ctx *key = w;
 
-    if (key != NULL && (addr < 0x1000u || (addr & (sizeof(void *) - 1u)) != 0))
+    if (key != NULL &&
+        (addr < 0x1000u || (addr & (sizeof(void *) - 1u)) != 0))
         key = NULL;
-    va_start(ap, fmt);
-    /* Error recording takes locks: only used on invalid-argument paths, never
-     * on the valid handler fast path. */
-    (void)weft_error_set_v(key, fmt, ap);
-    va_end(ap);
+    (void)weft_error_set_text(key, text);
 }
 
 int weft_signal_forward_validate(const weft_ctx *w, int sig,
@@ -113,22 +86,20 @@ int weft_signal_forward_validate(const weft_ctx *w, int sig,
         return WEFT_ERR_INVALID;
     }
     if (sig <= 0 || sig >= NSIG) {
-        signal_error(w, "weft_handle_signal: invalid signal number %d", sig);
+        signal_error(w, "weft_handle_signal: invalid signal number");
         return WEFT_ERR_INVALID;
     }
     if (!weft_ctx_is_live(w)) {
         signal_error(w,
-                     "weft_handle_signal: context %p is unloaded or invalid",
-                     (const void *)w);
+                     "weft_handle_signal: context is unloaded or invalid");
         return WEFT_ERR_INVALID;
     }
     if (info == NULL) {
-        signal_error(w, "weft_handle_signal: NULL siginfo for signal %d", sig);
+        signal_error(w, "weft_handle_signal: NULL siginfo");
         return WEFT_ERR_INVALID;
     }
     if (uc == NULL) {
-        signal_error(w, "weft_handle_signal: NULL ucontext for signal %d",
-                     sig);
+        signal_error(w, "weft_handle_signal: NULL ucontext");
         return WEFT_ERR_INVALID;
     }
     return WEFT_OK;
@@ -136,35 +107,49 @@ int weft_signal_forward_validate(const weft_ctx *w, int sig,
 
 int weft_handle_signal(weft_ctx *w, int sig, siginfo_t *info, ucontext_t *uc)
 {
+    weft_engine_fns fns;
+    weft_engine *engine;
     int rc;
+    int pin_rc;
 
     if (weft_signal_forward_validate(w, sig, info, uc) != WEFT_OK)
         return WEFT_SIGNAL_INVALID;
-    signal_engine_handle_fn fn =
-        __atomic_load_n(&g_signal_engine_handle, __ATOMIC_ACQUIRE);
-    if (w->engine == NULL) {
+    /* Lock-free CAS pin keeps the engine alive across a concurrent unload.
+     * No mutex/allocation/dlopen is taken on this fast path. Pin first, then
+     * read w->engine only while teardown cannot reset the context. */
+    pin_rc = weft_runtime_ctx_pin(w);
+    if (pin_rc != WEFT_OK) {
+        if (pin_rc == WEFT_ERR_BUSY)
+            signal_error(w, "weft_handle_signal: context is closing/busy");
+        else
+            signal_error(w,
+                         "weft_handle_signal: context is unloaded or invalid");
+        return WEFT_SIGNAL_INVALID;
+    }
+    engine = w->engine;
+    if (engine == NULL) {
+        weft_runtime_ctx_unpin(w);
         signal_error(w, "weft_handle_signal: engine is not initialized");
         return WEFT_SIGNAL_INVALID;
     }
-    if (fn == NULL) {
-        if (!weft_signal_forward_resolve()) {
-            signal_error(w,
-                         "weft_handle_signal: engine signal API unavailable");
-            return WEFT_SIGNAL_INVALID;
-        }
-        fn = __atomic_load_n(&g_signal_engine_handle, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&g_signal_forward_state, __ATOMIC_ACQUIRE) !=
+            WEFT_SIGNAL_FORWARD_READY ||
+        !weft_engine_bridge_try_get(&fns) || fns.handle_signal == NULL) {
+        weft_runtime_ctx_unpin(w);
+        signal_error(w, "weft_handle_signal: engine signal API unavailable");
+        return WEFT_SIGNAL_INVALID;
     }
-    /* Fast path: no dl_api/global locks or allocation in a signal handler. */
-    rc = fn(w->engine, sig, info, uc);
+    /* Fast path: no resolve/dlopen, dl_api/global locks or allocation. */
+    rc = fns.handle_signal(engine, sig, info, uc);
+    weft_runtime_ctx_unpin(w);
     if (rc == WEFT_SIGNAL_HANDLED || rc == WEFT_SIGNAL_UNHANDLED)
         return rc;
-    signal_error(w,
-                 "weft_handle_signal: engine rejected signal %d (rc=%d)",
-                 sig, rc);
+    signal_error(w, "weft_handle_signal: engine rejected signal");
     return WEFT_SIGNAL_INVALID;
 }
 
 void weft_signal_after_fork(void)
 {
-    pthread_mutex_init(&g_signal_engine_lock, NULL);
+    /* Only atomic cached state remains; the bridge mapping/table is inherited
+     * by the child and needs no lock reset. */
 }

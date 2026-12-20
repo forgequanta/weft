@@ -12,6 +12,7 @@
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdatomic.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -57,6 +58,9 @@ typedef struct resolver_ctx {
     int abs_calls;
     int host_call_calls;
     int host_call_kind;
+    char hard_error_name[128];
+    int hard_error_calls;
+    int hard_error_once;
 } resolver_ctx;
 
 static weft_engine *g_engine = NULL;
@@ -131,6 +135,16 @@ static int test_resolver(void *user, const char *name, const char *requester,
         *end = 0;
     if (size != NULL)
         *size = 0;
+    if (ctx->hard_error_name[0] != '\0' &&
+        strcmp(name, ctx->hard_error_name) == 0) {
+        ctx->hard_error_calls++;
+        if (ctx->hard_error_once && ctx->hard_error_calls > 1)
+            return WEFT_ERR_NOT_FOUND;
+        if (errbuf != NULL && errlen > 0)
+            snprintf(errbuf, errlen,
+                     "hard resolver error for symbol '%s'", name);
+        return WEFT_ERR_CONFLICT;
+    }
     if (ctx->reg == NULL) {
         if (errbuf != NULL && errlen > 0)
             snprintf(errbuf, errlen, "no registry attached");
@@ -147,9 +161,14 @@ static int test_resolver(void *user, const char *name, const char *requester,
     rc = weft_registry_find_by_name(ctx->reg, name, want, &ent);
     if (rc == WEFT_ERR_CONFLICT && kind == RES_KIND_FUNC) {
         const weft_reg_entry *any = NULL;
+        int any_is_data = 0;
         if (weft_registry_find_by_name(ctx->reg, name, WEFT_REG_KIND_ANY,
                                        &any) == WEFT_OK &&
-            any != NULL && any->kind == WEFT_REG_KIND_DATA) {
+            any != NULL) {
+            any_is_data = any->kind == WEFT_REG_KIND_DATA;
+            weft_registry_entry_release(any);
+        }
+        if (any_is_data) {
             if (errbuf != NULL && errlen > 0)
                 snprintf(errbuf, errlen,
                          "hostdata '%s' is not callable as a function", name);
@@ -158,12 +177,16 @@ static int test_resolver(void *user, const char *name, const char *requester,
     }
     if (rc != WEFT_OK || ent == NULL ||
         !weft_registry_entry_is_valid(ent)) {
+        if (ent != NULL)
+            weft_registry_entry_release(ent);
         if (errbuf != NULL && errlen > 0)
             snprintf(errbuf, errlen, "symbol '%s' is not registered", name);
         return WEFT_ERR_NOT_FOUND;
     }
 
     if (ent->kind == WEFT_REG_KIND_FUNC) {
+        uintptr_t entry_addr = (uintptr_t)ent->entry;
+        weft_registry_entry_release(ent);
         if (kind == RES_KIND_DATA) {
             if (errbuf != NULL && errlen > 0)
                 snprintf(errbuf, errlen,
@@ -172,7 +195,7 @@ static int test_resolver(void *user, const char *name, const char *requester,
         }
         /* Return raw host entry; box64 applies the registered alternate to
          * the engine-created x86 bridge for function relocations. */
-        *addr = (uintptr_t)ent->entry;
+        *addr = entry_addr;
         if (size != NULL)
             *size = sizeof(void *);
         if (end != NULL)
@@ -181,19 +204,22 @@ static int test_resolver(void *user, const char *name, const char *requester,
     }
 
     if (ent->kind == WEFT_REG_KIND_DATA) {
+        uintptr_t entry_addr = (uintptr_t)ent->entry;
+        weft_registry_entry_release(ent);
         if (kind == RES_KIND_FUNC) {
             if (errbuf != NULL && errlen > 0)
                 snprintf(errbuf, errlen,
                          "hostdata '%s' is not callable as a function", name);
             return WEFT_ERR_CONFLICT;
         }
-        *addr = (uintptr_t)ent->entry;
+        *addr = entry_addr;
         if (size != NULL)
             *size = sizeof(int);
         if (end != NULL)
             *end = 0;
         return WEFT_OK;
     }
+    weft_registry_entry_release(ent);
     return WEFT_ERR_NOT_FOUND;
 }
 
@@ -206,6 +232,9 @@ static void reset_state(void)
     atomic_store(&g_host_missing_calls, 0);
     g_host_data = 7;
     g_host_call_data = 321;
+    g_rctx.hard_error_name[0] = '\0';
+    g_rctx.hard_error_calls = 0;
+    g_rctx.hard_error_once = 0;
     g_engine = NULL;
     g_reg = NULL;
 }
@@ -259,6 +288,8 @@ static int setup_env(case_env *env, const char *name, const char *dir,
     env->dynarec = dynarec;
     reset_state();
     memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = sizeof(cfg);
+    cfg.abi_version = WEFT_ABI_VERSION;
     cfg.dynarec = dynarec;
     cfg.exit_policy = WEFT_EXIT_LINUX;
     rc = weft_engine_init(&cfg, &env->e);
@@ -683,12 +714,56 @@ static int case_lazy_unresolved_safe(const case_env *env)
     }
     if (lookup(env, h, "call_missing", &fn) != 0)
         return 1;
-    rc = call_i_i(env, fn, 5, &v);
-    if (rc == 0 && atomic_load(&g_host_missing_calls) != 0)
-        return failf(env, "missing lazy symbol invoked a host function");
-    /* Must not crash; child isolation converts crash/SIGSEGV to suite FAIL. */
-    if (rc != 0 && v == 0x55)
-        (void)0;
+    {
+        weft_guest_regs r;
+        memset(&r, 0, sizeof(r));
+        r.rdi = 5;
+        r.rflags = 0x202;
+        rc = weft_engine_call(env->e, fn, &r);
+        v = (int)r.rax;
+    }
+    /* An unresolved lazy symbol must fail explicitly, never silently
+     * succeed, and must never invoke a host function. */
+    if (rc == WEFT_OK) {
+        return failf(env,
+                     "unresolved lazy symbol call silently succeeded (v=0x%x, "
+                     "hostcalls=%d); expected explicit failure",
+                     (unsigned)v, atomic_load(&g_host_missing_calls));
+    }
+    {
+        const char *err = weft_engine_dlerror(env->e);
+        if (err == NULL || strstr(err, "weft_missing_symbol") == NULL)
+            return failf(env,
+                         "unresolved lazy symbol failure dlerror lacks symbol: "
+                         "'%s'",
+                         err ? err : "(null)");
+    }
+    if (atomic_load(&g_host_missing_calls) != 0)
+        return failf(env,
+                     "missing lazy symbol invoked a host function (calls=%d)",
+                     atomic_load(&g_host_missing_calls));
+    teardown(env);
+    return pass(env);
+}
+
+static int case_guest_dlsym_failure_nonfatal(const case_env *env)
+{
+    void *h = NULL, *fn = NULL;
+    int v = 0;
+    if (open_guest(env, "libguest_registry_missing.so", RTLD_LAZY, &h) != 0)
+        return 1;
+    if (h == NULL)
+        return failf(env, "LAZY fixture load failed: %s",
+                     weft_engine_dlerror(env->e));
+    if (lookup(env, h, "call_dlsym_missing_ignored", &fn) != 0)
+        return 1;
+    if (call_i_i(env, fn, 0, &v) != 0)
+        return 1;
+    if (v != 42)
+        return failf(env,
+                     "guest dlsym missing symbol should be recoverable and "
+                     "return 42, got %d",
+                     v);
     teardown(env);
     return pass(env);
 }
@@ -722,6 +797,77 @@ static int case_hostdata_not_callable(const case_env *env)
     return pass(env);
 }
 
+static int case_hard_resolver_error(const case_env *env)
+{
+    void *h = NULL;
+    const char *err;
+
+    snprintf(g_rctx.hard_error_name, sizeof(g_rctx.hard_error_name), "%s",
+             "abs");
+    /* Only the first consultation is a hard error; a correct loader must
+     * abort that relocation immediately and never consult another scope or
+     * fall back to wrapped abs. */
+    g_rctx.hard_error_once = 1;
+    if (open_guest(env, "libguest_registry_wrapped.so", RTLD_NOW, &h) != 0)
+        return 1;
+    if (h != NULL) {
+        (void)weft_engine_dlclose(env->e, h);
+        return failf(env,
+                     "resolver hard error was swallowed and guest loaded "
+                     "via wrapped fallback");
+    }
+    err = weft_engine_dlerror(env->e);
+    if (err == NULL || err[0] == '\0')
+        return failf(env, "hard resolver error has empty dlerror");
+    if (strstr(err, "abs") == NULL ||
+        strstr(err, "hard resolver error") == NULL)
+        return failf(env,
+                     "dlerror does not preserve symbol/hard-error diagnostic: "
+                     "'%s'", err);
+    if (g_rctx.hard_error_calls != 1)
+        return failf(env,
+                     "hard error was not terminal: resolver consulted %d times",
+                     g_rctx.hard_error_calls);
+    teardown(env);
+    return pass(env);
+}
+
+static int case_unknown_hostdata_alternate(const case_env *env)
+{
+    void *h = NULL;
+    void *fn = NULL;
+    int v = -1;
+
+    /* Create an alternate mapping for &host_test_i through a hostfunc entry,
+     * then make that address registered as hostdata under another name. This
+     * is legal registry-wise because the func entry is tombstoned first. */
+    if (register_hostfunc(env, (const void *)&host_test_i,
+                          "test_host_alias_fn", "iFi", 2) != 0)
+        return 1;
+    if (weft_registry_unregister(env->reg, (const void *)&host_test_i,
+                                 "test_host_alias_fn") != WEFT_OK)
+        return failf(env, "unregister alias hostfunc failed");
+    if (register_hostdata(env, (const void *)&host_test_i,
+                          "test_host_data_alias") != 0)
+        return 1;
+    if (open_guest(env, "libguest_registry_dlsym_hostdata.so", RTLD_NOW,
+                   &h) != 0)
+        return 1;
+    if (h == NULL)
+        return failf(env, "unknown+hostdata fixture failed to load: %s",
+                     weft_engine_dlerror(env->e));
+    if (lookup(env, h, "check_unknown_hostdata_alias", &fn) != 0)
+        return 1;
+    if (call_v_0(env, fn, &v) != 0)
+        return 1;
+    if (v != 1)
+        return failf(env,
+                     "UNKNOWN hostdata lookup applied stale function "
+                     "alternate (dlsym address != data address)");
+    teardown(env);
+    return pass(env);
+}
+
 static int dummy_thread_fn(int x)
 {
     return x + 1;
@@ -747,9 +893,13 @@ static void *registry_thread(void *p)
         rc = weft_registry_find_by_name(a->reg, "dummy_thread_fn",
                                         WEFT_REG_KIND_FUNC, &ent);
         if (rc != WEFT_OK || ent == NULL) {
+            if (ent != NULL)
+                weft_registry_entry_release(ent);
             atomic_fetch_add(&a->errors, 1);
             break;
         }
+        weft_registry_entry_release(ent);
+        ent = NULL;
         rc = weft_registry_unregister(a->reg, (const void *)&dummy_thread_fn,
                                       "dummy_thread_fn");
         if (rc != WEFT_OK) {
@@ -831,7 +981,10 @@ static const struct case_desc k_cases[] = {
     { "missing_now", case_missing_now, 1 },
     { "lazy_late_register", case_lazy_late_register, 1 },
     { "lazy_unresolved_safe", case_lazy_unresolved_safe, 1 },
+    { "guest_dlsym_failure_nonfatal", case_guest_dlsym_failure_nonfatal, 0 },
     { "hostdata_not_callable", case_hostdata_not_callable, 1 },
+    { "hard_resolver_error", case_hard_resolver_error, 1 },
+    { "unknown_hostdata_alternate", case_unknown_hostdata_alternate, 1 },
     { "threaded", case_threaded, 1 },
 };
 
@@ -843,15 +996,32 @@ struct wait_result {
     int sig;
 };
 
+static int env_case_timeout_ms(void)
+{
+    const char *env = getenv("WEFT_CASE_TIMEOUT");
+    if (env != NULL && env[0] != '\0') {
+        char *end = NULL;
+        long sec = strtol(env, &end, 10);
+        if (end != NULL && *end == '\0' && sec > 0 && sec <= 120)
+            return (int)(sec * 1000);
+    }
+    return 0;
+}
+
 static struct wait_result wait_child(pid_t pid, int timeout_ms)
 {
     struct wait_result r;
     memset(&r, 0, sizeof(r));
     int status = 0;
     int waited = 0;
+    int env_ms = env_case_timeout_ms();
+    if (env_ms > 0)
+        timeout_ms = env_ms;
     for (;;) {
         pid_t got = waitpid(pid, &status, WNOHANG);
         if (got == pid) {
+            if (WIFSIGNALED(status))
+                (void)kill(-pid, SIGKILL);
             if (WIFEXITED(status)) {
                 r.exited = 1;
                 r.code = WEXITSTATUS(status);
@@ -867,8 +1037,11 @@ static struct wait_result wait_child(pid_t pid, int timeout_ms)
             return r;
         }
         if (waited >= timeout_ms) {
-            kill(pid, SIGKILL);
-            waitpid(pid, &status, 0);
+            (void)kill(-pid, SIGKILL);
+            (void)kill(pid, SIGKILL);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+                ;
+            (void)kill(-pid, SIGKILL);
             r.timed_out = 1;
             if (WIFSIGNALED(status)) {
                 r.signaled = 1;
@@ -904,6 +1077,7 @@ static int run_case(const struct case_desc *desc, const char *dir, int dyn,
         return 1;
     }
     if (pid == 0) {
+        (void)setpgid(0, 0);
         rc = setup_env(&env, desc->name, dir, dyn, desc->install_resolver);
         if (rc != 0) {
             fflush(stdout);
@@ -913,6 +1087,7 @@ static int run_case(const struct case_desc *desc, const char *dir, int dyn,
         fflush(stdout);
         _exit(rc == 0 ? 0 : 1);
     }
+    (void)setpgid(pid, pid);
     struct wait_result r = wait_child(pid, 10000);
     if (r.timed_out) {
         printf("[FAIL] registry.%s.%s: child timed out (10s)\n", desc->name,

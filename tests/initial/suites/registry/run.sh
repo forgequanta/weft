@@ -53,10 +53,8 @@ if [ "${WEFT_NO_FORK:-0}" = "1" ]; then
     NO_FORK=1
 fi
 
-MKTEMP_BASE="$BUILD_DIR/mktemp"
-mkdir -p "$MKTEMP_BASE" 2>/dev/null || MKTEMP_BASE="${TMPDIR:-/tmp}"
-TMP_DIR="$(mktemp -d "$MKTEMP_BASE/registry.XXXXXX")" || {
-    echo "[FAIL] registry: mktemp failed under $MKTEMP_BASE"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/weft-registry.XXXXXX")" || {
+    echo "[FAIL] registry: mktemp failed under ${TMPDIR:-/tmp}"
     exit 1
 }
 cleanup() {
@@ -89,6 +87,7 @@ compile_guest guest_registry_emu_main.c libguest_registry_emu_main.so \
 compile_guest guest_registry_missing.c libguest_registry_missing.so "-Wl,-z,lazy" || exit 1
 compile_guest guest_registry_hostdata_call.c libguest_registry_hostdata_call.so || exit 1
 compile_guest guest_registry_wrapped.c libguest_registry_wrapped.so || exit 1
+compile_guest guest_registry_dlsym_hostdata.c libguest_registry_dlsym_hostdata.so || exit 1
 
 if ! "$CC_BIN" -std=c11 -O2 -Wall -Wextra \
     -I"$REPO_ROOT/include" -I"$REPO_ROOT/src" -I"$INITIAL_DIR" \
@@ -131,15 +130,13 @@ if [ "$NO_FORK" -eq 1 ]; then
     RUN_ARGS+=(--no-fork)
 fi
 
-timeout 120 "$HOST_BIN" "${RUN_ARGS[@]}"
+timeout -k 5 120 "$HOST_BIN" "${RUN_ARGS[@]}"
 rc=$?
-if [ "$rc" -eq 124 ]; then
+if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
     echo "[FAIL] registry.timeout: suite exceeded 120s"
-    exit 1
+    rc=1
 fi
-if [ "$rc" -ne 0 ]; then
-    exit "$rc"
-fi
+RUNNER_RC="$rc"
 
 LIBWEFT="$BUILD_DIR/libweft.so"
 if [ ! -s "$LIBWEFT" ]; then
@@ -155,10 +152,13 @@ if ! "$CC_BIN" -std=c11 -O2 -Wall -Wextra \
     echo "[FAIL] registry.link: failed to link public_api_runner" >&2
     exit 1
 fi
-timeout 60 "$PUB_BIN" --guests-dir "$GUEST_DIR"
+timeout -k 5 60 "$PUB_BIN" --guests-dir "$GUEST_DIR"
 rc=$?
-if [ "$rc" -eq 124 ]; then
+if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
     echo "[FAIL] registry.public_api.timeout: exceeded 60s"
     exit 1
 fi
-exit "$rc"
+if [ "$rc" -ne 0 ]; then
+    exit "$rc"
+fi
+exit "$RUNNER_RC"

@@ -4,8 +4,9 @@
 # Usage:
 #   run.sh [--compile] [--no-fork] [--tamper]
 #
-# --compile   compile guest_abi.c/guest_va.c with build_guest.sh and
-#             syntax-check the host runner; do not link or execute.
+# --compile   compile guest_abi.c/guest_va.c/guest_large_stack.c/guest_x87.c
+#             with build_guest.sh and syntax-check the host runner; do not
+#             link or execute.
 # --no-fork   pass fork isolation off to the host runner (debugging).
 # --tamper    corrupt one expected value; runner must FAIL.
 #
@@ -56,7 +57,10 @@ if [ "${WEFT_NO_FORK:-0}" = "1" ]; then
     NO_FORK=1
 fi
 
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/weft-abi.XXXXXX")"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/weft-abi.XXXXXX")" || {
+    echo "[FAIL] abi.setup: mktemp failed under ${TMPDIR:-/tmp}" >&2
+    exit 1
+}
 cleanup() {
     rm -rf "$TMP_DIR"
 }
@@ -64,10 +68,14 @@ trap cleanup EXIT INT TERM
 
 GUEST_ABI="$TMP_DIR/guest_abi.so"
 GUEST_VA="$TMP_DIR/guest_va.so"
+GUEST_LARGE="$TMP_DIR/guest_large_stack.so"
+GUEST_X87="$TMP_DIR/guest_x87.so"
+GUEST_LARGE_SRC="$SCRIPT_DIR/guest_large_stack.c"
+GUEST_X87_SRC="$SCRIPT_DIR/guest_x87.c"
 RUNNER_OBJ="$TMP_DIR/abi_runner.o"
 RUNNER_BIN="$TMP_DIR/abi_runner"
 
-if [ ! -f "$INITIAL_DIR/guest_abi.c" ] || [ ! -f "$INITIAL_DIR/guest_va.c" ]; then
+if [ ! -f "$INITIAL_DIR/guest_abi.c" ] || [ ! -f "$INITIAL_DIR/guest_va.c" ] || [ ! -f "$GUEST_LARGE_SRC" ] || [ ! -f "$GUEST_X87_SRC" ]; then
     echo "[FAIL] abi.compile: guest source files missing" >&2
     exit 1
 fi
@@ -78,6 +86,14 @@ if ! "$INITIAL_DIR/build_guest.sh" "$INITIAL_DIR/guest_abi.c" "$GUEST_ABI"; then
 fi
 if ! "$INITIAL_DIR/build_guest.sh" "$INITIAL_DIR/guest_va.c" "$GUEST_VA"; then
     echo "[FAIL] abi.compile: failed to compile guest_va.c" >&2
+    exit 1
+fi
+if ! "$INITIAL_DIR/build_guest.sh" "$GUEST_LARGE_SRC" "$GUEST_LARGE"; then
+    echo "[FAIL] abi.compile: failed to compile guest_large_stack.c" >&2
+    exit 1
+fi
+if ! "$INITIAL_DIR/build_guest.sh" "$GUEST_X87_SRC" "$GUEST_X87"; then
+    echo "[FAIL] abi.compile: failed to compile guest_x87.c" >&2
     exit 1
 fi
 
@@ -118,7 +134,7 @@ if ! "$CC_BIN" -std=c11 -Wall -Wextra \
     exit 1
 fi
 
-RUN_ARGS=("$GUEST_ABI" "$GUEST_VA")
+RUN_ARGS=("$GUEST_ABI" "$GUEST_VA" "$GUEST_LARGE" "$GUEST_X87")
 if [ "$NO_FORK" -eq 1 ]; then
     RUN_ARGS+=(--no-fork)
 fi
@@ -126,6 +142,17 @@ if [ "$TAMPER" -eq 1 ]; then
     RUN_ARGS+=(--tamper)
 fi
 
-"$RUNNER_BIN" "${RUN_ARGS[@]}"
-rc=$?
+ABI_TIMEOUT="${WEFT_ABI_SUITE_TIMEOUT:-120}"
+TIMEOUT_BIN="${TIMEOUT:-timeout}"
+if command -v "$TIMEOUT_BIN" >/dev/null 2>&1; then
+    "$TIMEOUT_BIN" -k 5 "$ABI_TIMEOUT" "$RUNNER_BIN" "${RUN_ARGS[@]}"
+    rc=$?
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+        echo "[FAIL] abi.timeout: runner timed out after ${ABI_TIMEOUT}s"
+        exit 1
+    fi
+else
+    "$RUNNER_BIN" "${RUN_ARGS[@]}"
+    rc=$?
+fi
 exit "$rc"

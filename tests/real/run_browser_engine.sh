@@ -325,9 +325,9 @@ run_soak() {
                 wait "$APP_PID" 2>/dev/null
                 rc=$?
                 APP_PID=""
-                if [ "$rc" -ne 0 ]; then
+                if [ "$rc" -ne 0 ] || [ "$elapsed" -lt "$SOAK_DURATION" ]; then
                     crashed=1
-                    echo "[FAIL] real.soak.dyn$d: app exited early rc=$rc after ${elapsed}s"
+                    echo "[FAIL] real.soak.dyn$d: app exited early rc=$rc after ${elapsed}s (expected ${SOAK_DURATION}s)"
                 fi
                 break
             fi

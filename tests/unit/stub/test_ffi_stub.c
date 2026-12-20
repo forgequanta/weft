@@ -1,6 +1,11 @@
 /* Unit tests for Weft host libffi call stub / closure wrapper (task 3.4). */
+#define _GNU_SOURCE 1
+#include <dlfcn.h>
+#include <malloc.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1200,6 +1205,533 @@ static int cb_var_sum(void *ud, const weft_abi_value *args, size_t nargs,
     return WEFT_OK;
 }
 
+/* ---- task 4.11: CIF cache regression tests ---- */
+
+typedef ffi_status (*real_ffi_prep_cif_fn)(ffi_cif *, ffi_abi, unsigned int,
+                                           ffi_type *, ffi_type **);
+static pthread_once_t g_real_ffi_prep_once = PTHREAD_ONCE_INIT;
+static real_ffi_prep_cif_fn g_real_ffi_prep_cif;
+static _Atomic int g_prep_barrier_on;
+static pthread_barrier_t g_prep_barrier;
+static pthread_mutex_t g_prep_gate_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_prep_gate_cv = PTHREAD_COND_INITIALIZER;
+static int g_prep_gate_block_on;
+static int g_prep_gate_entered;
+static int g_prep_gate_release;
+
+static void resolve_real_ffi_prep_cif(void)
+{
+    g_real_ffi_prep_cif =
+        (real_ffi_prep_cif_fn)dlsym(RTLD_NEXT, "ffi_prep_cif");
+}
+
+ffi_status ffi_prep_cif(ffi_cif *cif, ffi_abi abi, unsigned int nargs,
+                        ffi_type *rtype, ffi_type **atypes)
+{
+    pthread_once(&g_real_ffi_prep_once, resolve_real_ffi_prep_cif);
+    if (atomic_load_explicit(&g_prep_barrier_on, memory_order_acquire))
+        pthread_barrier_wait(&g_prep_barrier);
+    pthread_mutex_lock(&g_prep_gate_mu);
+    if (g_prep_gate_block_on) {
+        g_prep_gate_entered = 1;
+        pthread_cond_broadcast(&g_prep_gate_cv);
+        while (!g_prep_gate_release)
+            pthread_cond_wait(&g_prep_gate_cv, &g_prep_gate_mu);
+        g_prep_gate_release = 0;
+        g_prep_gate_block_on = 0;
+    }
+    pthread_mutex_unlock(&g_prep_gate_mu);
+    if (g_real_ffi_prep_cif == NULL)
+        return FFI_BAD_ABI;
+    return g_real_ffi_prep_cif(cif, abi, nargs, rtype, atypes);
+}
+
+static int cache_fetch_i_args(int nargs, weft_stub_cif **out)
+{
+    char sig[300];
+    char err[128];
+    weft_sig_parsed *p = NULL;
+    int rc;
+    int i;
+
+    if (nargs < 1 || nargs > 200)
+        return WEFT_ERR_INVALID;
+    sig[0] = 'i';
+    sig[1] = 'F';
+    for (i = 0; i < nargs; i++)
+        sig[2 + i] = 'i';
+    sig[2 + nargs] = '\0';
+    err[0] = '\0';
+    *out = NULL;
+    rc = weft_sig_parse(sig, &p, err, sizeof(err));
+    if (rc != WEFT_OK)
+        return rc;
+    rc = weft_stub_cif_from_sig_cached(p, out, err, sizeof(err));
+    weft_sig_free(p);
+    return rc;
+}
+
+static void test_cif_cache_lru_and_oversize(void)
+{
+    weft_sig_parsed *big = NULL;
+    weft_stub_cif *c1 = NULL;
+    weft_stub_cif *c2 = NULL;
+    weft_stub_cif_cache_stats base;
+    weft_stub_cif_cache_stats st;
+    char err[256];
+    char *sig;
+    size_t off;
+    int i;
+
+    weft_stub_cif_cache_clear();
+    weft_stub_cif_cache_stats_reset();
+    weft_stub_cif_cache_stats_get(&base);
+
+    /* Insert 64 distinct keys, touch key 1, then key 65 must evict key 2. */
+    for (i = 1; i <= 64; i++) {
+        c1 = NULL;
+        CHECK(cache_fetch_i_args(i, &c1) == WEFT_OK);
+        CHECK(c1 != NULL);
+        weft_stub_cif_destroy(c1);
+    }
+    weft_stub_cif_cache_stats_get(&st);
+    CHECK(st.entries == 64);
+    CHECK(st.misses == 64);
+    CHECK(st.published == 64);
+    CHECK(st.evictions == 0);
+
+    c1 = NULL;
+    CHECK(cache_fetch_i_args(1, &c1) == WEFT_OK);
+    weft_stub_cif_destroy(c1);
+    c1 = NULL;
+    CHECK(cache_fetch_i_args(65, &c1) == WEFT_OK);
+    weft_stub_cif_destroy(c1);
+    weft_stub_cif_cache_stats_get(&st);
+    CHECK(st.entries == 64);
+    CHECK(st.hits == 1);
+    CHECK(st.published == 65);
+    CHECK(st.evictions == 1);
+
+    c1 = NULL;
+    CHECK(cache_fetch_i_args(1, &c1) == WEFT_OK);
+    CHECK(c1 != NULL);
+    weft_stub_cif_destroy(c1);
+    weft_stub_cif_cache_stats_get(&st);
+    CHECK(st.hits == 2);
+    CHECK(st.evictions == 1);
+
+    c1 = NULL;
+    CHECK(cache_fetch_i_args(2, &c1) == WEFT_OK);
+    CHECK(c1 != NULL);
+    weft_stub_cif_destroy(c1);
+    weft_stub_cif_cache_stats_get(&st);
+    CHECK(st.misses == 66);
+    CHECK(st.evictions == 2);
+
+    weft_stub_cif_cache_clear();
+    weft_stub_cif_cache_stats_get(&st);
+    CHECK(st.entries == 0);
+    CHECK(st.live_cifs == base.live_cifs);
+
+    /* A legal struct type whose content key exceeds 16 KiB bypasses the cache
+     * without publishing entries or leaking CIF/type-tree objects. */
+    sig = (char *)malloc(4096);
+    CHECK(sig != NULL);
+    if (sig != NULL) {
+        memcpy(sig, "iFH{", 4);
+        off = 4;
+        for (i = 0; i < 256; i++) {
+            memcpy(sig + off, "H{iii}", 6);
+            off += 6;
+        }
+        sig[off++] = '}';
+        sig[off] = '\0';
+        CHECK(parse_ok(sig, &big) == WEFT_OK);
+        free(sig);
+    }
+    if (big == NULL) {
+        weft_stub_cif_cache_clear();
+        return;
+    }
+    weft_stub_cif_cache_clear();
+    weft_stub_cif_cache_stats_reset();
+    weft_stub_cif_cache_stats_get(&base);
+
+    c1 = NULL;
+    c2 = NULL;
+    err[0] = '\0';
+    CHECK(weft_stub_cif_from_sig_cached(big, &c1, err, sizeof(err)) ==
+          WEFT_OK);
+    CHECK(c1 != NULL);
+    weft_stub_cif_cache_stats_get(&st);
+    CHECK(st.bypasses == 1);
+    CHECK(st.published == 0);
+    CHECK(st.misses == 0);
+    CHECK(st.hits == 0);
+    CHECK(st.entries == 0);
+    CHECK(st.live_cifs == base.live_cifs + 1);
+
+    err[0] = '\0';
+    CHECK(weft_stub_cif_from_sig_cached(big, &c2, err, sizeof(err)) ==
+          WEFT_OK);
+    CHECK(c2 != NULL && c2 != c1);
+    weft_stub_cif_cache_stats_get(&st);
+    CHECK(st.bypasses == 2);
+    CHECK(st.published == 0);
+    CHECK(st.entries == 0);
+    CHECK(st.live_cifs == base.live_cifs + 2);
+
+    weft_stub_cif_destroy(c1);
+    weft_stub_cif_destroy(c2);
+    weft_stub_cif_cache_stats_get(&st);
+    CHECK(st.live_cifs == base.live_cifs);
+    weft_sig_free(big);
+}
+
+typedef struct cif_mt_arg {
+    pthread_barrier_t *start;
+    const weft_sig_parsed *sig;
+    weft_stub_cif *cif;
+    int rc;
+    char err[128];
+} cif_mt_arg;
+
+static void *cif_mt_worker(void *opaque)
+{
+    cif_mt_arg *a = (cif_mt_arg *)opaque;
+
+    a->err[0] = '\0';
+    if (a->start != NULL)
+        pthread_barrier_wait(a->start);
+    a->rc = weft_stub_cif_from_sig_cached(a->sig, &a->cif, a->err,
+                                          sizeof(a->err));
+    return NULL;
+}
+
+typedef struct cif_pin_arg {
+    pthread_barrier_t *start;
+    const weft_sig_parsed *sig;
+    int iterations;
+    int ok;
+} cif_pin_arg;
+
+static void *cif_pin_worker(void *opaque)
+{
+    cif_pin_arg *a = (cif_pin_arg *)opaque;
+    int i;
+
+    a->ok = 1;
+    pthread_barrier_wait(a->start);
+    for (i = 0; i < a->iterations; i++) {
+        weft_stub_cif *cif = NULL;
+        weft_abi_value args[2];
+        weft_abi_value ret;
+        char err[128];
+        err[0] = '\0';
+        if (weft_stub_cif_from_sig_cached(a->sig, &cif, err, sizeof(err)) !=
+            WEFT_OK) {
+            a->ok = 0;
+            break;
+        }
+        args[0] = val_int((uint64_t)(i + 1));
+        args[1] = val_int(2);
+        memset(&ret, 0, sizeof(ret));
+        if (weft_stub_cif_call(cif, (void *)f_add_i, args, &ret, err,
+                               sizeof(err)) != WEFT_OK ||
+            ret.kind != WEFT_ABI_VALUE_INT ||
+            ret.u64 != (uint64_t)(i + 3)) {
+            a->ok = 0;
+            weft_stub_cif_destroy(cif);
+            break;
+        }
+        weft_stub_cif_destroy(cif);
+    }
+    return NULL;
+}
+
+static void *cif_clear_worker(void *opaque)
+{
+    cif_pin_arg *a = (cif_pin_arg *)opaque;
+    int i;
+
+    a->ok = 1;
+    pthread_barrier_wait(a->start);
+    for (i = 0; i < a->iterations; i++)
+        weft_stub_cif_cache_clear();
+    return NULL;
+}
+
+static void test_cif_cache_concurrency_and_clear(void)
+{
+    weft_sig_parsed *p = NULL;
+    weft_stub_cif *c1 = NULL;
+    weft_stub_cif *c2 = NULL;
+    weft_stub_cif_cache_stats base;
+    weft_stub_cif_cache_stats st;
+    pthread_barrier_t start_bar;
+    pthread_t th[2];
+    cif_mt_arg mt[2];
+    pthread_t one;
+    cif_mt_arg blocked;
+    cif_pin_arg pins[4];
+    cif_pin_arg clearer;
+    pthread_t pin_th[4];
+    pthread_t clear_th;
+    int i;
+
+    weft_stub_cif_cache_clear();
+    weft_stub_cif_cache_stats_reset();
+    weft_stub_cif_cache_stats_get(&base);
+    CHECK(parse_ok("iFii", &p) == WEFT_OK);
+
+    /* Two concurrent misses on the same key both build, but only one closure
+     * publishes; the loser releases its CIF and both callers share the winner. */
+    pthread_barrier_init(&start_bar, NULL, 2);
+    pthread_barrier_init(&g_prep_barrier, NULL, 2);
+    atomic_store_explicit(&g_prep_barrier_on, 1, memory_order_release);
+    memset(mt, 0, sizeof(mt));
+    for (i = 0; i < 2; i++) {
+        mt[i].start = &start_bar;
+        mt[i].sig = p;
+        mt[i].rc = WEFT_ERR_NOMEM;
+        CHECK(pthread_create(&th[i], NULL, cif_mt_worker, &mt[i]) == 0);
+    }
+    for (i = 0; i < 2; i++)
+        pthread_join(th[i], NULL);
+    atomic_store_explicit(&g_prep_barrier_on, 0, memory_order_release);
+    pthread_barrier_destroy(&g_prep_barrier);
+    pthread_barrier_destroy(&start_bar);
+    CHECK(mt[0].rc == WEFT_OK && mt[1].rc == WEFT_OK);
+    CHECK(mt[0].cif != NULL && mt[0].cif == mt[1].cif);
+    weft_stub_cif_cache_stats_get(&st);
+    CHECK(st.misses == 2);
+    CHECK(st.builds == 2);
+    CHECK(st.published == 1);
+    CHECK(st.losers == 1);
+    CHECK(st.entries == 1);
+    CHECK(st.live_cifs == base.live_cifs + 1);
+    weft_stub_cif_destroy(mt[0].cif);
+    weft_stub_cif_destroy(mt[1].cif);
+    weft_stub_cif_cache_stats_get(&st);
+    CHECK(st.live_cifs == base.live_cifs + 1);
+    weft_stub_cif_cache_clear();
+    weft_stub_cif_cache_stats_get(&st);
+    CHECK(st.entries == 0);
+    CHECK(st.live_cifs == base.live_cifs);
+
+    /* clear() during an out-of-lock build invalidates publication; the built
+     * CIF is still valid for the caller pin and is freed when released. */
+    weft_stub_cif_cache_stats_reset();
+    weft_stub_cif_cache_stats_get(&base);
+    pthread_mutex_lock(&g_prep_gate_mu);
+    g_prep_gate_block_on = 1;
+    g_prep_gate_entered = 0;
+    g_prep_gate_release = 0;
+    pthread_mutex_unlock(&g_prep_gate_mu);
+    memset(&blocked, 0, sizeof(blocked));
+    blocked.sig = p;
+    blocked.rc = WEFT_ERR_NOMEM;
+    CHECK(pthread_create(&one, NULL, cif_mt_worker, &blocked) == 0);
+    pthread_mutex_lock(&g_prep_gate_mu);
+    while (!g_prep_gate_entered)
+        pthread_cond_wait(&g_prep_gate_cv, &g_prep_gate_mu);
+    pthread_mutex_unlock(&g_prep_gate_mu);
+    weft_stub_cif_cache_clear();
+    pthread_mutex_lock(&g_prep_gate_mu);
+    g_prep_gate_release = 1;
+    pthread_cond_broadcast(&g_prep_gate_cv);
+    pthread_mutex_unlock(&g_prep_gate_mu);
+    pthread_join(one, NULL);
+    CHECK(blocked.rc == WEFT_OK && blocked.cif != NULL);
+    weft_stub_cif_cache_stats_get(&st);
+    CHECK(st.misses == 1);
+    CHECK(st.builds == 1);
+    CHECK(st.published == 0);
+    CHECK(st.entries == 0);
+    CHECK(st.clears == 1);
+    CHECK(st.live_cifs == base.live_cifs + 1);
+    weft_stub_cif_destroy(blocked.cif);
+    weft_stub_cif_cache_stats_get(&st);
+    CHECK(st.live_cifs == base.live_cifs);
+
+    /* Concurrent callers pin/call CIFs while another thread repeatedly clears
+     * the cache; refcount/generation handling must not crash or leak. */
+    weft_stub_cif_cache_stats_reset();
+    weft_stub_cif_cache_stats_get(&base);
+    pthread_barrier_init(&start_bar, NULL, 5);
+    memset(pins, 0, sizeof(pins));
+    for (i = 0; i < 4; i++) {
+        pins[i].start = &start_bar;
+        pins[i].sig = p;
+        pins[i].iterations = 150;
+        CHECK(pthread_create(&pin_th[i], NULL, cif_pin_worker, &pins[i]) ==
+              0);
+    }
+    clearer.start = &start_bar;
+    clearer.iterations = 150;
+    clearer.ok = 0;
+    CHECK(pthread_create(&clear_th, NULL, cif_clear_worker, &clearer) == 0);
+    for (i = 0; i < 4; i++)
+        pthread_join(pin_th[i], NULL);
+    pthread_join(clear_th, NULL);
+    pthread_barrier_destroy(&start_bar);
+    for (i = 0; i < 4; i++)
+        CHECK(pins[i].ok == 1);
+    weft_stub_cif_cache_clear();
+    weft_stub_cif_cache_stats_get(&st);
+    CHECK(st.entries == 0);
+    CHECK(st.live_cifs == base.live_cifs);
+    CHECK(st.clears >= 150);
+
+    c1 = NULL;
+    (void)c2;
+    CHECK(cache_fetch_i_args(3, &c1) == WEFT_OK);
+    CHECK(c1 != NULL);
+    weft_stub_cif_destroy(c1);
+    weft_stub_cif_cache_clear();
+    weft_sig_free(p);
+}
+
+static void test_cif_cache_after_fork_and_leak(void)
+{
+    weft_sig_parsed *p = NULL;
+    weft_stub_cif *cif = NULL;
+    weft_stub_cif_cache_stats before;
+    weft_stub_cif_cache_stats after;
+    struct mallinfo2 m0;
+    struct mallinfo2 m1;
+    char sig[256];
+    size_t off;
+    int i;
+
+    /* after_fork drops cached entries and resets the lock/generation. */
+    weft_stub_cif_cache_clear();
+    weft_stub_cif_cache_stats_get(&before);
+    CHECK(parse_ok("iFii", &p) == WEFT_OK);
+    cif = NULL;
+    {
+        char err[128];
+        err[0] = '\0';
+        CHECK(weft_stub_cif_from_sig_cached(p, &cif, err, sizeof(err)) ==
+              WEFT_OK);
+    }
+    CHECK(cif != NULL);
+    weft_stub_cif_destroy(cif);
+    weft_stub_cif_cache_stats_get(&before);
+    CHECK(before.entries == 1);
+    weft_stub_cif_cache_after_fork();
+    weft_stub_cif_cache_stats_get(&after);
+    CHECK(after.entries == 0);
+    CHECK(after.after_forks == before.after_forks + 1);
+    CHECK(after.live_cifs == before.live_cifs - 1);
+    cif = NULL;
+    {
+        char err[128];
+        err[0] = '\0';
+        CHECK(weft_stub_cif_from_sig_cached(p, &cif, err, sizeof(err)) ==
+              WEFT_OK);
+    }
+    CHECK(cif != NULL);
+    weft_stub_cif_destroy(cif);
+    weft_sig_free(p);
+
+    /* Repeated build/destroy of a nontrivial nested type tree under cache
+     * clears must release all CIF/type-tree allocations. */
+    memcpy(sig, "iFH{", 4);
+    off = 4;
+    for (i = 0; i < 16; i++) {
+        memcpy(sig + off, "H{iii}", 6);
+        off += 6;
+    }
+    sig[off++] = '}';
+    sig[off] = '\0';
+    p = NULL;
+    CHECK(parse_ok(sig, &p) == WEFT_OK);
+    if (p != NULL) {
+        weft_stub_cif_cache_clear();
+        weft_stub_cif_cache_stats_get(&before);
+        malloc_trim(0);
+        m0 = mallinfo2();
+        for (i = 0; i < 512; i++) {
+            char err[128];
+            weft_stub_cif *c = NULL;
+            err[0] = '\0';
+            if (weft_stub_cif_from_sig_cached(p, &c, err, sizeof(err)) !=
+                WEFT_OK) {
+                CHECK(0);
+                break;
+            }
+            weft_stub_cif_destroy(c);
+            weft_stub_cif_cache_clear();
+        }
+        malloc_trim(0);
+        m1 = mallinfo2();
+        weft_stub_cif_cache_stats_get(&after);
+        CHECK(after.entries == 0);
+        CHECK(after.live_cifs == before.live_cifs);
+        CHECK(m1.uordblks <= m0.uordblks + 64u * 1024u);
+        weft_sig_free(p);
+    }
+}
+
+static void test_cif_cache_lifecycle(void)
+{
+    weft_sig_parsed *p = NULL;
+    weft_stub_cif *c1 = NULL;
+    weft_stub_cif *c2 = NULL;
+    struct S8 s = { 10, 20 };
+    struct S8 r;
+    weft_abi_value args[1];
+    weft_abi_value ret;
+    char err[256];
+
+    /* Cached CIF deep-copies its type tree: freeing the source AST after
+     * cache insertion must not affect subsequent calls. */
+    CHECK(parse_ok("H{ii}FH{ii}", &p) == WEFT_OK);
+    err[0] = '\0';
+    CHECK(weft_stub_cif_from_sig_cached(p, &c1, err, sizeof(err)) ==
+          WEFT_OK);
+    weft_sig_free(p);
+    p = NULL;
+    args[0] = val_mem(&s, sizeof(s));
+    memset(&ret, 0, sizeof(ret));
+    CHECK(weft_stub_cif_call(c1, (void *)f_s8, args, &ret, err,
+                             sizeof(err)) == WEFT_OK);
+    CHECK(ret.kind == WEFT_ABI_VALUE_MEMORY && ret.size == 8);
+    memset(&r, 0, sizeof(r));
+    memcpy(&r, ret.bytes, sizeof(r));
+    CHECK(r.a == 11 && r.b == 22);
+
+    /* Same content fingerprint returns the shared cached CIF; releasing one
+     * caller pin (destroy) must keep it valid for the other in-flight/pinned
+     * user, then explicit destroy releases the caller refs. */
+    CHECK(parse_ok("H{ii}FH{ii}", &p) == WEFT_OK);
+    CHECK(weft_stub_cif_from_sig_cached(p, &c2, err, sizeof(err)) ==
+          WEFT_OK);
+    CHECK(c2 == c1);
+    weft_sig_free(p);
+    p = NULL;
+    weft_stub_cif_destroy(c1);
+    memset(&ret, 0, sizeof(ret));
+    CHECK(weft_stub_cif_call(c2, (void *)f_s8, args, &ret, err,
+                             sizeof(err)) == WEFT_OK);
+    weft_stub_cif_destroy(c2);
+    weft_stub_cif_cache_clear();
+
+    /* Cache remains usable after clear (rebuild). */
+    CHECK(parse_ok("H{ii}FH{ii}", &p) == WEFT_OK);
+    c1 = NULL;
+    err[0] = '\0';
+    CHECK(weft_stub_cif_from_sig_cached(p, &c1, err, sizeof(err)) ==
+          WEFT_OK);
+    weft_sig_free(p);
+    memset(&ret, 0, sizeof(ret));
+    CHECK(weft_stub_cif_call(c1, (void *)f_s8, args, &ret, err,
+                             sizeof(err)) == WEFT_OK);
+    weft_stub_cif_destroy(c1);
+    weft_stub_cif_cache_clear();
+}
+
 static void test_closures(void)
 {
     weft_sig_parsed *p = NULL;
@@ -1476,6 +2008,10 @@ int main(void)
     test_call_scalars();
     test_call_structs_unions();
     test_call_varargs();
+    test_cif_cache_lifecycle();
+    test_cif_cache_lru_and_oversize();
+    test_cif_cache_concurrency_and_clear();
+    test_cif_cache_after_fork_and_leak();
     test_closures();
 
     printf("ffi_stub tests: %d passed, %d failed, %d skipped\n",

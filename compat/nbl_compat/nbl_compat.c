@@ -492,6 +492,8 @@ Nbl *nbl_load(int tr_mode, const char *nbl_lib_base,
     env_paths = env_nonempty("WEFT_NBL_LIBRARY_PATH",
                              "NBL_GUEST_LIBRARY_PATH");
     memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = sizeof(cfg);
+    cfg.abi_version = WEFT_ABI_VERSION;
     if (env_paths != NULL) {
         if (snprintf(g_lib_paths, sizeof(g_lib_paths), "%s", env_paths) <
             (int)sizeof(g_lib_paths))

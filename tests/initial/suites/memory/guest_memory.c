@@ -9,6 +9,17 @@
  *   mem_alloc_probe         (LFL)   guest malloc address
  *   mem_free_probe          (vFp)   guest free
  *   mem_access_illegal      (iFL)   dereference an unmapped address
+ *   mem_madvise             (iFLLi) guest madvise() with errno result
+ *   mem_posix_madvise       (iFLLi) guest posix_madvise() return value
+ *   mem_guest_madvise_check (iFv)   legal guest mmap + MADV_DONTNEED check
+ *   mem_brk_current         (LFv)   guest current brk address
+ *   mem_brk_probe           (iFiLL) read/write at current brk + offset
+ *   mem_brk_grow_probe      (iFl)   legal guest sbrk growth/shrink probe
+ *   mem_brk_grow_shrink_access (iFliL) access old brk after shrink
+ *
+ * The brk probes take a shared `marker` address and set it immediately before
+ * the out-of-bounds access so the parent can distinguish a real target fault
+ * from a setup-stage crash.
  */
 #define _GNU_SOURCE
 
@@ -200,4 +211,353 @@ EXPORT int mem_access_illegal(uintptr_t addr)
     volatile unsigned char *p = (volatile unsigned char *)addr;
     *p = 0x5a;
     return (int)*p;
+}
+
+EXPORT int mem_madvise(uintptr_t addr, size_t len, int advice)
+{
+    errno = 0;
+    if (madvise((void *)addr, len, advice) != 0)
+        return errno != 0 ? errno : 1;
+    return 0;
+}
+
+EXPORT int mem_posix_madvise(uintptr_t addr, size_t len, int advice)
+{
+    return posix_madvise((void *)addr, len, advice);
+}
+
+EXPORT int mem_guest_madvise_check(void)
+{
+    const size_t len = 64 * 1024;
+    unsigned char *p = (unsigned char *)mmap(NULL, len,
+                                             PROT_READ | PROT_WRITE,
+                                             MAP_PRIVATE | MAP_ANONYMOUS,
+                                             -1, 0);
+    size_t i;
+
+    if (p == MAP_FAILED)
+        return -(errno != 0 ? errno : 1);
+    for (i = 0; i < len; i++)
+        p[i] = (unsigned char)(0x31u + (unsigned char)i);
+    if (madvise(p, len, MADV_DONTNEED) != 0) {
+        int err = errno != 0 ? errno : 1;
+        munmap(p, len);
+        return -err;
+    }
+    /* A legal guest anonymous mapping may be discarded and must read zero. */
+    for (i = 0; i < len; i++) {
+        if (p[i] != 0) {
+            munmap(p, len);
+            return -2;
+        }
+    }
+    if (posix_madvise(p, len, POSIX_MADV_DONTNEED) != 0) {
+        munmap(p, len);
+        return -3;
+    }
+    munmap(p, len);
+    return 0;
+}
+
+EXPORT int mem_brk_fixed_remap_shrink(int64_t grow, uintptr_t out_old)
+{
+    void *old;
+    void *grown;
+    void *q;
+    uintptr_t target;
+    size_t i;
+
+    if (grow <= 0 || out_old == 0)
+        return -1;
+    old = sbrk(0);
+    if (old == (void *)-1)
+        return -2;
+    grown = sbrk((intptr_t)grow);
+    if (grown == (void *)-1)
+        return -3;
+    target = (uintptr_t)old + 0x4000u;
+    q = mmap((void *)target, 0x4000u, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (q == MAP_FAILED) {
+        int err = errno;
+        (void)sbrk(-(intptr_t)grow);
+        return -(10 + err);
+    }
+    if (q != (void *)target) {
+        (void)sbrk(-(intptr_t)grow);
+        return -4;
+    }
+    for (i = 0; i < 0x4000u; i++)
+        ((unsigned char *)q)[i] = (unsigned char)(0x70u + i * 13u);
+    if (mprotect(q, 0x4000u, PROT_READ) != 0) {
+        int err = errno;
+        (void)sbrk(-(intptr_t)grow);
+        return -(60 + err);
+    }
+    if (sbrk(-(intptr_t)grow) == (void *)-1)
+        return -5;
+    *(uint64_t *)out_old = (uint64_t)(uintptr_t)old;
+    return 0;
+}
+
+EXPORT int mem_madvise_advice_edge(void)
+{
+    const size_t len = 64 * 1024;
+    unsigned char *p = (unsigned char *)mmap(NULL, len,
+                                             PROT_READ | PROT_WRITE,
+                                             MAP_PRIVATE | MAP_ANONYMOUS,
+                                             -1, 0);
+    if (p == MAP_FAILED)
+        return -1;
+    errno = 0;
+    if (madvise(p, 0, 0x7fffffff) == 0 || errno != EINVAL) {
+        munmap(p, len);
+        return -2;
+    }
+    errno = 0;
+    if (madvise(p, 0, MADV_DONTNEED) != 0) {
+        munmap(p, len);
+        return -3;
+    }
+#ifdef MADV_DONTNEED_LOCKED
+    errno = 0;
+    if (madvise(p, 0, MADV_DONTNEED_LOCKED) != 0) {
+        munmap(p, len);
+        return -4;
+    }
+#endif
+    munmap(p, len);
+    return 0;
+}
+
+EXPORT int mem_madvise_dontneed_locked_partial(void)
+{
+#ifdef MADV_DONTNEED_LOCKED
+    const size_t len = 64 * 1024;
+    unsigned char *p = (unsigned char *)mmap(NULL, len,
+                                             PROT_READ | PROT_WRITE,
+                                             MAP_PRIVATE | MAP_ANONYMOUS,
+                                             -1, 0);
+    size_t i;
+    if (p == MAP_FAILED)
+        return -1;
+    for (i = 0; i < len; i++)
+        p[i] = (unsigned char)(0x5au ^ (unsigned char)(i * 7u));
+    if (madvise(p + 4096, 4096, MADV_DONTNEED_LOCKED) != 0) {
+        int err = errno;
+        munmap(p, len);
+        return -(100 + err);
+    }
+    for (i = 4096; i < 8192; i++) {
+        if (p[i] != 0) {
+            munmap(p, len);
+            return -2;
+        }
+    }
+    for (i = 0; i < len; i++) {
+        if (i >= 4096 && i < 8192)
+            continue;
+        if (p[i] != (unsigned char)(0x5au ^ (unsigned char)(i * 7u))) {
+            munmap(p, len);
+            return -3;
+        }
+    }
+    munmap(p, len);
+#endif
+    return 0;
+}
+
+EXPORT int mem_madvise_shared_dontneed(void)
+{
+    const size_t len = 64 * 1024;
+    unsigned char *p = (unsigned char *)mmap(NULL, len,
+                                             PROT_READ | PROT_WRITE,
+                                             MAP_SHARED | MAP_ANONYMOUS,
+                                             -1, 0);
+    size_t i;
+    if (p == MAP_FAILED)
+        return -1;
+    for (i = 0; i < len; i++)
+        p[i] = (unsigned char)(0xa5u ^ (unsigned char)(i * 3u));
+    if (madvise(p + 4096, 4096, MADV_DONTNEED) != 0) {
+        int err = errno;
+        munmap(p, len);
+        return -(20 + err);
+    }
+    for (i = 0; i < len; i++) {
+        if (p[i] != (unsigned char)(0xa5u ^ (unsigned char)(i * 3u))) {
+            munmap(p, len);
+            return -2;
+        }
+    }
+    if (madvise(p, len, MADV_DONTNEED) != 0) {
+        int err = errno;
+        munmap(p, len);
+        return -(30 + err);
+    }
+    for (i = 0; i < len; i++) {
+        if (p[i] != (unsigned char)(0xa5u ^ (unsigned char)(i * 3u))) {
+            munmap(p, len);
+            return -3;
+        }
+    }
+    munmap(p, len);
+    return 0;
+}
+
+EXPORT int mem_madvise_mixed_file(int fd)
+{
+    const size_t len = 128 * 1024;
+    unsigned char *p = (unsigned char *)mmap(NULL, len,
+                                             PROT_READ | PROT_WRITE,
+                                             MAP_PRIVATE | MAP_ANONYMOUS,
+                                             -1, 0);
+    void *q;
+    size_t i;
+    int err;
+    if (p == MAP_FAILED)
+        return -1;
+    for (i = 0; i < len; i++)
+        p[i] = 0x5a;
+    q = mmap(p + 0x4000, 0x4000, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_FIXED, fd, 0);
+    if (q == MAP_FAILED) {
+        err = errno;
+        munmap(p, len);
+        return -(100 + err);
+    }
+    if (q != p + 0x4000) {
+        munmap(p, len);
+        return -5;
+    }
+    for (i = 0; i < 0x4000; i++)
+        ((unsigned char *)q)[i] = 0xaa;
+    errno = 0;
+    if (madvise(p + 0x1000, 0x10000, MADV_DONTNEED) == 0) {
+        munmap(p, len);
+        return -6;
+    }
+    err = errno;
+    if (err != EPERM && err != EINVAL && err != ENOMEM) {
+        munmap(p, len);
+        return -7;
+    }
+    if (p[0x1000] != 0x5a) {
+        munmap(p, len);
+        return -8;
+    }
+    if (p[0x4000] != 0xaa || p[0x4fff] != 0xaa) {
+        munmap(p, len);
+        return -9;
+    }
+    munmap(p, len);
+    return 0;
+}
+
+static int mem_elf_probe_target(void)
+{
+    return 0x1234;
+}
+
+EXPORT int mem_madvise_elf_reject(void)
+{
+    uintptr_t page = (uintptr_t)&mem_elf_probe_target &
+                     ~(uintptr_t)(4096 - 1);
+    errno = 0;
+    if (madvise((void *)page, 4096, MADV_DONTNEED) == 0)
+        return -1;
+    if (errno != EPERM && errno != EINVAL && errno != ENOMEM)
+        return -2;
+    if (mem_elf_probe_target() != 0x1234)
+        return -3;
+    return 0;
+}
+
+EXPORT uint64_t mem_brk_current(void)
+{
+    void *cur = sbrk(0);
+    if (cur == (void *)-1)
+        return 0;
+    return (uint64_t)(uintptr_t)cur;
+}
+
+EXPORT int mem_brk_probe(int write_flag, uint64_t offset, uintptr_t marker)
+{
+    uintptr_t cur = (uintptr_t)sbrk(0);
+    volatile unsigned char *p;
+
+    if (cur == (uintptr_t)-1 || cur == 0)
+        return -1;
+    if (marker != 0)
+        __atomic_store_n((unsigned char *)marker, 0xa5, __ATOMIC_RELEASE);
+    p = (volatile unsigned char *)(cur + (uintptr_t)offset);
+    if (write_flag) {
+        *p = 0x5a;
+        return *p == 0x5a ? 0 : -2;
+    }
+    (void)*p;
+    return 0;
+}
+
+EXPORT int mem_brk_grow_probe(int64_t grow)
+{
+    void *old;
+    void *grown;
+    volatile unsigned char *p;
+    uint64_t off;
+
+    if (grow <= 0)
+        return -1;
+    old = sbrk(0);
+    if (old == (void *)-1)
+        return -2;
+    grown = sbrk((intptr_t)grow);
+    if (grown == (void *)-1)
+        return -(errno != 0 ? errno : 3);
+    /* Exercise every newly added page plus a non-page-aligned tail byte. */
+    for (off = 0; off < (uint64_t)grow; off += 4096u) {
+        p = (volatile unsigned char *)((uintptr_t)old + (uintptr_t)off);
+        *p = (unsigned char)(0x40u + (off / 4096u));
+        if (*p != (unsigned char)(0x40u + (off / 4096u)))
+            return -4;
+    }
+    p = (volatile unsigned char *)((uintptr_t)old + (uintptr_t)grow - 1u);
+    *p = 0x5a;
+    if (*p != 0x5a)
+        return -4;
+    if (sbrk(-(intptr_t)grow) == (void *)-1)
+        return -5;
+    return 0;
+}
+
+EXPORT int mem_brk_grow_shrink_access(int64_t grow, int write_flag,
+                                      uintptr_t marker)
+{
+    void *old;
+    void *grown;
+    volatile unsigned char *p;
+
+    if (grow <= 0)
+        return -1;
+    old = sbrk(0);
+    if (old == (void *)-1)
+        return -2;
+    grown = sbrk((intptr_t)grow);
+    if (grown == (void *)-1)
+        return -(errno != 0 ? errno : 3);
+    p = (volatile unsigned char *)((uintptr_t)old + (uintptr_t)grow - 1u);
+    *p = 0x5a;
+    if (*p != 0x5a)
+        return -4;
+    if (sbrk(-(intptr_t)grow) == (void *)-1)
+        return -5;
+    if (marker != 0)
+        __atomic_store_n((unsigned char *)marker, 0xa5, __ATOMIC_RELEASE);
+    p = (volatile unsigned char *)old;
+    if (write_flag) {
+        *p = 0x6b;
+        return *p == 0x6b ? 0 : -6;
+    }
+    (void)*p;
+    return 0;
 }

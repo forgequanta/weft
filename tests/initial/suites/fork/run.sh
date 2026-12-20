@@ -48,7 +48,10 @@ if [ "${WEFT_NO_FORK:-0}" != "0" ] && [ "${WEFT_NO_FORK:-0}" != "" ]; then
 fi
 
 CC_BIN="${CC:-cc}"
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/weft-fork.XXXXXX")"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/weft-fork.XXXXXX")" || {
+    echo "[FAIL] fork.setup: mktemp failed under ${TMPDIR:-/tmp}" >&2
+    exit 1
+}
 cleanup() {
     rm -rf "$TMP_DIR"
 }
@@ -81,7 +84,8 @@ if [ ! -f "$BUILD_DIR/libweft.so" ]; then
 fi
 
 if ! "$CC_BIN" "$HOST_OBJ" \
-    -L "$BUILD_DIR" -Wl,-rpath,"$BUILD_DIR" -lweft \
+    -Wl,--export-dynamic -L "$BUILD_DIR" -Wl,-rpath,"$BUILD_DIR" -lweft \
+    -ldl -pthread \
     -o "$HOST_BIN"; then
     echo "[FAIL] fork.link: failed to link host runner against $BUILD_DIR/libweft.so"
     exit 1
@@ -94,7 +98,7 @@ fi
 
 TIMEOUT_BIN="${TIMEOUT:-timeout}"
 if command -v "$TIMEOUT_BIN" >/dev/null 2>&1; then
-    "$TIMEOUT_BIN" 75 "$HOST_BIN" "${RUN_ARGS[@]}"
+    "$TIMEOUT_BIN" -k 5 75 "$HOST_BIN" "${RUN_ARGS[@]}"
     rc=$?
     if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
         echo "[FAIL] fork.timeout: runner timed out after 75s"

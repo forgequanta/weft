@@ -6,6 +6,7 @@
  * box64 AddBridge+addAlternate without touching box64 here.
  */
 #include "bridge/weft_bridge.h"
+#include "stub/weft_stub.h"
 
 #include <stdint.h>
 
@@ -23,14 +24,14 @@ static int bind_mock_bridge(weft_registry *reg, const void *entry,
                                     0);
 }
 
-/* Bind the mock bridge; if this was a newly-created entry and binding fails,
- * roll the registration back so failed registrations have no visible state. */
+/* Bind the mock bridge; only roll back an entry this call atomically created
+ * and only while no concurrent thread has already published a binding. */
 static int bind_mock_bridge_rollback(weft_registry *reg, const void *entry,
-                                     const char *name, int existed)
+                                     const char *name, int created)
 {
     int rc = bind_mock_bridge(reg, entry, name);
-    if (rc != WEFT_OK && !existed)
-        (void)weft_registry_unregister(reg, entry, name);
+    if (rc != WEFT_OK && created)
+        (void)weft_registry_unregister_if_unbound(reg, entry, name);
     return rc;
 }
 
@@ -40,19 +41,15 @@ int weft_hostfunc_register(weft_registry *reg, const void *entry,
 {
     weft_reg_entry *e = NULL;
     int rc;
-    int existed = 0;
+    int created = 0;
 
     if (out != NULL)
         *out = NULL;
-    {
-        const weft_reg_entry *prev = NULL;
-        existed = weft_registry_find_by_name(reg, name, WEFT_REG_KIND_ANY,
-                                             &prev) == WEFT_OK;
-    }
-    rc = weft_registry_register_func(reg, entry, name, signature, &e);
+    rc = weft_registry_register_func_ex(reg, entry, name, signature, &e,
+                                        &created);
     if (rc != WEFT_OK)
         return rc;
-    rc = bind_mock_bridge_rollback(reg, entry, name, existed);
+    rc = bind_mock_bridge_rollback(reg, entry, name, created);
     if (rc != WEFT_OK)
         return rc;
     if (out != NULL)
@@ -67,20 +64,15 @@ int weft_hostfunc_register_with_callback(
 {
     weft_reg_entry *e = NULL;
     int rc;
-    int existed = 0;
+    int created = 0;
 
     if (out != NULL)
         *out = NULL;
-    {
-        const weft_reg_entry *prev = NULL;
-        existed = weft_registry_find_by_name(reg, name, WEFT_REG_KIND_ANY,
-                                             &prev) == WEFT_OK;
-    }
-    rc = weft_registry_register_func_with_callback(
-        reg, entry, name, signature, c_entry, c_signature, &e);
+    rc = weft_registry_register_func_with_callback_ex(
+        reg, entry, name, signature, c_entry, c_signature, &e, &created);
     if (rc != WEFT_OK)
         return rc;
-    rc = bind_mock_bridge_rollback(reg, entry, name, existed);
+    rc = bind_mock_bridge_rollback(reg, entry, name, created);
     if (rc != WEFT_OK)
         return rc;
     if (out != NULL)
@@ -95,21 +87,16 @@ int weft_hostfunc_register_with_callback_arg(
 {
     weft_reg_entry *e = NULL;
     int rc;
-    int existed = 0;
+    int created = 0;
 
     if (out != NULL)
         *out = NULL;
-    {
-        const weft_reg_entry *prev = NULL;
-        existed = weft_registry_find_by_name(reg, name, WEFT_REG_KIND_ANY,
-                                             &prev) == WEFT_OK;
-    }
-    rc = weft_registry_register_func_with_callback_arg(
+    rc = weft_registry_register_func_with_callback_arg_ex(
         reg, entry, name, signature, c_entry, c_signature, callback_arg_index,
-        &e);
+        &e, &created);
     if (rc != WEFT_OK)
         return rc;
-    rc = bind_mock_bridge_rollback(reg, entry, name, existed);
+    rc = bind_mock_bridge_rollback(reg, entry, name, created);
     if (rc != WEFT_OK)
         return rc;
     if (out != NULL)
@@ -124,23 +111,18 @@ int weft_hostfunc_register_with_vaargs_policy(
 {
     weft_reg_entry *e = NULL;
     int rc;
-    int existed = 0;
+    int created = 0;
 
     if (out != NULL)
         *out = NULL;
-    {
-        const weft_reg_entry *prev = NULL;
-        existed = weft_registry_find_by_name(reg, name, WEFT_REG_KIND_ANY,
-                                             &prev) == WEFT_OK;
-    }
-    rc = weft_registry_register_func_with_vaargs_policy(
+    rc = weft_registry_register_func_with_vaargs_policy_ex(
         reg, entry, name, signature, policy, vaargs_type, include_terminator,
-        &e);
+        &e, &created);
     if (rc != WEFT_OK)
         return rc;
     /* Policy-only metadata has no callback c_entry; binding a token still
      * makes it visible to symbol resolution/dispatch diagnostics. */
-    rc = bind_mock_bridge_rollback(reg, entry, name, existed);
+    rc = bind_mock_bridge_rollback(reg, entry, name, created);
     if (rc != WEFT_OK)
         return rc;
     if (out != NULL)
@@ -155,23 +137,19 @@ int weft_hostfunc_register_bridge(weft_registry *reg, const void *entry,
 {
     weft_reg_entry *e = NULL;
     int rc;
-    int existed = 0;
+    int created = 0;
 
     if (out != NULL)
         *out = NULL;
-    {
-        const weft_reg_entry *prev = NULL;
-        existed = weft_registry_find_by_name(reg, name, WEFT_REG_KIND_ANY,
-                                             &prev) == WEFT_OK;
-    }
-    rc = weft_registry_register_func(reg, entry, name, signature, &e);
+    rc = weft_registry_register_func_ex(reg, entry, name, signature, &e,
+                                        &created);
     if (rc != WEFT_OK)
         return rc;
     if (guest_bridge != NULL) {
         rc = weft_registry_set_bridge(reg, entry, name, guest_bridge, token);
         if (rc != WEFT_OK) {
-            if (!existed)
-                (void)weft_registry_unregister(reg, entry, name);
+            if (created)
+                (void)weft_registry_unregister_if_unbound(reg, entry, name);
             return rc;
         }
     }
@@ -190,7 +168,10 @@ int weft_hostfunc_bind_bridge(weft_registry *reg, const void *entry,
 int weft_hostfunc_unregister(weft_registry *reg, const void *entry,
                              const char *name)
 {
-    return weft_registry_unregister(reg, entry, name);
+    int rc = weft_registry_unregister(reg, entry, name);
+    if (rc == WEFT_OK)
+        weft_stub_cif_cache_clear();
+    return rc;
 }
 
 int weft_hostfunc_find_by_name(weft_registry *reg, const char *name,

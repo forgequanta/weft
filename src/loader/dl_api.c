@@ -19,22 +19,22 @@
 
 typedef struct weft_dlapi_ctx_node {
     const weft_ctx *ctx;
-    uint64_t id;
     weft_dlapi_ops ops;
     int has_ops;
     void **handles;
     size_t handle_count;
     size_t handle_cap;
     struct weft_dlapi_ctx_node *next;
+    unsigned active_ops; /* copied ops hooks currently executing */
+    int clearing_ops;    /* quiesce gate for set/clear/error_destroy */
 } weft_dlapi_ctx_node;
 
 static pthread_mutex_t g_registry_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_registry_cond = PTHREAD_COND_INITIALIZER;
 static weft_dlapi_ctx_node *g_registry;
-static uint64_t g_next_ctx_id = 2;
 
-/* Reserved default context (NULL) with stable generation id 1. */
-static weft_dlapi_ctx_node g_default_node = {
-    NULL, 1, {NULL, NULL, NULL}, 0, NULL, 0, 0, NULL};
+/* Reserved default context (NULL) for handles/ops routing. */
+static weft_dlapi_ctx_node g_default_node;
 
 static weft_dlapi_ctx_node *registry_find_locked(const weft_ctx *ctx)
 {
@@ -63,12 +63,23 @@ static weft_dlapi_ctx_node *registry_find_or_create_locked(const weft_ctx *ctx,
         return NULL;
     }
     node->ctx = ctx;
-    node->id = g_next_ctx_id++;
     node->next = g_registry;
     g_registry = node;
     if (status)
         *status = WEFT_OK;
     return node;
+}
+
+/* Caller holds g_registry_lock: block new hook starts and wait until every
+ * already-copied ops hook returns before clearing/freeing ops state. */
+static void node_quiesce_locked(weft_dlapi_ctx_node *node)
+{
+    if (node == NULL)
+        return;
+    node->clearing_ops = 1;
+    while (node->active_ops > 0)
+        pthread_cond_wait(&g_registry_cond, &g_registry_lock);
+    node->clearing_ops = 0;
 }
 
 static void node_clear_payload(weft_dlapi_ctx_node *node)
@@ -86,7 +97,7 @@ static void node_clear_payload(weft_dlapi_ctx_node *node)
 /* ------------------------------------------------------------------------- */
 
 typedef struct weft_dlapi_error_slot {
-    uint64_t ctx_id;
+    uintptr_t key;
     uint64_t last_used;
     int used;
     int has_error;
@@ -97,23 +108,29 @@ static _Thread_local weft_dlapi_error_slot
     g_tls_slots[WEFT_DLAPI_TLS_SLOTS];
 static _Thread_local uint64_t g_tls_clock;
 
-static weft_dlapi_error_slot *slot_find_locked(uint64_t ctx_id, int create)
+/* Fixed-capacity thread-local error slots keyed directly by the opaque ctx
+ * pointer value (0 is reserved for the global/NULL context). No global dl_api
+ * node or heap allocation is ever created just to store an error message,
+ * including for forged or already-unloaded handles. Because keys are pointer
+ * values without a generation token (keeping the signal fast path lock-free),
+ * a persistent-handle reload clears the current thread's ctx slot in
+ * context.c; another thread's stale slot for the same pointer key is a known
+ * documented boundary that is overwritten on its next use of that key. */
+static weft_dlapi_error_slot *slot_find_key(uintptr_t key, int create)
 {
     size_t i;
     weft_dlapi_error_slot *empty = NULL;
     weft_dlapi_error_slot *oldest = NULL;
 
-    if (ctx_id == 0)
-        return NULL;
     for (i = 0; i < WEFT_DLAPI_TLS_SLOTS; i++) {
         weft_dlapi_error_slot *slot = &g_tls_slots[i];
-        if (slot->used && slot->ctx_id == ctx_id) {
+        if (slot->used && slot->key == key) {
             slot->last_used = ++g_tls_clock;
             return slot;
         }
-        if (!slot->used && !empty)
+        if (!slot->used && empty == NULL)
             empty = slot;
-        if (!oldest || slot->last_used < oldest->last_used)
+        if (oldest == NULL || slot->last_used < oldest->last_used)
             oldest = slot;
     }
     if (!create)
@@ -123,44 +140,21 @@ static weft_dlapi_error_slot *slot_find_locked(uint64_t ctx_id, int create)
         weft_dlapi_error_slot *slot = empty ? empty : oldest;
         memset(slot, 0, sizeof(*slot));
         slot->used = 1;
-        slot->ctx_id = ctx_id;
+        slot->key = key;
         slot->last_used = ++g_tls_clock;
         return slot;
     }
 }
 
-static void slot_clear_id(uint64_t ctx_id)
+static void slot_clear_key(uintptr_t key)
 {
     size_t i;
 
-    if (ctx_id == 0)
-        return;
     for (i = 0; i < WEFT_DLAPI_TLS_SLOTS; i++) {
         weft_dlapi_error_slot *slot = &g_tls_slots[i];
-        if (slot->used && slot->ctx_id == ctx_id) {
+        if (slot->used && slot->key == key)
             memset(slot, 0, sizeof(*slot));
-            return;
-        }
     }
-}
-
-static uint64_t error_ctx_id(const weft_ctx *ctx, int create, int *status)
-{
-    weft_dlapi_ctx_node *node;
-    uint64_t id = 0;
-
-    if (status)
-        *status = WEFT_OK;
-    if (ctx == NULL)
-        return g_default_node.id;
-
-    pthread_mutex_lock(&g_registry_lock);
-    node = create ? registry_find_or_create_locked(ctx, status)
-                  : registry_find_locked(ctx);
-    if (node)
-        id = node->id;
-    pthread_mutex_unlock(&g_registry_lock);
-    return id;
 }
 
 static void buf_printf(char *buf, size_t len, const char *fmt, ...)
@@ -181,23 +175,27 @@ static void buf_printf(char *buf, size_t len, const char *fmt, ...)
 
 int weft_dlapi_error_init(const weft_ctx *ctx)
 {
-    int status = WEFT_OK;
-
-    pthread_mutex_lock(&g_registry_lock);
-    (void)registry_find_or_create_locked(ctx, &status);
-    pthread_mutex_unlock(&g_registry_lock);
-    return status;
+    /* Error storage is fixed thread-local state keyed by pointer value; no
+     * per-context global node needs to be created here. */
+    (void)ctx;
+    return WEFT_OK;
 }
 
 void weft_dlapi_error_destroy(const weft_ctx *ctx)
 {
-    uint64_t id = 0;
     weft_dlapi_ctx_node *node;
     weft_dlapi_ctx_node *prev = NULL;
 
+    /* Clear the current thread's error slot for this key. Other threads'
+     * slots for the same pointer are harmlessly overwritten on reuse. */
+    slot_clear_key((uintptr_t)ctx);
+
+    /* Handles/ops still live in the route registry; remove any node there.
+     * Quiesce in-flight copied ops hooks before freeing ops.user/handles so
+     * callers may release ops.user once error_destroy returns. */
     pthread_mutex_lock(&g_registry_lock);
     if (ctx == NULL) {
-        id = g_default_node.id;
+        node_quiesce_locked(&g_default_node);
         node_clear_payload(&g_default_node);
     } else {
         for (node = g_registry; node; prev = node, node = node->next) {
@@ -205,7 +203,7 @@ void weft_dlapi_error_destroy(const weft_ctx *ctx)
                 break;
         }
         if (node) {
-            id = node->id;
+            node_quiesce_locked(node);
             if (prev)
                 prev->next = node->next;
             else
@@ -215,24 +213,16 @@ void weft_dlapi_error_destroy(const weft_ctx *ctx)
         }
     }
     pthread_mutex_unlock(&g_registry_lock);
-
-    if (id != 0)
-        slot_clear_id(id);
 }
 
 int weft_dlapi_error_set_v(const weft_ctx *ctx, const char *fmt, va_list ap)
 {
-    uint64_t id;
-    int status = WEFT_OK;
     weft_dlapi_error_slot *slot;
 
     if (!fmt)
         return WEFT_ERR_INVALID;
-    id = error_ctx_id(ctx, 1, &status);
-    if (id == 0)
-        return status != WEFT_OK ? status : WEFT_ERR_NOMEM;
-    slot = slot_find_locked(id, 1);
-    if (!slot)
+    slot = slot_find_key((uintptr_t)ctx, 1);
+    if (slot == NULL)
         return WEFT_ERR_NOMEM;
     vsnprintf(slot->msg, sizeof(slot->msg), fmt, ap);
     slot->msg[sizeof(slot->msg) - 1] = '\0';
@@ -255,21 +245,30 @@ int weft_dlapi_error_set(const weft_ctx *ctx, const char *fmt, ...)
 
 int weft_dlapi_error_set_text(const weft_ctx *ctx, const char *text)
 {
+    weft_dlapi_error_slot *slot;
+    size_t i = 0;
+    const size_t cap = sizeof(slot->msg);
+
     if (!text)
         return WEFT_ERR_INVALID;
-    return weft_dlapi_error_set(ctx, "%s", text);
+    slot = slot_find_key((uintptr_t)ctx, 1);
+    if (slot == NULL)
+        return WEFT_ERR_NOMEM;
+    /* Bounded direct copy: pure TLS memory, no vsnprintf/locks/allocation.
+     * This entry is suitable for fixed diagnostics on signal-safe paths. */
+    while (i + 1u < cap && text[i] != '\0') {
+        slot->msg[i] = text[i];
+        i++;
+    }
+    slot->msg[i] = '\0';
+    slot->has_error = 1;
+    return WEFT_OK;
 }
 
 void weft_dlapi_error_clear(const weft_ctx *ctx)
 {
-    uint64_t id;
-    int status = WEFT_OK;
-    weft_dlapi_error_slot *slot;
-
-    id = error_ctx_id(ctx, 0, &status);
-    if (id == 0)
-        return;
-    slot = slot_find_locked(id, 0);
+    weft_dlapi_error_slot *slot =
+        slot_find_key((uintptr_t)ctx, 0);
     if (slot) {
         slot->has_error = 0;
         slot->msg[0] = '\0';
@@ -278,14 +277,8 @@ void weft_dlapi_error_clear(const weft_ctx *ctx)
 
 const char *weft_dlapi_error_get(const weft_ctx *ctx)
 {
-    uint64_t id;
-    int status = WEFT_OK;
-    weft_dlapi_error_slot *slot;
-
-    id = error_ctx_id(ctx, 0, &status);
-    if (id == 0)
-        return NULL;
-    slot = slot_find_locked(id, 0);
+    weft_dlapi_error_slot *slot =
+        slot_find_key((uintptr_t)ctx, 0);
     if (!slot || !slot->has_error)
         return NULL;
     slot->has_error = 0;
@@ -299,14 +292,8 @@ const char *weft_dlapi_dlerror(const weft_ctx *ctx)
 
 const char *weft_dlapi_error_peek(const weft_ctx *ctx)
 {
-    uint64_t id;
-    int status = WEFT_OK;
-    weft_dlapi_error_slot *slot;
-
-    id = error_ctx_id(ctx, 0, &status);
-    if (id == 0)
-        return NULL;
-    slot = slot_find_locked(id, 0);
+    weft_dlapi_error_slot *slot =
+        slot_find_key((uintptr_t)ctx, 0);
     if (!slot || !slot->has_error)
         return NULL;
     return slot->msg;
@@ -461,8 +448,11 @@ int weft_dlapi_set_ops(const weft_ctx *ctx, const weft_dlapi_ops *ops)
         pthread_mutex_unlock(&g_registry_lock);
         return status;
     }
+    node_quiesce_locked(node);
     node->ops = *ops;
     node->has_ops = 1;
+    node->clearing_ops = 0;
+    pthread_cond_broadcast(&g_registry_cond);
     pthread_mutex_unlock(&g_registry_lock);
     return WEFT_OK;
 }
@@ -474,13 +464,18 @@ int weft_dlapi_clear_ops(const weft_ctx *ctx)
     pthread_mutex_lock(&g_registry_lock);
     node = registry_find_locked(ctx);
     if (node) {
+        node_quiesce_locked(node);
         memset(&node->ops, 0, sizeof(node->ops));
         node->has_ops = 0;
+        node->clearing_ops = 0;
+        pthread_cond_broadcast(&g_registry_cond);
     }
     pthread_mutex_unlock(&g_registry_lock);
     return WEFT_OK;
 }
 
+/* Caller must pair a successful copy_ops() with ops_release(ctx) after the
+ * copied hook invocation returns, so clear_ops/error_destroy can quiesce. */
 static int copy_ops(const weft_ctx *ctx, weft_dlapi_ops *out)
 {
     weft_dlapi_ctx_node *node;
@@ -488,12 +483,25 @@ static int copy_ops(const weft_ctx *ctx, weft_dlapi_ops *out)
 
     pthread_mutex_lock(&g_registry_lock);
     node = registry_find_locked(ctx);
-    if (node && node->has_ops) {
+    if (node && node->has_ops && !node->clearing_ops) {
         *out = node->ops;
+        node->active_ops++;
         found = 1;
     }
     pthread_mutex_unlock(&g_registry_lock);
     return found;
+}
+
+static void ops_release(const weft_ctx *ctx)
+{
+    weft_dlapi_ctx_node *node;
+
+    pthread_mutex_lock(&g_registry_lock);
+    node = registry_find_locked(ctx);
+    if (node && node->active_ops > 0)
+        node->active_ops--;
+    pthread_cond_broadcast(&g_registry_cond);
+    pthread_mutex_unlock(&g_registry_lock);
 }
 
 int weft_dlapi_dlinfo(const weft_ctx *ctx, void *handle, int request,
@@ -529,13 +537,20 @@ int weft_dlapi_dlinfo(const weft_ctx *ctx, void *handle, int request,
         return WEFT_ERR_INVALID;
     }
 
-    if (!copy_ops(ctx, &ops) || !ops.dlinfo) {
+    if (!copy_ops(ctx, &ops)) {
+        weft_dlapi_error_set(
+            ctx, "weft_dlinfo: no engine dlinfo hook registered for context");
+        return WEFT_ERR_NOT_INIT;
+    }
+    if (!ops.dlinfo) {
+        ops_release(ctx);
         weft_dlapi_error_set(
             ctx, "weft_dlinfo: no engine dlinfo hook registered for context");
         return WEFT_ERR_NOT_INIT;
     }
 
     status = ops.dlinfo(ctx, handle, request, arg, ops.user);
+    ops_release(ctx);
     if (status != WEFT_OK) {
         if (!weft_dlapi_error_is_set(ctx)) {
             weft_dlapi_error_set(
@@ -571,13 +586,20 @@ void *weft_dlapi_dlsym(const weft_ctx *ctx, void *handle, const char *symbol)
                              handle);
         return NULL;
     }
-    if (!copy_ops(ctx, &ops) || !ops.dlsym) {
+    if (!copy_ops(ctx, &ops)) {
+        weft_dlapi_error_set(
+            ctx, "weft_dlsym: no engine dlsym hook registered for context");
+        return NULL;
+    }
+    if (!ops.dlsym) {
+        ops_release(ctx);
         weft_dlapi_error_set(
             ctx, "weft_dlsym: no engine dlsym hook registered for context");
         return NULL;
     }
 
     status = ops.dlsym(ctx, handle, symbol, &result, ops.user);
+    ops_release(ctx);
     if (status != WEFT_OK) {
         if (!weft_dlapi_error_is_set(ctx)) {
             weft_dlapi_error_set(
@@ -601,5 +623,16 @@ void *weft_dlapi_dlsym(const weft_ctx *ctx, void *handle, const char *symbol)
 
 void weft_dlapi_after_fork(void)
 {
+    weft_dlapi_ctx_node *node;
+
     pthread_mutex_init(&g_registry_lock, NULL);
+    pthread_cond_init(&g_registry_cond, NULL);
+    /* Fork child retains only the forking thread: reset inherited hook
+     * quiesce counters so clear_ops/error_destroy cannot wait forever. */
+    g_default_node.active_ops = 0;
+    g_default_node.clearing_ops = 0;
+    for (node = g_registry; node != NULL; node = node->next) {
+        node->active_ops = 0;
+        node->clearing_ops = 0;
+    }
 }

@@ -1,0 +1,1 @@
+WEFT_IFUNC_A_1 { global: shared_ifunc; shared_slot_a; a_call_shared; local: *; };

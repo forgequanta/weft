@@ -1068,49 +1068,78 @@ ISA_EXPORT int isa_malloc_basic(void)
 
 ISA_EXPORT int isa_fopen_basic(void)
 {
-    char path[64];
-    snprintf(path, sizeof(path), "/tmp/weft_isa_%ld.tmp", (long)getpid());
-
-    FILE *fp = fopen(path, "wb+");
-    if (!fp)
-        return 1;
+    const char *tmp = getenv("TMPDIR");
+    char root[256];
+    char path[320];
+    char missing_path[320];
+    char buf[32];
     const char *msg = "weft-libc-ok";
+    FILE *fp = NULL;
+    FILE *bad = NULL;
+    size_t n = 0;
+    int ret = 0;
+
+    if (tmp == NULL || tmp[0] == '\0')
+        tmp = "/tmp";
+    if (snprintf(root, sizeof(root), "%s/weft_isa_XXXXXX", tmp) >=
+        (int)sizeof(root))
+        return 9;
+    if (mkdtemp(root) == NULL)
+        return 10;
+    if (snprintf(path, sizeof(path), "%s/data.tmp", root) >=
+            (int)sizeof(path) ||
+        snprintf(missing_path, sizeof(missing_path), "%s/definitely_missing",
+                 root) >= (int)sizeof(missing_path)) {
+        ret = 11;
+        goto cleanup;
+    }
+
+    fp = fopen(path, "wb+");
+    if (!fp) {
+        ret = 1;
+        goto cleanup;
+    }
     if (fwrite(msg, 1, strlen(msg), fp) != strlen(msg)) {
-        fclose(fp);
-        unlink(path);
-        return 2;
+        ret = 2;
+        goto cleanup;
     }
     if (fflush(fp) != 0) {
-        fclose(fp);
-        unlink(path);
-        return 3;
+        ret = 3;
+        goto cleanup;
     }
     if (fseek(fp, 0, SEEK_SET) != 0) {
-        fclose(fp);
-        unlink(path);
-        return 4;
+        ret = 4;
+        goto cleanup;
     }
-    char buf[32];
     memset(buf, 0, sizeof(buf));
-    size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
-    fclose(fp);
-    unlink(path);
-    if (n != strlen(msg))
-        return 5;
-    if (strcmp(buf, "weft-libc-ok") != 0)
-        return 6;
+    n = fread(buf, 1, sizeof(buf) - 1, fp);
+    if (n != strlen(msg)) {
+        ret = 5;
+        goto cleanup;
+    }
+    if (strcmp(buf, "weft-libc-ok") != 0) {
+        ret = 6;
+        goto cleanup;
+    }
 
-    /* Negative path: fopen missing file must return NULL and set errno */
+    /* Negative path: fopen missing file must return NULL and set errno. */
     errno = 0;
-    FILE *bad = fopen("/tmp/weft_isa_definitely_missing_file", "rb");
+    bad = fopen(missing_path, "rb");
     if (bad != NULL) {
-        fclose(bad);
-        return 7;
+        ret = 7;
+        goto cleanup;
     }
     if (errno != ENOENT)
-        return 8;
+        ret = 8;
 
-    return 0;
+cleanup:
+    if (bad != NULL)
+        fclose(bad);
+    if (fp != NULL)
+        fclose(fp);
+    unlink(path);
+    rmdir(root);
+    return ret;
 }
 
 static void *isa_pthread_worker(void *arg)

@@ -5,6 +5,11 @@
 #
 # Usage:
 #   packaging/verify_package.sh
+#   packaging/verify_package.sh --check-artifacts <libweft.so> <libweft-engine.so>
+#
+# --check-artifacts runs only the exact dependency/symbol whitelist checks
+# against the two given libraries (no package build or smoke). The default
+# mode runs the full package/smoke audit.
 #
 # Environment:
 #   WEFT_BUILD_DIR    Build directory (default <repo>/build)
@@ -36,6 +41,230 @@ fail() {
 info() {
     echo "[INFO] $*"
 }
+
+# ---------------------------------------------------------------------------
+# Exact dynamic-symbol / dependency verification helpers.
+#
+# libweft.so public ABI: exactly 16 weft_* exports (see weft.map).
+# libweft-engine.so internal ABI: exactly 13 weft_engine_* exports plus the
+# four box64 guestalloc/libdl glue symbols that the engine version script
+# localizes (calloc/dlopen/dlsym/free, LOCAL in .dynsym). Any other LOCAL
+# symbol, any my_*/my32_* symbol, and any extra global/weak export is rejected.
+# ---------------------------------------------------------------------------
+WEFT_EXPORTS="weft_load weft_unload weft_dlopen weft_dlclose weft_dlsym \
+weft_dlsym_with_signature weft_method_stub weft_dlinfo weft_dlerror \
+weft_register_hostfunc weft_register_hostfunc_with_callback \
+weft_register_hostfunc_with_callback_arg \
+weft_register_hostfunc_with_vaargs_policy weft_register_hostdata \
+weft_unregister_hostfunc weft_handle_signal"
+ENGINE_EXPORTS="weft_engine_init weft_engine_cleanup weft_engine_dlopen \
+weft_engine_dlsym weft_engine_dlclose weft_engine_dlinfo \
+weft_engine_dlerror weft_engine_call weft_engine_make_callback_bridge \
+weft_engine_set_symbol_resolver weft_engine_handle_signal \
+weft_engine_set_callback_dispatcher weft_engine_invalidate_callback_bridge"
+ENGINE_ALLOWED_LOCAL_GLUE="calloc dlopen dlsym free"
+FORBIDDEN_DEP_PATTERN='libbox64|libbox64-shared|libnbl|libpython3'
+
+WEFT_PROOF=""
+ENGINE_PROOF=""
+ARTIFACT_PROOF=""
+
+list_dyn_defined() {
+    local lib="$1"
+    nm -D --defined-only --format=posix "$lib" \
+        | awk 'NF >= 2 {print $2" "$1}' | sort
+}
+
+is_forbidden_internal() {
+    case "$1" in
+        my_*|my32_*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+reject_forbidden_internal() {
+    local label="$1" listing="$2" type name
+    while IFS=' ' read -r type name; do
+        [ -n "$name" ] || continue
+        if is_forbidden_internal "$name"; then
+            printf '%s\n' "$listing" >&2
+            fail "$label: forbidden internal symbol '$name' in dynamic symbol table"
+        fi
+    done <<< "$listing"
+}
+
+check_libweft_symbols() {
+    local lib="$1" label="$2"
+    local listing count type name sym names
+    listing="$(list_dyn_defined "$lib")"
+    count="$(printf '%s\n' "$listing" | grep -c . || true)"
+    reject_forbidden_internal "$label" "$listing"
+    while IFS=' ' read -r type name; do
+        [ -n "$name" ] || continue
+        case " $WEFT_EXPORTS " in
+            *" $name "*) ;;
+            *)
+                printf '%s\n' "$listing" >&2
+                fail "$label: libweft.so has unauthorized defined dynamic symbol '$name' (type $type)"
+                ;;
+        esac
+        case "$type" in
+            T|W) ;;
+            *)
+                printf '%s\n' "$listing" >&2
+                fail "$label: libweft.so symbol '$name' has unexpected binding/type '$type'"
+                ;;
+        esac
+    done <<< "$listing"
+    for sym in $WEFT_EXPORTS; do
+        printf '%s\n' "$listing" | grep -qE "^[TW] ${sym}$" \
+            || fail "$label: libweft.so missing expected export $sym"
+    done
+    [ "$count" -eq 16 ] || {
+        printf '%s\n' "$listing" >&2
+        fail "$label: libweft.so exports $count defined dynamic symbols, expected 16"
+    }
+    names="$(printf '%s\n' "$listing" | awk '{print $2}' | paste -sd' ' -)"
+    WEFT_PROOF="libweft.so exports(16): $names"
+}
+
+check_engine_symbols() {
+    local lib="$1" label="$2"
+    local listing type name sym globals locals global_count local_count
+    listing="$(list_dyn_defined "$lib")"
+    reject_forbidden_internal "$label" "$listing"
+    while IFS=' ' read -r type name; do
+        [ -n "$name" ] || continue
+        case "$type" in
+            [A-Z])
+                case " $ENGINE_EXPORTS " in
+                    *" $name "*) ;;
+                    *)
+                        printf '%s\n' "$listing" >&2
+                        fail "$label: libweft-engine.so exports unauthorized symbol '$name' (type $type)"
+                        ;;
+                esac
+                case "$type" in
+                    T|W) ;;
+                    *)
+                        printf '%s\n' "$listing" >&2
+                        fail "$label: libweft-engine.so export '$name' has unexpected binding/type '$type'"
+                        ;;
+                esac
+                ;;
+            [a-z])
+                case " $ENGINE_ALLOWED_LOCAL_GLUE " in
+                    *" $name "*) ;;
+                    *)
+                        printf '%s\n' "$listing" >&2
+                        fail "$label: libweft-engine.so has unauthorized LOCAL symbol '$name' (type $type)"
+                        ;;
+                esac
+                [ "$type" = "t" ] || {
+                    printf '%s\n' "$listing" >&2
+                    fail "$label: libweft-engine.so allowed LOCAL glue '$name' has unexpected type '$type'"
+                }
+                ;;
+            *)
+                printf '%s\n' "$listing" >&2
+                fail "$label: libweft-engine.so has unsupported symbol type '$type' for '$name'"
+                ;;
+        esac
+    done <<< "$listing"
+    for sym in $ENGINE_EXPORTS; do
+        printf '%s\n' "$listing" | grep -qE "^[TW] ${sym}$" \
+            || fail "$label: libweft-engine.so missing expected export $sym"
+    done
+    globals="$(printf '%s\n' "$listing" | awk '$1 ~ /^[A-Z]$/ {print $2}')"
+    locals="$(printf '%s\n' "$listing" | awk '$1 ~ /^[a-z]$/ {print $2}')"
+    global_count="$(printf '%s\n' "$globals" | grep -c . || true)"
+    local_count="$(printf '%s\n' "$locals" | grep -c . || true)"
+    [ "$global_count" -eq 13 ] || {
+        printf '%s\n' "$listing" >&2
+        fail "$label: libweft-engine.so exports $global_count global/weak symbols, expected 13"
+    }
+    [ "$local_count" -le 4 ] || {
+        printf '%s\n' "$listing" >&2
+        fail "$label: libweft-engine.so has $local_count LOCAL symbols, allowed glue is at most 4"
+    }
+    local dup
+    dup="$(printf '%s\n' "$listing" | awk '{print $2}' | sort | uniq -d)"
+    [ -z "$dup" ] || {
+        printf '%s\n' "$listing" >&2
+        fail "$label: libweft-engine.so has duplicate dynamic symbol(s): $(printf '%s' "$dup" | paste -sd' ' -)"
+    }
+    local local_summary
+    if [ -n "$locals" ]; then
+        local_summary="$(printf '%s\n' "$locals" | paste -sd' ' -)"
+    else
+        local_summary="none"
+    fi
+    ENGINE_PROOF="libweft-engine.so globals(13): $(printf '%s\n' "$globals" | paste -sd' ' -); allowed LOCAL glue: $local_summary"
+}
+
+check_artifact_deps_and_symbols() {
+    local libweft="$1" engine="$2" label="$3"
+    local lib base dyn needed needed_forbidden ldd_out weft_needed engine_needed
+    local rpaths rpath_line rpath_entry rpath_bad
+    weft_needed=""
+    engine_needed=""
+    for lib in "$libweft" "$engine"; do
+        [ -f "$lib" ] || fail "$label: missing library $lib"
+        base="$(basename "$lib")"
+        dyn="$(readelf -d "$lib")" || fail "$label: readelf -d failed for $lib"
+        needed="$(printf '%s\n' "$dyn" | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p')"
+        needed_forbidden="$(printf '%s\n' "$needed" | grep -E "$FORBIDDEN_DEP_PATTERN" || true)"
+        if [ -n "$needed_forbidden" ]; then
+            printf '%s\n' "$needed" >&2
+            fail "$label: $base DT_NEEDED references forbidden library: $(printf '%s' "$needed_forbidden" | paste -sd' ' -)"
+        fi
+        if printf '%s\n' "$dyn" | grep -qE '\((RPATH|RUNPATH)\)'; then
+            rpaths="$(printf '%s\n' "$dyn" \
+                | sed -n 's/.*(RPATH).*\[\(.*\)\].*/\1/p; s/.*(RUNPATH).*\[\(.*\)\].*/\1/p')"
+            rpath_bad=0
+            while IFS= read -r rpath_line; do
+                while IFS= read -r rpath_entry; do
+                    if [ "$rpath_entry" != '$ORIGIN' ]; then
+                        rpath_bad=1
+                    fi
+                done < <(printf '%s\n' "$rpath_line" | tr ':' '\n')
+            done <<< "$rpaths"
+            if [ "$rpath_bad" -ne 0 ]; then
+                printf '%s\n' "$dyn" | grep -E '\((RPATH|RUNPATH)\)' >&2
+                fail "$label: $base has RPATH/RUNPATH entry not exactly \$ORIGIN"
+            fi
+        fi
+        ldd_out="$(ldd "$lib" 2>&1 || true)"
+        needed_forbidden="$(printf '%s\n' "$ldd_out" | grep -E "$FORBIDDEN_DEP_PATTERN" || true)"
+        if [ -n "$needed_forbidden" ]; then
+            printf '%s\n' "$ldd_out" >&2
+            fail "$label: ldd $base references forbidden library: $(printf '%s' "$needed_forbidden" | paste -sd' ' -)"
+        fi
+        if [ "$base" = "libweft.so" ] || [ "$lib" = "$libweft" ]; then
+            weft_needed="$(printf '%s\n' "$needed" | paste -sd' ' -)"
+        fi
+        if [ "$base" = "libweft-engine.so" ] || [ "$lib" = "$engine" ]; then
+            engine_needed="$(printf '%s\n' "$needed" | paste -sd' ' -)"
+        fi
+    done
+    check_libweft_symbols "$libweft" "$label"
+    check_engine_symbols "$engine" "$label"
+    ARTIFACT_PROOF="$WEFT_PROOF; $ENGINE_PROOF; NEEDED libweft.so=[$weft_needed] libweft-engine.so=[$engine_needed]"
+}
+
+if [ "$#" -gt 0 ]; then
+    case "$1" in
+        --check-artifacts)
+            [ "$#" -eq 3 ] || fail "usage: $0 --check-artifacts <libweft.so> <libweft-engine.so>"
+            check_artifact_deps_and_symbols "$2" "$3" "artifacts"
+            pass "artifacts deps/symbols: $ARTIFACT_PROOF"
+            exit 0
+            ;;
+        *)
+            fail "unknown argument: $1"
+            ;;
+    esac
+fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/weft-verify.XXXXXX")"
 cleanup() {
@@ -319,80 +548,14 @@ pass "license audit: THIRD-PARTY-NOTICES, box64 MIT LICENSE, Weft notice complet
 # ---------------------------------------------------------------------------
 # 5. Dynamic dependencies and symbol whitelist
 # ---------------------------------------------------------------------------
-check_libweft_symbols() {
-    local lib="$1" label="$2"
-    local listing count
-    listing="$(nm -D --defined-only --format=posix "$lib" | awk 'NF >= 2 {print $2" "$1}' | sort)"
-    count="$(printf '%s\n' "$listing" | grep -c . || true)"
-    if printf '%s\n' "$listing" | grep -vE '^[TW] weft_' >/dev/null; then
-        printf '%s\n' "$listing" >&2
-        fail "$label: libweft.so exports non-weft_* or unexpected symbol binding"
-    fi
-    [ "$count" -eq 16 ] || { printf '%s\n' "$listing" >&2; fail "$label: libweft.so exports $count symbols, expected 16"; }
-    for sym in \
-        weft_load weft_unload weft_dlopen weft_dlclose weft_dlsym \
-        weft_dlsym_with_signature weft_method_stub weft_dlinfo weft_dlerror \
-        weft_register_hostfunc weft_register_hostfunc_with_callback \
-        weft_register_hostfunc_with_callback_arg \
-        weft_register_hostfunc_with_vaargs_policy weft_register_hostdata \
-        weft_unregister_hostfunc weft_handle_signal; do
-        printf '%s\n' "$listing" | grep -q " weft_${sym#weft_}$" \
-            || fail "$label: libweft.so missing expected export $sym"
-    done
-    echo "$listing"
-}
-
-check_engine_symbols() {
-    local lib="$1" label="$2"
-    local listing upper local_syms global_count
-    listing="$(nm -D --defined-only --format=posix "$lib" | awk 'NF >= 2 {print $2" "$1}' | sort)"
-    if printf '%s\n' "$listing" | awk '$1 ~ /^[A-Z]$/ {print $2}' | grep -v '^weft_engine_' | grep -q .; then
-        printf '%s\n' "$listing" >&2
-        fail "$label: libweft-engine.so exports GLOBAL/WEAK symbol outside weft_engine_*"
-    fi
-    upper="$(printf '%s\n' "$listing" | awk '$1 ~ /^[A-Z]$/ {print $2}')"
-    [ -n "$upper" ] || fail "$label: libweft-engine.so exports no weft_engine_* symbols"
-    for sym in \
-        weft_engine_init weft_engine_cleanup weft_engine_dlopen \
-        weft_engine_dlsym weft_engine_dlclose weft_engine_dlinfo \
-        weft_engine_dlerror weft_engine_call weft_engine_make_callback_bridge \
-        weft_engine_set_symbol_resolver weft_engine_handle_signal; do
-        printf '%s\n' "$upper" | grep -qx "$sym" \
-            || fail "$label: libweft-engine.so missing expected export $sym"
-    done
-    local_syms="$(printf '%s\n' "$listing" | awk '$1 ~ /^[a-z]$/ {print $2}' | tr '\n' ' ' | sed 's/ $//')"
-    global_count="$(printf '%s\n' "$upper" | grep -c .)"
-    echo "$global_count|$local_syms"
-}
-
 for label_prefix in "sdk:$SDK_PREFIX" "deb:$DEB_PREFIX"; do
     label="${label_prefix%%:*}"
     prefix="${label_prefix#*:}"
     libweft="$prefix/lib/libweft.so"
     engine="$prefix/lib/libweft-engine.so"
 
-    # NEEDED / RPATH checks.
-    for lib in "$libweft" "$engine"; do
-        dyn="$(readelf -d "$lib")"
-        needed="$(printf '%s\n' "$dyn" | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p')"
-        if printf '%s\n' "$needed" | grep -E 'libbox64|libnbl|libbox64-shared' >/dev/null; then
-            printf '%s\n' "$needed" >&2
-            fail "$label: $(basename "$lib") DT_NEEDED references forbidden NBL/box64 library"
-        fi
-        if printf '%s\n' "$dyn" | grep -E '\((RPATH|RUNPATH)\)' | grep -v '\$ORIGIN' >/dev/null; then
-            printf '%s\n' "$dyn" | grep -E '\((RPATH|RUNPATH)\)' >&2
-            fail "$label: $(basename "$lib") has non-\$ORIGIN RPATH/RUNPATH"
-        fi
-    done
-    if ldd "$libweft" | grep -E 'libbox64|libnbl|libbox64-shared' >/dev/null; then
-        fail "$label: ldd libweft.so references forbidden NBL/box64 library"
-    fi
-    if ldd "$engine" | grep -E 'libbox64|libnbl|libbox64-shared' >/dev/null; then
-        fail "$label: ldd libweft-engine.so references forbidden NBL/box64 library"
-    fi
-    check_libweft_symbols "$libweft" "$label" >/dev/null
-    engine_info="$(check_engine_symbols "$engine" "$label")"
-    pass "$label deps/symbols: no libbox64/libnbl DT_NEEDED; libweft 16 weft_*; engine weft_engine_* (${engine_info})"
+    check_artifact_deps_and_symbols "$libweft" "$engine" "$label"
+    pass "$label deps/symbols: $ARTIFACT_PROOF"
 done
 
 # ---------------------------------------------------------------------------

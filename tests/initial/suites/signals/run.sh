@@ -52,7 +52,10 @@ if [ "${WEFT_NO_FORK:-0}" != "0" ] && [ -n "${WEFT_NO_FORK:-}" ]; then
 fi
 
 CC_BIN="${CC:-cc}"
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/weft-signals.XXXXXX")"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/weft-signals.XXXXXX")" || {
+    echo "[FAIL] signals.setup: mktemp failed under ${TMPDIR:-/tmp}" >&2
+    exit 1
+}
 cleanup() {
     rm -rf "$TMP_DIR"
 }
@@ -98,7 +101,7 @@ fi
 RUN_TIMEOUT="${WEFT_SIGNALS_SUITE_TIMEOUT:-120}"
 rc=0
 if command -v timeout >/dev/null 2>&1; then
-    timeout "$RUN_TIMEOUT" "$RUNNER" "$GUEST_SO" "$TMP_DIR" "${RUN_ARGS[@]}"
+    timeout -k 5 "$RUN_TIMEOUT" "$RUNNER" "$GUEST_SO" "$TMP_DIR" "${RUN_ARGS[@]}"
     rc=$?
 else
     "$RUNNER" "$GUEST_SO" "$TMP_DIR" "${RUN_ARGS[@]}"

@@ -4,8 +4,6 @@
 
 #include "runtime/weft_runtime.h"
 
-#include <dlfcn.h>
-#include <limits.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -13,110 +11,48 @@
 #include <string.h>
 #include <unistd.h>
 
-#include "api/signature_api.h"
-#include "signal/forward.h"
+#include "api/engine_bridge.h"
 #include "loader/dl_api.h"
+#include "loader/weft_loader.h"
+#include "signal/forward.h"
 
 /*
- * Runtime context module (task 6.1).
+ * Runtime context module.
  *
- * Implementation notes:
- *   - The root weft_core target must not link libweft-engine.so directly.
- *     Engine hooks are therefore declared weak here; a real libweft-engine or
- *     a unit-test mock can provide strong definitions. If the engine init hook
- *     is absent, weft_load fails cleanly with WEFT_ERR_NOT_INIT and a readable
- *     error instead of crashing.
- *   - weft_load() creates a distinct weft_ctx handle per call; all live
- *     handles share one process-wide engine core. The engine is initialized
- *     by the first handle and cleaned up when the last handle is unloaded.
- *     Additional loads validate their configuration but reuse the active
- *     engine configuration (first-load configuration wins for the singleton
- *     engine).
- *   - A global mutex serializes context/core registry mutations and engine
- *     lifecycle calls. Unloaded context handles are removed from the live
- *     registry and retained as tombstones (not returned to malloc), so stale
- *     pointers can never alias a newly allocated context; stale operations
- *     compare only against the live list and fail safely without UAF.
+ * Process-global singleton context contract (design D1/D2, task 2.4):
+ *   - weft_load() returns one persistent weft_ctx handle. Repeated loads with
+ *     a deeply equal normalized configuration increment the singleton engine
+ *     reference count and return the same pointer; any configuration mismatch
+ *     fails with a readable conflict diagnostic and leaves the active context
+ *     untouched.
+ *   - The last weft_unload() tears down the engine and module state exactly
+ *     once, marks the handle not live, and allows a later weft_load() to
+ *     reinitialize the singleton with a new configuration.
+ *   - The handle and core storage are static/persistent so repeated
+ *     load/unload cycles do not accumulate retired contexts or live-slot
+ *     tables. Liveness checks compare only against the handle address and an
+ *     atomic live flag without dereferencing stale/forged pointers.
+ *   - Explicit persistent-handle contract: the same static handle address is
+ *     reused after a reload, where live==0 marks the old instance stale and a
+ *     later successful load makes that address represent the new instance.
+ *     This is NOT a permanent ABA/generation-token guarantee for callers that
+ *     retain a pointer across unload/reload; it is the accepted singleton
+ *     handle model (documented in task 2.11).
+ *   - Error slots are keyed by the opaque ctx pointer value (thread-local,
+ *     fixed capacity). A successful weft_load clears the current thread's
+ *     global and singleton-ctx error slots so stale-operation errors from a
+ *     previous unload cannot leak into the reloaded instance. Error slots in
+ *     OTHER threads for the same pointer key cannot be cleared without locks;
+ *     they are overwritten when that thread next sets/consumes that key (known
+ *     boundary documented for 2.11, preserving the lock-free signal fast path).
  */
-
-extern int weft_engine_init(const weft_engine_config *cfg, weft_engine **out)
-    __attribute__((weak));
-extern void weft_engine_cleanup(weft_engine *e) __attribute__((weak));
-extern const char *weft_engine_dlerror(weft_engine *e)
-    __attribute__((weak));
-
-typedef int (*weft_engine_init_fn)(const weft_engine_config *, weft_engine **);
-typedef void (*weft_engine_cleanup_fn)(weft_engine *);
-typedef const char *(*weft_engine_dlerror_fn)(weft_engine *);
-
-static pthread_mutex_t g_engine_resolve_lock = PTHREAD_MUTEX_INITIALIZER;
-static void *g_engine_dl_handle = NULL;
-static weft_engine_init_fn g_engine_init_fn = NULL;
-static weft_engine_cleanup_fn g_engine_cleanup_fn = NULL;
-static weft_engine_dlerror_fn g_engine_dlerror_fn = NULL;
-static int g_engine_resolve_done = 0;
-
-static int resolve_engine_hooks(void)
-{
-    int ok = 0;
-
-    if (__atomic_load_n(&g_engine_resolve_done, __ATOMIC_ACQUIRE) &&
-        g_engine_init_fn != NULL)
-        return 1;
-    pthread_mutex_lock(&g_engine_resolve_lock);
-    if (g_engine_resolve_done) {
-        ok = g_engine_init_fn != NULL;
-        pthread_mutex_unlock(&g_engine_resolve_lock);
-        return ok;
-    }
-    g_engine_init_fn = weft_engine_init;
-    g_engine_cleanup_fn = weft_engine_cleanup;
-    g_engine_dlerror_fn = weft_engine_dlerror;
-    if (g_engine_init_fn == NULL) {
-        Dl_info info;
-        char path[PATH_MAX];
-        if (dladdr((void *)(uintptr_t)&weft_load, &info) != 0 &&
-            info.dli_fname != NULL) {
-            const char *slash = strrchr(info.dli_fname, '/');
-            if (slash != NULL) {
-                size_t dlen = (size_t)(slash - info.dli_fname);
-                if (dlen + sizeof("/libweft-engine.so") < sizeof(path)) {
-                    memcpy(path, info.dli_fname, dlen);
-                    memcpy(path + dlen, "/libweft-engine.so",
-                           sizeof("/libweft-engine.so"));
-                    g_engine_dl_handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-                }
-            }
-        }
-        if (g_engine_dl_handle == NULL)
-            g_engine_dl_handle =
-                dlopen("libweft-engine.so", RTLD_NOW | RTLD_LOCAL);
-        if (g_engine_dl_handle != NULL) {
-            g_engine_init_fn = (weft_engine_init_fn)dlsym(
-                g_engine_dl_handle, "weft_engine_init");
-            g_engine_cleanup_fn = (weft_engine_cleanup_fn)dlsym(
-                g_engine_dl_handle, "weft_engine_cleanup");
-            g_engine_dlerror_fn = (weft_engine_dlerror_fn)dlsym(
-                g_engine_dl_handle, "weft_engine_dlerror");
-        }
-    }
-    ok = g_engine_init_fn != NULL;
-    if (ok)
-        __atomic_store_n(&g_engine_resolve_done, 1, __ATOMIC_RELEASE);
-    else {
-        g_engine_init_fn = NULL;
-        g_engine_cleanup_fn = NULL;
-        g_engine_dlerror_fn = NULL;
-    }
-    pthread_mutex_unlock(&g_engine_resolve_lock);
-    return ok;
-}
 
 #define WEFT_MIN_GUEST_STACK (64u * 1024u)
 #define WEFT_MAX_GUEST_STACK ((size_t)1024u * 1024u * 1024u)
 
 struct weft_core {
     weft_engine *engine;
+    int closing;
     weft_engine_config engine_config;
     char *library_paths;
     char *log_path;
@@ -126,105 +62,158 @@ struct weft_core {
 };
 
 static pthread_mutex_t g_state_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_state_cond = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t g_load_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_unload_in_progress = 0;
+static pthread_t g_unload_thread;
+static int g_load_initializing = 0;
+static int g_fork_child_unsafe = 0;
+static _Thread_local int g_atfork_ctx_torn = 0;
+static _Thread_local int g_early_child_reset_done = 0;
+static struct weft_core g_core_storage;
 static struct weft_core *g_core = NULL;
-static weft_ctx *g_live_ctxs = NULL;
-static weft_ctx *g_retired_ctxs = NULL;
-
-/* Lock-free live-handle table used by validation fast paths (including signal
- * handlers). Mutations happen under g_state_lock; readers only atomically load
- * slots and never dereference the handle value. */
-#define WEFT_LIVE_SLOT_COUNT 4096u
-#define WEFT_LIVE_TOMBSTONE ((weft_ctx *)(uintptr_t)1)
-static weft_ctx *g_live_slots[WEFT_LIVE_SLOT_COUNT];
-
-static size_t live_slot_index(const weft_ctx *w)
-{
-    return (size_t)((((uintptr_t)w >> 4) * 2654435761u) %
-                    WEFT_LIVE_SLOT_COUNT);
-}
-
-static void live_slot_add(weft_ctx *w)
-{
-    size_t i = live_slot_index(w);
-    size_t n;
-    for (n = 0; n < WEFT_LIVE_SLOT_COUNT; n++) {
-        weft_ctx *cur = __atomic_load_n(&g_live_slots[i], __ATOMIC_ACQUIRE);
-        if (cur == NULL || cur == WEFT_LIVE_TOMBSTONE) {
-            weft_ctx *expected = cur;
-            if (__atomic_compare_exchange_n(&g_live_slots[i], &expected, w, 1,
-                                            __ATOMIC_RELEASE,
-                                            __ATOMIC_ACQUIRE))
-                return;
-        }
-        i = (i + 1u) % WEFT_LIVE_SLOT_COUNT;
-    }
-    /* Table full: extremely unlikely; fall back to linked-list-only lookup
-     * for this handle is impossible in lock-free fast path, so keep going
-     * with the primary path (validation uses same slot table). */
-}
-
-static void live_slot_remove(weft_ctx *w)
-{
-    size_t i = live_slot_index(w);
-    size_t n;
-    for (n = 0; n < WEFT_LIVE_SLOT_COUNT; n++) {
-        weft_ctx *cur = __atomic_load_n(&g_live_slots[i], __ATOMIC_ACQUIRE);
-        if (cur == NULL)
-            return;
-        if (cur == w) {
-            weft_ctx *expected = w;
-            __atomic_compare_exchange_n(&g_live_slots[i], &expected,
-                                        WEFT_LIVE_TOMBSTONE, 1,
-                                        __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
-            return;
-        }
-        i = (i + 1u) % WEFT_LIVE_SLOT_COUNT;
-    }
-}
+static weft_ctx g_singleton_ctx;
 static uint64_t g_next_generation = 1;
+static pthread_once_t g_ctx_early_atfork_once = PTHREAD_ONCE_INIT;
 static pthread_once_t g_ctx_atfork_once = PTHREAD_ONCE_INIT;
 
-/* Serialize context lifecycle state with fork so a forked child sees a
- * consistent registry/core snapshot. The handler is registered after the
- * fork module's atfork proxy, so prepare ordering is context lock -> fork
- * lock (matching weft_load's state-lock -> fork-lock order) and cannot
- * deadlock with a concurrent load/unload. */
+#define WEFT_CTX_STATE_LIVE 0x1u
+#define WEFT_CTX_STATE_CLOSING 0x2u
+#define WEFT_CTX_ACTIVE_SHIFT 2u
+#define WEFT_CTX_ACTIVE_INC (1u << WEFT_CTX_ACTIVE_SHIFT)
+#define WEFT_CTX_ACTIVE_MAX (0x3fffffffu)
+
+static void state_lock(void)
+{
+    weft_runtime_lock_order_enter(WEFT_LOCK_LEVEL_STATE);
+    pthread_mutex_lock(&g_state_lock);
+}
+
+static void state_unlock(void)
+{
+    pthread_mutex_unlock(&g_state_lock);
+    weft_runtime_lock_order_leave();
+}
+
+/* Early child-only atfork reset, registered before weft_load takes any lock.
+ * Protects against a concurrent fork during first-load initialization (where
+ * context/engine atfork callbacks may not be registered yet): the child must
+ * not inherit locked context mutexes or try to use a half-initialized engine. */
+static void context_early_atfork_child(void)
+{
+    (void)pthread_mutex_init(&g_state_lock, NULL);
+    (void)pthread_mutex_init(&g_load_lock, NULL);
+    (void)pthread_cond_init(&g_state_cond, NULL);
+    g_early_child_reset_done = 1;
+    /* Keep g_unload_in_progress/g_unload_thread/g_atfork_ctx_torn intact for
+     * context_atfork_child (which runs later in the same child and consumes
+     * them). A loaded/unloading context always has context_atfork registered;
+     * before the first successful load g_unload_in_progress is zero. */
+    if (__atomic_load_n(&g_load_initializing, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&g_load_initializing, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_fork_child_unsafe, 1, __ATOMIC_RELEASE);
+        g_core = NULL;
+        __atomic_store_n(&g_singleton_ctx.state, 0, __ATOMIC_RELEASE);
+    }
+    weft_runtime_lock_order_after_fork();
+}
+
+static void context_early_atfork_init(void)
+{
+    (void)pthread_atfork(NULL, NULL, context_early_atfork_child);
+}
+
+/* Serialize context lifecycle state/load state with fork so a forked child
+ * sees a consistent singleton snapshot. Lock order matches weft_load:
+ * g_load_lock -> g_state_lock (and later fork_proxy's g_fork_lock). */
 static void context_atfork_prepare(void)
 {
-    (void)pthread_mutex_lock(&g_state_lock);
+    for (;;) {
+        (void)pthread_mutex_lock(&g_load_lock);
+        (void)pthread_mutex_lock(&g_state_lock);
+        if (!g_unload_in_progress ||
+            pthread_equal(g_unload_thread, pthread_self())) {
+            g_atfork_ctx_torn = g_unload_in_progress ? 1 : 0;
+            return;
+        }
+        /* Another thread is finalizing unload cleanup. Do not sleep while
+         * holding g_load_lock: cleanup may re-enter weft_load (e.g. guest fini)
+         * and must be able to acquire the load lock to fail safely. Release
+         * both locks, wait on the state condition (which broadcasts when
+         * cleanup completes), then retry the load->state acquisition. */
+        (void)pthread_mutex_unlock(&g_state_lock);
+        (void)pthread_mutex_unlock(&g_load_lock);
+        (void)pthread_mutex_lock(&g_state_lock);
+        while (g_unload_in_progress &&
+               !pthread_equal(g_unload_thread, pthread_self()))
+            (void)pthread_cond_wait(&g_state_cond, &g_state_lock);
+        (void)pthread_mutex_unlock(&g_state_lock);
+    }
 }
 
 static void context_atfork_parent(void)
 {
+    g_atfork_ctx_torn = 0;
     (void)pthread_mutex_unlock(&g_state_lock);
+    (void)pthread_mutex_unlock(&g_load_lock);
 }
 
-extern void weft_loader_after_fork(void);
-extern void weft_callback_after_fork(void);
-extern void weft_signature_after_fork(void);
-extern void weft_dlapi_after_fork(void);
-extern void weft_signal_after_fork(void);
-extern void weft_fork_after_fork_child(void);
-extern void weft_log_after_fork(void);
-extern void weft_registry_after_fork(void);
+extern void weft_runtime_reset_locks_after_fork(void);
+
+static void singleton_ctx_reset(void);
 
 static void context_atfork_child(void)
 {
-    (void)pthread_mutex_unlock(&g_state_lock);
-    weft_loader_after_fork();
-    weft_callback_after_fork();
-    weft_signature_after_fork();
-    weft_dlapi_after_fork();
-    weft_signal_after_fork();
-    weft_log_after_fork();
-    weft_registry_after_fork();
-    weft_fork_after_fork_child();
+    int torn = g_atfork_ctx_torn;
+    int early_done = g_early_child_reset_done;
+
+    g_early_child_reset_done = 0;
+    if (!early_done) {
+        /* Fallback for a path where the early child-only handler was not in
+         * this fork's snapshot: release inherited prepare locks and rebuild. */
+        (void)pthread_mutex_unlock(&g_state_lock);
+        (void)pthread_mutex_unlock(&g_load_lock);
+        (void)pthread_mutex_init(&g_state_lock, NULL);
+        (void)pthread_mutex_init(&g_load_lock, NULL);
+        (void)pthread_cond_init(&g_state_cond, NULL);
+    }
+    g_unload_in_progress = 0;
+    g_atfork_ctx_torn = 0;
+    memset(&g_unload_thread, 0, sizeof(g_unload_thread));
+    if (torn || __atomic_load_n(&g_fork_child_unsafe, __ATOMIC_ACQUIRE)) {
+        /* The parent was forked from inside unload cleanup on this thread (or
+         * from an interrupted first-load initialization): the inherited
+         * context/engine may be half-torn. Do not expose a LIVE context or let
+         * double cleanup/engine use run on it; mark the child unloaded and
+         * reject further Weft lifecycle operations safely. */
+        g_core = NULL;
+        __atomic_store_n(&g_load_initializing, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_fork_child_unsafe, 1, __ATOMIC_RELEASE);
+        singleton_ctx_reset();
+    } else if (g_core != NULL) {
+        /* Only the forking thread survives in the child. Drop active-pin
+         * counts belonging to vanished threads and keep one usable reference.
+         * A concurrent unload on another thread was waited out in prepare, so
+         * any remaining context here is live and not closing. */
+        g_core->refcount = 1;
+        g_core->closing = 0;
+        __atomic_store_n(&g_singleton_ctx.state, WEFT_CTX_STATE_LIVE,
+                         __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&g_singleton_ctx.state, 0, __ATOMIC_RELEASE);
+    }
+    weft_runtime_reset_locks_after_fork();
 }
 
 static void context_atfork_init(void)
 {
     (void)pthread_atfork(context_atfork_prepare, context_atfork_parent,
                          context_atfork_child);
+}
+
+void weft_context_register_atfork(void)
+{
+    (void)pthread_once(&g_ctx_atfork_once, context_atfork_init);
 }
 
 static char *dup_string(const char *s)
@@ -265,7 +254,8 @@ static int copy_strings(const weft_config *cfg, char **library_paths,
 static void fill_engine_config(weft_engine_config *ec,
                                const weft_config *cfg,
                                const char *library_paths,
-                               const char *log_path)
+                               const char *log_path,
+                               weft_ctx *ctx)
 {
     memset(ec, 0, sizeof(*ec));
     ec->library_paths = library_paths;
@@ -275,48 +265,65 @@ static void fill_engine_config(weft_engine_config *ec,
     ec->exit_policy = cfg->exit_policy;
     ec->host_dispatch_signal = cfg->host_dispatch_signal;
     ec->guest_stack_size = cfg->guest_stack_size;
+    ec->struct_size = sizeof(*ec);
+    ec->abi_version = WEFT_ABI_VERSION;
+    ec->library_policy = weft_loader_engine_library_policy;
+    ec->library_policy_user = ctx;
+    memset(&ctx->memory_ops, 0, sizeof(ctx->memory_ops));
+    ctx->memory_ops.struct_size = sizeof(ctx->memory_ops);
+    ec->memory_ops = &ctx->memory_ops;
 }
 
-static void ctx_free(weft_ctx *ctx)
+static void singleton_ctx_reset(void)
 {
-    if (!ctx)
-        return;
-    /* Remove from the lock-free live table before marking dead/teardown so
-     * stale handles fail liveness checks in every path. */
-    live_slot_remove(ctx);
-    /* Mark the handle dead before teardown so concurrent liveness checks and
-     * module teardown (callback/loader) never treat it as usable. */
-    __atomic_store_n(&ctx->live, 0, __ATOMIC_RELEASE);
-    /* Coordinate per-context teardown: close loader handles, destroy callback
-     * registries/engine hook bindings, quarantine signature stubs, destroy
-     * fork state, and release dl_api error/handle slots. */
-    weft_runtime_ctx_teardown(ctx);
-    free(ctx->library_paths);
-    free(ctx->log_path);
-    ctx->library_paths = NULL;
-    ctx->log_path = NULL;
-    ctx->core = NULL;
-    ctx->engine = NULL;
-    ctx->log = NULL;
-    memset(&ctx->config, 0, sizeof(ctx->config));
-    memset(&ctx->engine_config, 0, sizeof(ctx->engine_config));
-    /* Never return this address to malloc: stale pointers must remain
-     * distinguishable from any future live context (tombstone identity). */
-    ctx->next_live = g_retired_ctxs;
-    g_retired_ctxs = ctx;
+    /* Invalidate the atomic lifecycle word first so lock-free readers on the
+     * signal fast path (weft_ctx_is_live/pin) cannot acquire a new reference
+     * while the non-atomic fields are being cleared. The state word must only
+     * be touched atomically: a whole-struct memset would race with concurrent
+     * atomic reads of state. */
+    __atomic_store_n(&g_singleton_ctx.state, 0, __ATOMIC_RELEASE);
+    g_singleton_ctx.core = NULL;
+    g_singleton_ctx.engine = NULL;
+    memset(&g_singleton_ctx.config, 0, sizeof(g_singleton_ctx.config));
+    memset(&g_singleton_ctx.engine_config, 0,
+           sizeof(g_singleton_ctx.engine_config));
+    memset(&g_singleton_ctx.memory_ops, 0,
+           sizeof(g_singleton_ctx.memory_ops));
+    g_singleton_ctx.library_paths = NULL;
+    g_singleton_ctx.log_path = NULL;
+    g_singleton_ctx.log = NULL;
+    g_singleton_ctx.generation = 0;
+    memset(&g_singleton_ctx.fork_state, 0,
+           sizeof(g_singleton_ctx.fork_state));
+    g_singleton_ctx.fork_state_initialized = 0;
 }
 
-static void core_destroy(struct weft_core *core, int cleanup_engine)
+/* Run module/runtime teardown for the singleton context. Caller must have
+ * already transitioned the ctx state to CLOSING/not-live and must hold no
+ * internal locks. Returns WEFT_ERR_BUSY if the engine preflight refused to
+ * tear down because guest threads/TLS cleanup are still active. */
+static int singleton_ctx_teardown(void)
+{
+    return weft_runtime_ctx_teardown(&g_singleton_ctx);
+}
+
+static void core_release_storage(struct weft_core *core, int cleanup_engine)
 {
     if (!core)
         return;
-    if (cleanup_engine && core->engine && g_engine_cleanup_fn)
-        g_engine_cleanup_fn(core->engine);
+    if (cleanup_engine && core->engine) {
+        weft_engine_fns fns;
+        /* Public unload preflight reserves the engine against new root calls
+         * and waits active frames before teardown, so this cleanup commits
+         * without a late BUSY; no post-free engine pointer access is needed. */
+        if (weft_engine_bridge_try_get(&fns) && fns.cleanup)
+            fns.cleanup(core->engine);
+    }
     if (core->log)
         weft_log_close(core->log);
     free(core->library_paths);
     free(core->log_path);
-    free(core);
+    memset(core, 0, sizeof(*core));
 }
 
 static int normalize_and_validate_config(const weft_config *in,
@@ -326,9 +333,24 @@ static int normalize_and_validate_config(const weft_config *in,
         memset(out, 0, sizeof(*out));
         out->dynarec = -1;
         out->exit_policy = WEFT_EXIT_LINUX;
+        out->struct_size = sizeof(*out);
+        out->abi_version = WEFT_ABI_VERSION;
         return 1;
     }
+    if (in->struct_size != sizeof(weft_config) ||
+        in->abi_version != WEFT_ABI_VERSION) {
+        weft_error_set(NULL,
+                       "weft_load: ABI handshake mismatch "
+                       "(struct_size=%zu expected %zu, abi_version=%u "
+                       "expected %u)",
+                       in->struct_size, sizeof(weft_config),
+                       (unsigned)in->abi_version,
+                       (unsigned)WEFT_ABI_VERSION);
+        return 0;
+    }
     *out = *in;
+    out->struct_size = sizeof(*out);
+    out->abi_version = WEFT_ABI_VERSION;
 
     if (out->exit_policy != WEFT_EXIT_LINUX &&
         out->exit_policy != WEFT_EXIT_PARK &&
@@ -372,81 +394,88 @@ static int normalize_and_validate_config(const weft_config *in,
     return 1;
 }
 
+static int string_equal(const char *a, const char *b)
+{
+    if (a == NULL || b == NULL)
+        return a == b;
+    return strcmp(a, b) == 0;
+}
+
+static int config_matches_core(const weft_config *cfg,
+                               const struct weft_core *core)
+{
+    const weft_engine_config *ec = &core->engine_config;
+    if (cfg->dynarec != ec->dynarec)
+        return 0;
+    if (cfg->trace != ec->trace)
+        return 0;
+    if (cfg->exit_policy != ec->exit_policy)
+        return 0;
+    if (cfg->host_dispatch_signal != ec->host_dispatch_signal)
+        return 0;
+    if (cfg->guest_stack_size != ec->guest_stack_size)
+        return 0;
+    if (!string_equal(cfg->library_paths, core->library_paths))
+        return 0;
+    if (!string_equal(cfg->log_path, core->log_path))
+        return 0;
+    return 1;
+}
+
 static weft_ctx *load_attach_active_locked(const weft_config *norm,
                                            struct weft_core *core)
 {
-    weft_ctx *ctx = (weft_ctx *)calloc(1, sizeof(*ctx));
-
-    if (!ctx)
-        return NULL;
-    ctx->core = core;
-    ctx->engine = core->engine;
-    ctx->config = *norm;
-    ctx->engine_config = core->engine_config;
-    ctx->log = core->log;
-    if (!copy_strings(norm, &ctx->library_paths, &ctx->log_path)) {
-        ctx_free(ctx);
+    if (!config_matches_core(norm, core)) {
+        weft_error_set(NULL,
+                       "weft_load: configuration conflict with active "
+                       "context: configuration mismatch (all fields and "
+                       "string contents must be identical)");
         return NULL;
     }
-    ctx->config.library_paths = ctx->library_paths;
-    ctx->config.log_path = ctx->log_path;
-    ctx->generation = g_next_generation++;
-    if (weft_dlapi_error_init(ctx) != WEFT_OK) {
-        ctx_free(ctx);
-        return NULL;
-    }
-    if (weft_runtime_ctx_setup(ctx) != WEFT_OK) {
-        ctx_free(ctx);
-        return NULL;
-    }
-    pthread_once(&g_ctx_atfork_once, context_atfork_init);
-    __atomic_store_n(&ctx->live, 1, __ATOMIC_RELEASE);
-    live_slot_add(ctx);
-    ctx->next_live = g_live_ctxs;
-    g_live_ctxs = ctx;
     core->refcount++;
-    return ctx;
+    return &g_singleton_ctx;
+}
+
+static void singleton_load_fail_cleanup(struct weft_core *core, int teardown)
+{
+    if (teardown)
+        (void)singleton_ctx_teardown();
+    singleton_ctx_reset();
+    core_release_storage(core, 0);
+    state_lock();
+    g_core = NULL;
+    state_unlock();
 }
 
 static weft_ctx *load_new_core_locked(const weft_config *norm)
 {
-    struct weft_core *core = NULL;
-    weft_ctx *ctx = NULL;
+    struct weft_core *core = &g_core_storage;
+    weft_ctx *ctx = &g_singleton_ctx;
     weft_engine *engine = NULL;
+    weft_engine_fns fns;
     int init_status;
 
-    core = (struct weft_core *)calloc(1, sizeof(*core));
-    ctx = (weft_ctx *)calloc(1, sizeof(*ctx));
-    if (!core || !ctx) {
-        free(core);
-        free(ctx);
-        weft_error_set(NULL, "weft_load: out of memory");
-        return NULL;
-    }
-
+    memset(core, 0, sizeof(*core));
+    singleton_ctx_reset();
     core->refcount = 1;
     core->generation = g_next_generation++;
+
     if (!copy_strings(norm, &core->library_paths, &core->log_path)) {
         weft_error_set(NULL, "weft_load: out of memory copying configuration");
-        core_destroy(core, 0);
-        free(ctx);
+        singleton_load_fail_cleanup(core, 0);
         return NULL;
     }
     fill_engine_config(&core->engine_config, norm, core->library_paths,
-                       core->log_path);
+                       core->log_path, ctx);
 
     ctx->core = core;
     ctx->config = *norm;
+    ctx->config.library_paths = core->library_paths;
+    ctx->config.log_path = core->log_path;
+    ctx->library_paths = core->library_paths;
+    ctx->log_path = core->log_path;
     ctx->engine_config = core->engine_config;
     ctx->generation = g_next_generation++;
-    if (!copy_strings(norm, &ctx->library_paths, &ctx->log_path)) {
-        weft_error_set(NULL, "weft_load: out of memory copying configuration");
-        ctx_free(ctx);
-        core_destroy(core, 0);
-        return NULL;
-    }
-    ctx->config.library_paths = ctx->library_paths;
-    ctx->config.log_path = ctx->log_path;
 
     if (norm->log_path && norm->log_path[0] != '\0') {
         char errbuf[256];
@@ -455,8 +484,7 @@ static weft_ctx *load_new_core_locked(const weft_config *norm)
         if (log_status != WEFT_OK) {
             weft_error_set(NULL, "weft_load: %s",
                            errbuf[0] ? errbuf : "cannot open log_path");
-            ctx_free(ctx);
-            core_destroy(core, 0);
+            singleton_load_fail_cleanup(core, 0);
             return NULL;
         }
         ctx->log = core->log;
@@ -464,82 +492,91 @@ static weft_ctx *load_new_core_locked(const weft_config *norm)
 
     if (weft_dlapi_error_init(ctx) != WEFT_OK) {
         weft_error_set(NULL, "weft_load: out of memory registering context");
-        ctx_free(ctx);
-        core_destroy(core, 0);
+        singleton_load_fail_cleanup(core, 0);
         return NULL;
     }
 
-    if (weft_runtime_ctx_setup(ctx) != WEFT_OK) {
-        ctx_free(ctx);
-        core_destroy(core, 0);
-        return NULL;
-    }
-    pthread_once(&g_ctx_atfork_once, context_atfork_init);
+    {
+        char bridge_err[512];
+        int bridge_rc = weft_engine_bridge_resolve(&fns, bridge_err,
+                                                   sizeof(bridge_err));
+        if (bridge_rc != WEFT_OK) {
+            if (core->log)
+                weft_log_write(core->log,
+                               "weft_load: engine API unavailable: %s",
+                               bridge_err[0] ? bridge_err
+                                             : "engine bridge resolution failed");
+            weft_error_set(NULL,
+                           "weft_load: engine initialization unavailable: %s",
+                           bridge_err[0] ? bridge_err
+                                         : "libweft-engine.so is not resolved");
+            singleton_load_fail_cleanup(core, 1);
+            return NULL;
+        }
 
-    if (!resolve_engine_hooks() || !g_engine_init_fn) {
-        if (core->log)
-            weft_log_write(core->log, "weft_load: engine API unavailable");
-        weft_error_set(NULL,
-                       "weft_load: engine initialization unavailable "
-                       "(weft_engine_init is not linked/resolved)");
-        ctx_free(ctx);
-        core_destroy(core, 0);
-        return NULL;
-    }
-
-    init_status = g_engine_init_fn(&core->engine_config, &engine);
-    if (init_status != WEFT_OK || !engine) {
-        const char *detail = NULL;
-        if (engine && g_engine_dlerror_fn)
-            detail = g_engine_dlerror_fn(engine);
-        if (init_status != WEFT_OK) {
-            if (detail && detail[0]) {
-                weft_error_set(NULL,
-                               "weft_load: engine initialization failed "
-                               "(status %d): %s",
-                               init_status, detail);
-                if (core->log)
-                    weft_log_write(core->log,
+        init_status = fns.init(&core->engine_config, &engine);
+        if (init_status != WEFT_OK || !engine) {
+            const char *detail = NULL;
+            if (engine && fns.dlerror)
+                detail = fns.dlerror(engine);
+            if (init_status != WEFT_OK) {
+                if (detail && detail[0]) {
+                    weft_error_set(NULL,
                                    "weft_load: engine initialization failed "
                                    "(status %d): %s",
                                    init_status, detail);
-            } else {
-                weft_error_set(NULL,
-                               "weft_load: engine initialization failed "
-                               "(status %d)",
-                               init_status);
-                if (core->log)
-                    weft_log_write(core->log,
+                    if (core->log)
+                        weft_log_write(core->log,
+                                       "weft_load: engine initialization failed "
+                                       "(status %d): %s",
+                                       init_status, detail);
+                } else {
+                    weft_error_set(NULL,
                                    "weft_load: engine initialization failed "
                                    "(status %d)",
                                    init_status);
-            }
-        } else {
-            weft_error_set(NULL,
-                           "weft_load: engine initialization returned a NULL "
-                           "engine context");
-            if (core->log)
-                weft_log_write(core->log,
+                    if (core->log)
+                        weft_log_write(core->log,
+                                       "weft_load: engine initialization failed "
+                                       "(status %d)",
+                                       init_status);
+                }
+            } else {
+                weft_error_set(NULL,
                                "weft_load: engine initialization returned a "
                                "NULL engine context");
+                if (core->log)
+                    weft_log_write(core->log,
+                                   "weft_load: engine initialization returned "
+                                   "a NULL engine context");
+            }
+            singleton_load_fail_cleanup(core, 1);
+            return NULL;
         }
-        ctx_free(ctx);
-        core_destroy(core, 0);
-        return NULL;
     }
 
     core->engine = engine;
     ctx->engine = engine;
     ctx->log = core->log;
+    /* Register fork_proxy only after engine/box64 helper atfork callbacks so
+     * user fork child callbacks run last, after every internal lock reset. */
+    if (weft_runtime_ctx_setup(ctx) != WEFT_OK) {
+        if (fns.cleanup)
+            fns.cleanup(engine);
+        core->engine = NULL;
+        singleton_load_fail_cleanup(core, 1);
+        return NULL;
+    }
+    state_lock();
     g_core = core;
-
-    __atomic_store_n(&ctx->live, 1, __ATOMIC_RELEASE);
-    live_slot_add(ctx);
-    ctx->next_live = g_live_ctxs;
-    g_live_ctxs = ctx;
+    __atomic_store_n(&ctx->state, WEFT_CTX_STATE_LIVE, __ATOMIC_RELEASE);
+    state_unlock();
 
     weft_signal_forward_resolve();
     weft_error_clear(NULL);
+    /* The singleton handle address is reused after reload; clear any stale
+     * unconsumed error keyed by that pointer before exposing the new instance. */
+    weft_error_clear(ctx);
     if (core->log) {
         weft_log_write(core->log,
                        "weft_load: engine initialized (dynarec=%d trace=%d "
@@ -556,62 +593,114 @@ weft_ctx *weft_load(const weft_config *cfg)
     weft_config norm;
     weft_ctx *ctx;
 
+    /* Always install the child-only lock reset before this function can take
+     * g_load_lock, so a concurrent fork during first-load initialization
+     * cannot inherit a permanently locked load/state mutex. */
+    (void)pthread_once(&g_ctx_early_atfork_once, context_early_atfork_init);
+    if (__atomic_load_n(&g_fork_child_unsafe, __ATOMIC_ACQUIRE)) {
+        weft_error_set(NULL,
+                       "weft_load: fork child inherited an interrupted "
+                       "initialization or unload cleanup; refusing to reuse "
+                       "the torn engine state");
+        return NULL;
+    }
+
     if (!normalize_and_validate_config(cfg, &norm))
         return NULL;
 
-    pthread_mutex_lock(&g_state_lock);
-    if (g_core) {
-        ctx = load_attach_active_locked(&norm, g_core);
-        if (!ctx) {
-            if (!weft_dlapi_error_is_set(NULL))
+    pthread_mutex_lock(&g_load_lock);
+    for (;;) {
+        int need_wait = 0;
+
+        state_lock();
+        while (g_core &&
+               (g_core->closing ||
+                weft_runtime_ctx_is_closing(&g_singleton_ctx))) {
+            if (g_unload_in_progress &&
+                pthread_equal(g_unload_thread, pthread_self())) {
+                state_unlock();
+                pthread_mutex_unlock(&g_load_lock);
                 weft_error_set(NULL,
-                               "weft_load: out of memory creating context");
-            pthread_mutex_unlock(&g_state_lock);
-            return NULL;
+                               "weft_load: context is closing/busy; retry "
+                               "after pending unload completes");
+                return NULL;
+            }
+            need_wait = 1;
+            break;
         }
-        weft_error_clear(NULL);
-        if (g_core->log)
-            weft_log_write(g_core->log,
-                           "weft_load: context %p attached to active engine "
-                           "(refcount=%d)",
-                           (void *)ctx, g_core->refcount);
-        pthread_mutex_unlock(&g_state_lock);
+        if (need_wait) {
+            /* Never sleep on g_state_cond while holding g_load_lock: cleanup
+             * re-entry into weft_load (fini/engine cleanup) must be able to
+             * acquire g_load_lock and observe closing without deadlocking the
+             * unload thread that will broadcast completion. */
+            state_unlock();
+            pthread_mutex_unlock(&g_load_lock);
+            state_lock();
+            while (g_core &&
+                   (g_core->closing ||
+                    weft_runtime_ctx_is_closing(&g_singleton_ctx)))
+                pthread_cond_wait(&g_state_cond, &g_state_lock);
+            state_unlock();
+            pthread_mutex_lock(&g_load_lock);
+            continue;
+        }
+        if (g_core) {
+            ctx = load_attach_active_locked(&norm, g_core);
+            if (!ctx) {
+                if (!weft_dlapi_error_is_set(NULL))
+                    weft_error_set(NULL,
+                                   "weft_load: configuration conflict with "
+                                   "active context");
+                state_unlock();
+                pthread_mutex_unlock(&g_load_lock);
+                return NULL;
+            }
+            weft_error_clear(NULL);
+            weft_error_clear(ctx);
+            if (g_core->log)
+                weft_log_write(g_core->log,
+                               "weft_load: context %p attached to active engine "
+                               "(refcount=%d)",
+                               (void *)ctx, g_core->refcount);
+            state_unlock();
+            pthread_mutex_unlock(&g_load_lock);
+            return ctx;
+        }
+        state_unlock();
+
+        /* Serialized by g_load_lock; engine initialization does not hold
+         * g_state_lock so unrelated API calls/fini reentry never block on it.
+         * g_load_initializing is cleared before releasing g_load_lock so a
+         * fork whose prepare waits on g_load_lock sees a completed init. */
+        __atomic_store_n(&g_load_initializing, 1, __ATOMIC_RELEASE);
+        ctx = load_new_core_locked(&norm);
+        __atomic_store_n(&g_load_initializing, 0, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&g_load_lock);
         return ctx;
     }
-
-    ctx = load_new_core_locked(&norm);
-    if (!ctx) {
-        pthread_mutex_unlock(&g_state_lock);
-        return NULL;
-    }
-    pthread_mutex_unlock(&g_state_lock);
-    return ctx;
 }
 
 int weft_unload(weft_ctx *w)
 {
-    weft_ctx **link;
-    weft_ctx *found = NULL;
     struct weft_core *core;
+    uint32_t s;
+    uint32_t active;
 
     if (!w) {
         weft_error_set(NULL, "weft_unload: NULL context");
         return WEFT_ERR_INVALID;
     }
-
-    pthread_mutex_lock(&g_state_lock);
-    /* Only pointer-value comparisons against the live registry are done
-     * before w is proven live, so stale/freed handles never dereference. */
-    for (link = &g_live_ctxs; *link; link = &(*link)->next_live) {
-        if (*link == w) {
-            found = *link;
-            *link = found->next_live;
-            found->next_live = NULL;
-            break;
-        }
+    if (__atomic_load_n(&g_fork_child_unsafe, __ATOMIC_ACQUIRE)) {
+        weft_error_set(w,
+                       "weft_unload: fork child inherited an interrupted "
+                       "initialization or unload cleanup; refusing to touch "
+                       "the torn engine state");
+        return WEFT_ERR_BUSY;
     }
-    if (!found) {
-        pthread_mutex_unlock(&g_state_lock);
+
+    state_lock();
+    if (g_core == NULL || w != &g_singleton_ctx || !weft_ctx_is_live(w)) {
+        state_unlock();
         if ((uintptr_t)w >= 0x1000u &&
             ((uintptr_t)w & (sizeof(void *) - 1u)) == 0)
             weft_error_set(w,
@@ -624,45 +713,222 @@ int weft_unload(weft_ctx *w)
         return WEFT_ERR_NOT_FOUND;
     }
 
-    core = found->core;
-    ctx_free(found);
-
-    core->refcount--;
-    if (core->refcount > 0) {
+    core = g_core;
+    s = __atomic_load_n(&g_singleton_ctx.state, __ATOMIC_ACQUIRE);
+    active = s >> WEFT_CTX_ACTIVE_SHIFT;
+    if (core->closing) {
+        /* Closing may either be a pending BUSY-close (active operations still
+         * draining) or an in-progress cleanup performed by another thread. */
+        if (active != 0 || g_unload_in_progress) {
+            state_unlock();
+            weft_error_set(w,
+                           "weft_unload: context is already closing/busy");
+            return WEFT_ERR_BUSY;
+        }
+        goto do_close;
+    }
+    if (core->refcount > 1) {
+        int remaining;
+        core->refcount--;
+        remaining = core->refcount;
         if (core->log)
             weft_log_write(core->log,
                            "weft_unload: context released (remaining=%d)",
-                           core->refcount);
-        pthread_mutex_unlock(&g_state_lock);
+                           remaining);
+        state_unlock();
         return WEFT_OK;
     }
 
+    /* Last reference: atomically mark closing while keeping LIVE set (so a
+     * retry can distinguish closing from fully unloaded) and check active
+     * operations. Pin/unpin are lock-free CAS on the same state word. */
+    for (;;) {
+        s = __atomic_load_n(&g_singleton_ctx.state, __ATOMIC_ACQUIRE);
+        if (!(s & WEFT_CTX_STATE_LIVE)) {
+            state_unlock();
+            if ((uintptr_t)w >= 0x1000u &&
+                ((uintptr_t)w & (sizeof(void *) - 1u)) == 0)
+                weft_error_set(
+                    w, "weft_unload: unknown or already unloaded context %p",
+                    (void *)w);
+            else
+                weft_error_set(
+                    NULL,
+                    "weft_unload: unknown or already unloaded context %p",
+                    (void *)w);
+            return WEFT_ERR_NOT_FOUND;
+        }
+        active = s >> WEFT_CTX_ACTIVE_SHIFT;
+        {
+            uint32_t closing_state = s | WEFT_CTX_STATE_CLOSING;
+            if (closing_state != s) {
+                if (!__atomic_compare_exchange_n(
+                        &g_singleton_ctx.state, &s, closing_state, 0,
+                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                    continue;
+            }
+        }
+        if (active != 0) {
+            core->closing = 1;
+            state_unlock();
+            weft_error_set(w,
+                           "weft_unload: context is busy (%u active engine "
+                           "operations); retry after they finish",
+                           (unsigned)active);
+            return WEFT_ERR_BUSY;
+        }
+        break;
+    }
+
+do_close:
+    core->closing = 1;
+    g_unload_in_progress = 1;
+    g_unload_thread = pthread_self();
     if (core->log)
         weft_log_write(core->log,
                        "weft_unload: shutting down engine (generation=%llu)",
                        (unsigned long long)core->generation);
-    g_core = NULL;
-    core_destroy(core, 1);
-    pthread_mutex_unlock(&g_state_lock);
+    state_unlock();
+
+    /* State lock is not held during stub invalidation, guest fini/dlclose,
+     * callback/signature teardown or engine cleanup. */
+    weft_runtime_lock_order_require_none("weft_unload cleanup");
+    int teardown_rc = singleton_ctx_teardown();
+    if (teardown_rc != WEFT_OK) {
+        /* Preflight refused before any destructive teardown: restore the
+         * singleton to LIVE and clear closing bookkeeping so the context
+         * remains valid and unload can be retried after workers/calls exit. */
+        state_lock();
+        g_unload_in_progress = 0;
+        memset(&g_unload_thread, 0, sizeof(g_unload_thread));
+        core->closing = 0;
+        {
+            uint32_t cur = __atomic_load_n(&g_singleton_ctx.state,
+                                           __ATOMIC_ACQUIRE);
+            cur &= ~WEFT_CTX_STATE_CLOSING;
+            __atomic_store_n(&g_singleton_ctx.state, cur, __ATOMIC_RELEASE);
+        }
+        pthread_cond_broadcast(&g_state_cond);
+        state_unlock();
+        if (teardown_rc == WEFT_ERR_BUSY) {
+            weft_error_set(w,
+                           "weft_unload: active guest calls/threads/TLS "
+                           "cleanup still active; retry unload after they "
+                           "finish");
+        }
+        return teardown_rc;
+    }
+    if (__atomic_load_n(&g_fork_child_unsafe, __ATOMIC_ACQUIRE)) {
+        /* This thread forked from inside its own unload cleanup (e.g. guest
+         * fini destructor). The child's context was already safely invalidated
+         * by context_atfork_child; unwind local bookkeeping without invoking
+         * engine cleanup on the half-torn inherited engine. */
+        core_release_storage(core, 0);
+        state_lock();
+        if (g_core == core)
+            g_core = NULL;
+        singleton_ctx_reset();
+        g_unload_in_progress = 0;
+        pthread_cond_broadcast(&g_state_cond);
+        state_unlock();
+        weft_error_set(w,
+                       "weft_unload: fork child inherited torn unload cleanup; "
+                       "engine cleanup skipped");
+        return WEFT_ERR_BUSY;
+    }
+    core_release_storage(core, 1);
+
+    state_lock();
+    if (g_core == core)
+        g_core = NULL;
+    singleton_ctx_reset();
+    g_unload_in_progress = 0;
+    pthread_cond_broadcast(&g_state_cond);
+    state_unlock();
     return WEFT_OK;
+}
+
+int weft_runtime_in_torn_child(void)
+{
+    return __atomic_load_n(&g_fork_child_unsafe, __ATOMIC_ACQUIRE);
 }
 
 int weft_ctx_is_live(const weft_ctx *w)
 {
-    size_t i;
-    size_t n;
-
-    if (!w || (uintptr_t)w < 0x1000u ||
-        ((uintptr_t)w & (sizeof(void *) - 1u)) != 0)
+    if (w != &g_singleton_ctx)
         return 0;
-    i = live_slot_index(w);
-    for (n = 0; n < WEFT_LIVE_SLOT_COUNT; n++) {
-        weft_ctx *cur = __atomic_load_n(&g_live_slots[i], __ATOMIC_ACQUIRE);
-        if (cur == NULL)
-            return 0;
-        if (cur == w)
-            return 1;
-        i = (i + 1u) % WEFT_LIVE_SLOT_COUNT;
+    return (__atomic_load_n(&g_singleton_ctx.state, __ATOMIC_ACQUIRE) &
+            WEFT_CTX_STATE_LIVE) != 0;
+}
+
+int weft_runtime_ctx_pin(weft_ctx *w)
+{
+    uint32_t s;
+
+    if (w != &g_singleton_ctx)
+        return WEFT_ERR_NOT_INIT;
+    s = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (s & WEFT_CTX_STATE_CLOSING)
+            return WEFT_ERR_BUSY;
+        if (!(s & WEFT_CTX_STATE_LIVE))
+            return WEFT_ERR_NOT_INIT;
+        if ((s >> WEFT_CTX_ACTIVE_SHIFT) >= WEFT_CTX_ACTIVE_MAX)
+            return WEFT_ERR_BUSY;
+        {
+            uint32_t next = s + WEFT_CTX_ACTIVE_INC;
+            if (__atomic_compare_exchange_n(&w->state, &s, next, 0,
+                                            __ATOMIC_ACQ_REL,
+                                            __ATOMIC_ACQUIRE))
+                return WEFT_OK;
+        }
     }
-    return 0;
+}
+
+/* Callback/TLS-fini dispatch during teardown may pin a context that is
+ * already LIVE|CLOSING (before callback state destruction), but never a fully
+ * unloaded/reloaded one. */
+int weft_runtime_ctx_pin_callback(weft_ctx *w)
+{
+    uint32_t s;
+    if (w != &g_singleton_ctx)
+        return WEFT_ERR_NOT_INIT;
+    s = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (!(s & WEFT_CTX_STATE_LIVE))
+            return WEFT_ERR_NOT_INIT;
+        if ((s >> WEFT_CTX_ACTIVE_SHIFT) >= WEFT_CTX_ACTIVE_MAX)
+            return WEFT_ERR_BUSY;
+        {
+            uint32_t next = s + WEFT_CTX_ACTIVE_INC;
+            if (__atomic_compare_exchange_n(&w->state, &s, next, 0,
+                                            __ATOMIC_ACQ_REL,
+                                            __ATOMIC_ACQUIRE))
+                return WEFT_OK;
+        }
+    }
+}
+
+void weft_runtime_ctx_unpin(weft_ctx *w)
+{
+    if (w != &g_singleton_ctx)
+        return;
+    __atomic_fetch_sub(&w->state, WEFT_CTX_ACTIVE_INC, __ATOMIC_RELEASE);
+}
+
+int weft_runtime_ctx_is_closing(const weft_ctx *w)
+{
+    if (w != &g_singleton_ctx)
+        return 1;
+    return (__atomic_load_n(&w->state, __ATOMIC_ACQUIRE) &
+            WEFT_CTX_STATE_CLOSING) != 0;
+}
+
+unsigned int weft_runtime_ctx_active_count(const weft_ctx *w)
+{
+    uint32_t s;
+    if (w != &g_singleton_ctx)
+        return 0;
+    s = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);
+    return (unsigned int)(s >> WEFT_CTX_ACTIVE_SHIFT);
 }
