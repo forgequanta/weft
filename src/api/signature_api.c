@@ -1,12 +1,12 @@
 /* Signature-aware method stub generation and per-context cache (task 3.7).
  *
- * Host-callable stubs are libffi closures (3.4). Each closure callback packs
- * host arguments into an x86_64 SysV guest frame (3.3), invokes the injected
- * engine call hook, and unpacks the guest return value back into host ABI
- * return form. Cache keys are (ctx, entry, signature, owning handle); stale
- * stubs after invalidation/dlclose/unload are tombstoned by clearing the
- * permanent per-stub thunk's slot record, so old function pointers safe-fail
- * permanently without touching freed state or the engine.
+ * Host-callable stubs are ordinary per-stub libffi closures (3.4). Each
+ * closure callback packs host arguments into an x86_64 SysV guest frame (3.3),
+ * invokes the injected engine call hook, and unpacks the guest return value
+ * back into host ABI return form. Cache keys are (ctx, entry, signature,
+ * owning handle). Invalidation/dlclose/unload unlinks matching records and
+ * frees their closures, parsed signatures and records; stale pointers are
+ * caller UB and are not kept alive or tombstoned.
  */
 #include "api/signature_api.h"
 
@@ -18,7 +18,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 
 #include "abi/classify.h"
 #include "abi/weft_abi.h"
@@ -36,32 +35,17 @@
 typedef struct api_ctx api_ctx;
 typedef struct api_stub_rec api_stub_rec;
 
-/* Fixed-size permanent trampoline slot pool. Each stub receives a unique slot
- * and executable thunk for the lifetime of the process; slots are never
- * reused, so old stub function pointers can never alias a newer entry. Old
- * thunks tail-jump to a shared per-signature libffi closure (leaving $sp and
- * all argument registers untouched so libffi reconstructs stack arguments
- * correctly) with the slot pointer in the ELF psABI-reserved $r21 scratch
- * register. The closure callback body looks up slot->rec atomically: after
- * invalidation slot->rec is NULL and the call permanently returns the safe
- * zero value without touching freed state. */
-typedef struct stub_slot {
-    _Atomic(api_stub_rec *) rec;
-} stub_slot;
-
 struct api_stub_rec {
     api_ctx *state;
     weft_ctx *w;
     void *entry;
     void *owner_handle;      /* owning dlopen handle for dlsym_with_signature */
     int global_owner;        /* created via RTLD_DEFAULT/global lookup */
-    stub_slot *slot;
     char *sig_str;
     weft_sig_parsed *sig;
-    weft_stub_closure *closure; /* unused (shared per-signature closure) */
-    void *code;                 /* permanent per-slot executable thunk */
+    weft_stub_closure *closure; /* per-stub libffi closure */
+    void *code;                 /* closure entry */
     _Atomic int alive;
-    _Atomic uint32_t refs;      /* slot owner + in-flight callbacks */
     unsigned long generation;
     struct api_stub_rec *next_in_cache;
     struct api_stub_rec *next_retired;
@@ -95,55 +79,15 @@ static void api_unlock(void)
 
 static api_ctx g_api_state;
 static uint64_t g_api_state_serial = 0;
-#define WEFT_API_STUB_SLOT_COUNT 16384u
-#define WEFT_API_SIG_CLOSURE_LIMIT 1024u
-#define WEFT_API_THUNK_SIZE 32u
-
-typedef struct sig_closure_entry {
-    char *sig_str;
-    weft_sig_parsed *sig; /* keeps nested field pointers alive for cif */
-    weft_stub_closure *closure;
-    void *code;
-    struct sig_closure_entry *next;
-} sig_closure_entry;
-
-static stub_slot g_stub_slots[WEFT_API_STUB_SLOT_COUNT];
-static uint32_t g_next_stub_slot = 0;
-static unsigned char *g_thunk_pool = NULL;
-static sig_closure_entry *g_sig_closures = NULL;
-static unsigned g_sig_closure_count = 0;
-static _Atomic uint64_t g_sig_closure_builds = 0;
-static _Atomic uint64_t g_sig_closure_losers = 0;
-static _Atomic uint64_t g_sig_closure_published = 0;
-static _Atomic uint64_t g_sig_closure_invalidated = 0;
 
 static void free_record_partial(api_stub_rec *rec);
-
-extern int weft_stub_slot_body(void *slot, const weft_abi_value *args,
-                               size_t arg_count, weft_abi_value *ret,
-                               char *errbuf, size_t errlen);
-#if defined(__loongarch__)
-/* LoongArch64 closure callback wrapper: puts the per-call slot pointer
- * (placed in the psABI-reserved $r21 scratch register by the per-stub thunk)
- * into the first argument register and tail-calls the C body, preserving all
- * actual argument registers and the return address. */
-extern int weft_stub_slot_wrapper(void *slot, const weft_abi_value *args,
-                                  size_t arg_count, weft_abi_value *ret,
-                                  char *errbuf, size_t errlen);
-__asm__(".text\n"
-        ".globl weft_stub_slot_wrapper\n"
-        ".type weft_stub_slot_wrapper, @function\n"
-        "weft_stub_slot_wrapper:\n"
-        "  move $a0, $r21\n"
-        "  b weft_stub_slot_body\n"
-        ".size weft_stub_slot_wrapper, .-weft_stub_slot_wrapper\n");
-#else
-#error "weft method-stub trampoline requires LoongArch64"
-#endif
+static int stub_closure_body(void *userdata, const weft_abi_value *args,
+                             size_t arg_count, weft_abi_value *ret,
+                             char *errbuf, size_t errlen);
 
 /* Per-thread transfer buffer for >16B aggregate closure returns: libffi
- * expects the callback's return pointer to stay valid until the closure
- * trampoline copies it immediately after our callback returns. */
+ * expects the callback's return pointer to stay valid until its closure
+ * wrapper copies it immediately after our callback returns. */
 static _Thread_local unsigned char g_ret_tls[WEFT_API_RET_TLS_SIZE];
 
 static void api_error(weft_ctx *w, const char *fmt, ...)
@@ -214,9 +158,9 @@ static void reclaim_append(api_stub_rec **head, api_stub_rec *list)
     *head = list;
 }
 
-/* Caller holds g_api_lock. Tombstone matching stubs permanently by clearing
- * slot->rec (old thunks now safe-fail), unlink from cache, drop the slot
- * owner reference, and return records ready to free outside the lock. */
+/* Caller holds g_api_lock. Unlink matching stubs from the cache, mark them
+ * dead, and return their records ready to free (including closures) outside
+ * the lock. */
 static api_stub_rec *retire_stubs_filtered_locked(api_ctx *st, void *handle,
                                                   int match_handle)
 {
@@ -235,14 +179,8 @@ static api_stub_rec *retire_stubs_filtered_locked(api_ctx *st, void *handle,
         *link = rec->next_in_cache;
         rec->next_in_cache = NULL;
         __atomic_store_n(&rec->alive, 0, __ATOMIC_RELEASE);
-        if (rec->slot != NULL)
-            atomic_store_explicit(&rec->slot->rec, NULL,
-                                  memory_order_release);
-        if (atomic_fetch_sub_explicit(&rec->refs, 1, memory_order_acq_rel) ==
-            1u) {
-            rec->next_retired = reclaim;
-            reclaim = rec;
-        }
+        rec->next_retired = reclaim;
+        reclaim = rec;
     }
     return reclaim;
 }
@@ -286,14 +224,8 @@ static api_stub_rec *retire_global_stubs_ranges_locked(
         *link = rec->next_in_cache;
         rec->next_in_cache = NULL;
         __atomic_store_n(&rec->alive, 0, __ATOMIC_RELEASE);
-        if (rec->slot != NULL)
-            atomic_store_explicit(&rec->slot->rec, NULL,
-                                  memory_order_release);
-        if (atomic_fetch_sub_explicit(&rec->refs, 1, memory_order_acq_rel) ==
-            1u) {
-            rec->next_retired = reclaim;
-            reclaim = rec;
-        }
+        rec->next_retired = reclaim;
+        reclaim = rec;
     }
     return reclaim;
 }
@@ -320,259 +252,6 @@ static api_ctx *find_or_create_state_locked(weft_ctx *w, int *rc,
     return &g_api_state;
 }
 
-/* Caller holds g_api_lock. Finds the shared per-signature libffi closure code
- * used by every stub thunk of that signature (including tombstoned old stubs,
- * which invoke it with slot->rec == NULL to safe-fail). */
-static void *find_sig_closure_locked(const char *signature)
-{
-    sig_closure_entry *ce;
-
-    for (ce = g_sig_closures; ce != NULL; ce = ce->next) {
-        if (strcmp(ce->sig_str, signature) == 0)
-            return ce->code;
-    }
-    return NULL;
-}
-
-static void free_unpublished_sig_closure(sig_closure_entry *ce)
-{
-    if (ce == NULL)
-        return;
-    if (ce->closure != NULL)
-        weft_stub_closure_destroy(ce->closure);
-    if (ce->sig != NULL)
-        weft_sig_free(ce->sig);
-    free(ce->sig_str);
-    free(ce);
-}
-
-/* Caller holds g_api_lock. Validate that the caller's captured API state is
- * still the published live state before returning/publishing shared closure
- * entries. */
-static int sig_state_valid_locked(weft_ctx *w, unsigned long generation,
-                                  uint64_t serial, int *closing)
-{
-    if (!g_api_state.initialized || g_api_state.w != w ||
-        g_api_state.generation != generation || g_api_state.serial != serial)
-        return 0;
-    if (g_api_state.clearing_ops) {
-        if (closing != NULL)
-            *closing = 1;
-        return 0;
-    }
-    return g_api_state.ops.engine_call != NULL;
-}
-
-/* Get or create the shared per-signature libffi closure without holding
- * g_api_lock across signature parsing or closure creation. Publication is
- * rechecked under the lock (including the caller's state generation/serial
- * and clearing_ops/ops liveness) so concurrent misses build independently and
- * only one closure entry is published; losers and invalidated closures are
- * destroyed outside the lock. */
-static int get_sig_closure(weft_ctx *w, const char *signature,
-                           unsigned long state_generation,
-                           uint64_t state_serial, void **out_code,
-                           char *errbuf, size_t errlen)
-{
-    sig_closure_entry *ce;
-    char *sig_copy;
-    weft_sig_parsed *kept_sig = NULL;
-    weft_stub_closure *closure = NULL;
-    void *code;
-    int closing = 0;
-    int rc;
-
-    *out_code = NULL;
-    api_lock();
-    code = find_sig_closure_locked(signature);
-    if (code != NULL) {
-        if (!sig_state_valid_locked(w, state_generation, state_serial,
-                                    &closing)) {
-            api_unlock();
-            set_errbuf(errbuf, errlen,
-                       closing ? "stub: context is closing/busy"
-                               : "stub: state invalidated during stub creation");
-            return closing ? WEFT_ERR_BUSY : WEFT_ERR_NOT_INIT;
-        }
-        api_unlock();
-        *out_code = code;
-        return WEFT_OK;
-    }
-    if (g_sig_closure_count >= WEFT_API_SIG_CLOSURE_LIMIT) {
-        api_unlock();
-        set_errbuf(errbuf, errlen,
-                   "stub: signature closure cache limit reached");
-        return WEFT_ERR_UNSUPPORTED;
-    }
-    api_unlock();
-
-    rc = weft_sig_parse(signature, &kept_sig, errbuf, errlen);
-    if (rc != WEFT_OK)
-        return rc;
-    rc = weft_stub_closure_create(kept_sig, weft_stub_slot_wrapper, NULL,
-                                  &closure, errbuf, errlen);
-    if (rc != WEFT_OK) {
-        weft_sig_free(kept_sig);
-        return rc;
-    }
-    (void)atomic_fetch_add_explicit(&g_sig_closure_builds, 1u,
-                                    memory_order_relaxed);
-    ce = (sig_closure_entry *)calloc(1, sizeof(*ce));
-    if (ce == NULL) {
-        weft_stub_closure_destroy(closure);
-        weft_sig_free(kept_sig);
-        set_errbuf(errbuf, errlen, "stub: out of memory");
-        return WEFT_ERR_NOMEM;
-    }
-    sig_copy = (char *)malloc(strlen(signature) + 1);
-    if (sig_copy == NULL) {
-        free(ce);
-        weft_stub_closure_destroy(closure);
-        weft_sig_free(kept_sig);
-        set_errbuf(errbuf, errlen, "stub: out of memory");
-        return WEFT_ERR_NOMEM;
-    }
-    strcpy(sig_copy, signature);
-    ce->sig_str = sig_copy;
-    ce->sig = kept_sig;
-    ce->closure = closure;
-    ce->code = weft_stub_closure_entry(closure);
-
-    api_lock();
-    code = find_sig_closure_locked(signature);
-    if (code != NULL) {
-        if (!sig_state_valid_locked(w, state_generation, state_serial,
-                                    &closing)) {
-            (void)atomic_fetch_add_explicit(&g_sig_closure_invalidated, 1u,
-                                            memory_order_relaxed);
-            api_unlock();
-            free_unpublished_sig_closure(ce);
-            set_errbuf(errbuf, errlen,
-                       closing ? "stub: context is closing/busy"
-                               : "stub: state invalidated during closure "
-                                 "creation");
-            return closing ? WEFT_ERR_BUSY : WEFT_ERR_NOT_INIT;
-        }
-        (void)atomic_fetch_add_explicit(&g_sig_closure_losers, 1u,
-                                        memory_order_relaxed);
-        api_unlock();
-        free_unpublished_sig_closure(ce);
-        *out_code = code;
-        return WEFT_OK;
-    }
-    if (!sig_state_valid_locked(w, state_generation, state_serial, &closing)) {
-        (void)atomic_fetch_add_explicit(&g_sig_closure_invalidated, 1u,
-                                        memory_order_relaxed);
-        api_unlock();
-        free_unpublished_sig_closure(ce);
-        set_errbuf(errbuf, errlen,
-                   closing ? "stub: context is closing/busy"
-                           : "stub: state invalidated during closure "
-                             "creation");
-        return closing ? WEFT_ERR_BUSY : WEFT_ERR_NOT_INIT;
-    }
-    if (g_sig_closure_count >= WEFT_API_SIG_CLOSURE_LIMIT) {
-        api_unlock();
-        free_unpublished_sig_closure(ce);
-        set_errbuf(errbuf, errlen,
-                   "stub: signature closure cache limit reached");
-        return WEFT_ERR_UNSUPPORTED;
-    }
-    ce->next = g_sig_closures;
-    g_sig_closures = ce;
-    g_sig_closure_count++;
-    (void)atomic_fetch_add_explicit(&g_sig_closure_published, 1u,
-                                    memory_order_relaxed);
-    *out_code = ce->code;
-    api_unlock();
-    return WEFT_OK;
-}
-
-/* Test-visible hidden diagnostics for signature-closure cache reuse/loser and
- * generation-invalidation tests; never exported in the dynamic symbol table. */
-__attribute__((visibility("hidden"), used))
-void weft_api_signature_test_stats(unsigned long long *builds,
-                                   unsigned long long *losers,
-                                   unsigned long long *published,
-                                   unsigned long long *invalidated,
-                                   size_t *entries)
-{
-    size_t count;
-
-    api_lock();
-    count = g_sig_closure_count;
-    api_unlock();
-    if (builds != NULL)
-        *builds = (unsigned long long)atomic_load_explicit(
-            &g_sig_closure_builds, memory_order_relaxed);
-    if (losers != NULL)
-        *losers = (unsigned long long)atomic_load_explicit(
-            &g_sig_closure_losers, memory_order_relaxed);
-    if (published != NULL)
-        *published = (unsigned long long)atomic_load_explicit(
-            &g_sig_closure_published, memory_order_relaxed);
-    if (invalidated != NULL)
-        *invalidated = (unsigned long long)atomic_load_explicit(
-            &g_sig_closure_invalidated, memory_order_relaxed);
-    if (entries != NULL)
-        *entries = count;
-}
-
-/* Caller holds g_api_lock. Allocates a monotonic slot + permanent executable
- * thunk from fixed-size storage; slots are never reused so stale pointers can
- * never alias a newer stub. */
-static void *alloc_stub_thunk_locked(stub_slot **out_slot, void *target_code,
-                                     char *errbuf, size_t errlen)
-{
-    stub_slot *slot;
-    uint32_t idx;
-    unsigned char *t;
-    uintptr_t slot_addr = 0;
-    uintptr_t target = (uintptr_t)target_code;
-
-    if (g_next_stub_slot >= WEFT_API_STUB_SLOT_COUNT) {
-        set_errbuf(errbuf, errlen,
-                   "stub: permanent trampoline pool exhausted");
-        return NULL;
-    }
-    if (g_thunk_pool == NULL) {
-        size_t bytes = (size_t)WEFT_API_STUB_SLOT_COUNT * WEFT_API_THUNK_SIZE;
-        void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE | PROT_EXEC,
-                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (p == MAP_FAILED) {
-            set_errbuf(errbuf, errlen, "stub: cannot allocate thunk pool");
-            return NULL;
-        }
-        g_thunk_pool = (unsigned char *)p;
-    }
-    idx = g_next_stub_slot++;
-    slot = &g_stub_slots[idx];
-    atomic_store_explicit(&slot->rec, NULL, memory_order_relaxed);
-    t = g_thunk_pool + (size_t)idx * WEFT_API_THUNK_SIZE;
-    /* LoongArch64 permanent tail-jump thunk (32-byte stride, never reused):
-     *   pcaddi $t0, 4           ; t0 = t + 16 (literal block)
-     *   ld.d   $r21, $t0, 0     ; r21 = &slot (hidden slot pointer)
-     *   ld.d   $t0, $t0, 8      ; t0 = shared closure code
-     *   jr     $t0              ; tail-jump preserving $sp and arg regs
-     * literals: [16]=slot address, [24]=closure code address.
-     * $r21 is reserved (non-allocatable) in the LoongArch ELF psABI, so using
-     * it as the hidden slot register does not disturb caller state. */
-    static const uint32_t code[] = {
-        0x1800008cU, /* pcaddi $t0, 4 */
-        0x28c00195U, /* ld.d $r21, $t0, 0 */
-        0x28c0218cU, /* ld.d $t0, $t0, 8 */
-        0x4c000180U, /* jr $t0 */
-    };
-    memset(t, 0, WEFT_API_THUNK_SIZE);
-    memcpy(t, code, sizeof(code));
-    slot_addr = (uintptr_t)slot;
-    memcpy(t + 16, &slot_addr, sizeof(slot_addr));
-    memcpy(t + 24, &target, sizeof(target));
-    __builtin___clear_cache((char *)t, (char *)t + WEFT_API_THUNK_SIZE);
-    *out_slot = slot;
-    return t;
-}
-
 void weft_api_signature_invalidate_stubs(weft_ctx *w)
 {
     api_stub_rec *reclaim = NULL;
@@ -588,7 +267,7 @@ void weft_api_signature_invalidate_stubs(weft_ctx *w)
 }
 
 /* Precise per-handle invalidation used by weft_dlclose when the last handle
- * reference is dropped: only stubs owned by that handle are tombstoned. */
+ * reference is dropped: only stubs owned by that handle are released. */
 void weft_api_signature_invalidate_handle(weft_ctx *w, void *handle)
 {
     api_stub_rec *reclaim = NULL;
@@ -741,12 +420,11 @@ static int compute_stack_capacity(const weft_sig_parsed *sig, size_t *out_cap,
     return WEFT_OK;
 }
 
-int weft_stub_slot_body(void *slot_ptr, const weft_abi_value *args,
-                        size_t arg_count, weft_abi_value *ret, char *errbuf,
-                        size_t errlen)
+static int stub_closure_body(void *userdata, const weft_abi_value *args,
+                             size_t arg_count, weft_abi_value *ret,
+                             char *errbuf, size_t errlen)
 {
-    api_stub_rec *rec = NULL;
-    stub_slot *slot = (stub_slot *)slot_ptr;
+    api_stub_rec *rec = (api_stub_rec *)userdata;
     weft_api_signature_ops ops;
     int have_ops = 0;
     weft_x64_type_class ret_class;
@@ -774,19 +452,10 @@ int weft_stub_slot_body(void *slot_ptr, const weft_abi_value *args,
     if (errbuf != NULL && errlen > 0)
         errbuf[0] = '\0';
 
-    /* Pin the current record under the lifecycle lock; once retired, slot->rec
-     * is cleared atomically so every old thunk permanently safe-fails. */
-    api_lock();
-    if (slot != NULL)
-        rec = atomic_load_explicit(&slot->rec, memory_order_acquire);
-    if (rec != NULL)
-        atomic_fetch_add_explicit(&rec->refs, 1, memory_order_acq_rel);
-    api_unlock();
     if (rec == NULL) {
-        set_errbuf(errbuf, errlen, "stub: invalidated or unloaded");
+        set_errbuf(errbuf, errlen, "stub: invalid closure record");
         return WEFT_ERR_NOT_INIT;
     }
-
     if (__atomic_load_n(&rec->alive, __ATOMIC_ACQUIRE) == 0) {
         set_errbuf(errbuf, errlen, "stub: invalidated or unloaded");
         rc = WEFT_ERR_NOT_INIT;
@@ -973,9 +642,6 @@ done:
     }
     if (ctx_pinned)
         weft_runtime_ctx_unpin(rec->w);
-    if (rec != NULL &&
-        atomic_fetch_sub_explicit(&rec->refs, 1, memory_order_acq_rel) == 1u)
-        free_record_partial(rec);
     return rc;
 }
 
@@ -1080,7 +746,6 @@ static void *method_stub_impl(weft_ctx *w, const char *signature,
     char local_err[256];
     int rc = WEFT_OK;
     void *result = NULL;
-    void *sig_code = NULL;
     unsigned long state_generation = 0;
     uint64_t state_serial = 0;
 
@@ -1129,9 +794,10 @@ static void *method_stub_impl(weft_ctx *w, const char *signature,
     state_serial = st->serial;
     api_unlock();
 
-    /* Parse, validate and create/obtain the shared closure outside g_api_lock.
-     * The publication step below rechecks state generation and repeats cache
-     * lookup so concurrent creators converge on one stub/record. */
+    /* Parse, validate and create this stub's own libffi closure outside
+     * g_api_lock. The publication step below rechecks state generation and
+     * repeats cache lookup so concurrent creators converge on one stub/record
+     * and losers free their closure. */
     err[0] = '\0';
     rc = weft_sig_parse(signature, &sig, err, sizeof(err));
     if (rc != WEFT_OK) {
@@ -1157,16 +823,6 @@ static void *method_stub_impl(weft_ctx *w, const char *signature,
         return NULL;
     }
 
-    err[0] = '\0';
-    rc = get_sig_closure(w, signature, state_generation, state_serial,
-                         &sig_code, err, sizeof(err));
-    if (rc != WEFT_OK || sig_code == NULL) {
-        weft_sig_free(sig);
-        api_error(w, "weft_method_stub: cannot create host stub: %s",
-                  err[0] ? err : "out of memory");
-        return NULL;
-    }
-
     rec = (api_stub_rec *)calloc(1, sizeof(*rec));
     if (rec == NULL) {
         weft_sig_free(sig);
@@ -1187,7 +843,23 @@ static void *method_stub_impl(weft_ctx *w, const char *signature,
     rec->owner_handle = owner_handle;
     rec->global_owner = lookup_kind;
     atomic_init(&rec->alive, 0);
-    atomic_init(&rec->refs, 1u);
+
+    err[0] = '\0';
+    rc = weft_stub_closure_create(rec->sig, stub_closure_body, rec,
+                                  &rec->closure, err, sizeof(err));
+    if (rc != WEFT_OK || rec->closure == NULL) {
+        free_record_partial(rec);
+        api_error(w, "weft_method_stub: cannot create host stub: %s",
+                  err[0] ? err : "libffi closure unavailable");
+        return NULL;
+    }
+    rec->code = weft_stub_closure_entry(rec->closure);
+    if (rec->code == NULL) {
+        free_record_partial(rec);
+        api_error(w, "weft_method_stub: cannot create host stub: "
+                  "closure has no entry");
+        return NULL;
+    }
 
     api_lock();
     st = find_state_locked(w);
@@ -1216,16 +888,6 @@ static void *method_stub_impl(weft_ctx *w, const char *signature,
     }
     rec->state = st;
     rec->generation = st->generation;
-    rec->code = alloc_stub_thunk_locked(&rec->slot, sig_code, err,
-                                        sizeof(err));
-    if (rec->code == NULL) {
-        api_unlock();
-        api_error(w, "weft_method_stub: %s",
-                  err[0] ? err : "trampoline pool exhausted");
-        free_record_partial(rec);
-        return NULL;
-    }
-    atomic_store_explicit(&rec->slot->rec, rec, memory_order_release);
     __atomic_store_n(&rec->alive, 1, __ATOMIC_RELEASE);
     rec->next_in_cache = st->stubs;
     st->stubs = rec;
@@ -1315,7 +977,8 @@ static void *dlsym_with_signature_impl(weft_ctx *w, void *handle,
     }
     /* Bind global/RTLD_DEFAULT resolution to the real owning dlopen handle and
      * claim that handle across owner revalidation + stub publication so a
-     * concurrent final dlclose cannot tombstone between publish and return. */
+     * concurrent final dlclose cannot tear down the owner between publish and
+     * return. */
     if (global_lookup && w != NULL) {
         void *resolved_owner = NULL;
         int orc = weft_loader_resolve_entry_owner(w, entry, &resolved_owner);
@@ -1414,8 +1077,8 @@ void weft_signature_after_fork(void)
     pthread_cond_init(&g_api_cond, NULL);
     /* Fork child retains only the forking thread: copied-ops/scoped-ops
      * counters belonging to vanished threads must not block child unload.
-     * The shared signature-closure/trampoline tables are append-only and
-     * remain valid in the child. */
+     * Per-stub closure records and CIF cache entries remain valid in the
+     * child's private copy; the CIF cache lock is reset separately. */
     if (g_api_state.initialized) {
         g_api_state.active_ops = 0;
         g_api_state.clearing_ops = 0;

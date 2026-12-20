@@ -86,11 +86,17 @@ typedef struct {
     guest_v_fn exit45_direct;
     guest_v_fn atfork_pthread;
     guest_v_fn atfork_register;
+    int (*atfork_register_burst)(uint64_t, int);
+    int (*atfork_concurrent)(int, int, int, int, int, int);
+    int (*atfork_owner_marker_register)(uint64_t);
+    int (*atfork_owner_marker_reset)(void);
+    int (*atfork_owner_marker_verify_removed)(void);
     guest_v_fn vfork_child_call;
     guest_v_fn clone_child_call;
 } test_env;
 
 static test_env g_env;
+static const char *g_dummy_so;
 
 #define CASE_PASS 0
 #define CASE_FAIL 1
@@ -256,6 +262,179 @@ static int case_guest_atfork_register(void)
                   "guest_atfork_register returned %d "
                   "(expected prepare=BA parent=AB child=AB)", rc);
         return CASE_FAIL;
+    }
+    return CASE_PASS;
+}
+
+struct atfork_stress_thread_arg {
+    int reg_threads;
+    int reg_iters;
+    int fork_threads;
+    int fork_iters;
+    int ready_fd;
+    int release_fd;
+    int rc;
+};
+
+static void *atfork_stress_thread(void *p)
+{
+    struct atfork_stress_thread_arg *a =
+        (struct atfork_stress_thread_arg *)p;
+    a->rc = g_env.atfork_concurrent(a->reg_threads, a->reg_iters,
+                                    a->fork_threads, a->fork_iters,
+                                    a->ready_fd, a->release_fd);
+    return NULL;
+}
+
+static int read_one_byte(int fd)
+{
+    char c;
+    ssize_t r;
+    do {
+        r = read(fd, &c, 1);
+    } while (r < 0 && errno == EINTR);
+    return r == 1 ? 0 : -1;
+}
+
+static int write_one_byte(int fd, char c)
+{
+    ssize_t r;
+    do {
+        r = write(fd, &c, 1);
+    } while (r < 0 && errno == EINTR);
+    return r == 1 ? 0 : -1;
+}
+
+/* Concurrent guest pthread_atfork/__register_atfork registration, guest fork
+ * traversal, and host weft_dlclose removal of a foreign library's atfork
+ * entries. Callbacks live in the main guest fixture so unloading the dummy
+ * library only removes table entries. */
+static int case_atfork_concurrent_register_unload_fork(void)
+{
+    const char *name = "fork.atfork_concurrent_register_unload_fork";
+    int round;
+
+    if (g_dummy_so == NULL || g_dummy_so[0] == '\0') {
+        TEST_FAIL(name, "dummy guest library path not provided");
+        return CASE_FAIL;
+    }
+    if (g_env.atfork_register_burst == NULL ||
+        g_env.atfork_concurrent == NULL) {
+        TEST_FAIL(name, "atfork stress guest symbols not resolved");
+        return CASE_FAIL;
+    }
+    for (round = 0; round < 4; round++) {
+        void *dh = weft_dlopen(g_env.ctx, g_dummy_so, RTLD_NOW);
+        void *marker;
+        uint64_t marker_addr;
+        struct atfork_stress_thread_arg arg;
+        pthread_t th;
+        int ready_pipe[2] = { -1, -1 };
+        int release_pipe[2] = { -1, -1 };
+        int rc;
+        int thread_started = 0;
+
+        if (dh == NULL) {
+            TEST_FAIL(name, "round %d: weft_dlopen(%s) failed: %s", round,
+                      g_dummy_so, weft_dlerror(g_env.ctx));
+            return CASE_FAIL;
+        }
+        marker = weft_dlsym(g_env.ctx, dh, "dummy_atfork_marker");
+        if (marker == NULL) {
+            TEST_FAIL(name, "round %d: weft_dlsym marker failed: %s", round,
+                      weft_dlerror(g_env.ctx));
+            weft_dlclose(g_env.ctx, dh);
+            return CASE_FAIL;
+        }
+        marker_addr = (uint64_t)(uintptr_t)marker;
+        rc = g_env.atfork_register_burst(marker_addr, 300);
+        if (rc != 0) {
+            TEST_FAIL(name, "round %d: register_burst failed rc=%d", round,
+                      rc);
+            weft_dlclose(g_env.ctx, dh);
+            return CASE_FAIL;
+        }
+        rc = g_env.atfork_owner_marker_register(marker_addr);
+        if (rc != 0) {
+            TEST_FAIL(name, "round %d: owner marker register rc=%d", round,
+                      rc);
+            weft_dlclose(g_env.ctx, dh);
+            return CASE_FAIL;
+        }
+        if (pipe(ready_pipe) != 0 || pipe(release_pipe) != 0) {
+            TEST_FAIL(name, "round %d: pipe failed: %s", round,
+                      strerror(errno));
+            if (ready_pipe[0] >= 0) {
+                close(ready_pipe[0]); close(ready_pipe[1]);
+            }
+            if (release_pipe[0] >= 0) {
+                close(release_pipe[0]); close(release_pipe[1]);
+            }
+            weft_dlclose(g_env.ctx, dh);
+            return CASE_FAIL;
+        }
+        memset(&arg, 0, sizeof(arg));
+        arg.reg_threads = 4;
+        arg.reg_iters = 100000;
+        arg.fork_threads = 1;
+        arg.fork_iters = 200;
+        arg.ready_fd = ready_pipe[1];
+        arg.release_fd = release_pipe[0];
+        arg.rc = -99;
+        if (pthread_create(&th, NULL, atfork_stress_thread, &arg) != 0) {
+            TEST_FAIL(name, "round %d: stress pthread_create failed", round);
+            close(ready_pipe[0]); close(ready_pipe[1]);
+            close(release_pipe[0]); close(release_pipe[1]);
+            weft_dlclose(g_env.ctx, dh);
+            return CASE_FAIL;
+        }
+        thread_started = 1;
+        if (read_one_byte(ready_pipe[0]) != 0) {
+            TEST_FAIL(name, "round %d: guest stress did not signal ready",
+                      round);
+        }
+        /* Workers are running (they stop only on release after dlclose). */
+        rc = weft_dlclose(g_env.ctx, dh);
+        if (write_one_byte(release_pipe[1], 'X') != 0) {
+            TEST_FAIL(name, "round %d: cannot release guest stress", round);
+            rc = rc == WEFT_OK ? WEFT_ERR_INVALID : rc;
+        }
+        if (thread_started)
+            pthread_join(th, NULL);
+        close(ready_pipe[0]); close(ready_pipe[1]);
+        close(release_pipe[0]); close(release_pipe[1]);
+        if (rc != WEFT_OK) {
+            TEST_FAIL(name, "round %d: concurrent weft_dlclose failed rc=%d",
+                      round, rc);
+            return CASE_FAIL;
+        }
+        if (arg.rc != 0) {
+            TEST_FAIL(name,
+                      "round %d: concurrent atfork stress returned %d", round,
+                      arg.rc);
+            return CASE_FAIL;
+        }
+        rc = g_env.atfork_owner_marker_reset();
+        if (rc != 0) {
+            TEST_FAIL(name, "round %d: owner marker reset rc=%d", round, rc);
+            return CASE_FAIL;
+        }
+        rc = g_env.atfork_owner_marker_verify_removed();
+        if (rc != 0) {
+            TEST_FAIL(name,
+                      "round %d: dummy owner callbacks still ran after "
+                      "weft_dlclose rc=%d", round, rc);
+            return CASE_FAIL;
+        }
+    }
+    {
+        int rc = g_env.atfork_pthread();
+        if (rc != 0) {
+            TEST_FAIL(name,
+                      "atfork ordering after concurrent stress returned %d "
+                      "(expected prepare=BA parent=AB child=AB)", rc);
+            return CASE_FAIL;
+        }
     }
     return CASE_PASS;
 }
@@ -487,6 +666,8 @@ static const fork_case k_cases[] = {
     { "fork.guest_fork_exit45", case_guest_fork_exit45 },
     { "fork.atfork_pthread", case_guest_atfork_pthread },
     { "fork.atfork_register", case_guest_atfork_register },
+    { "fork.atfork_concurrent_register_unload_fork",
+      case_atfork_concurrent_register_unload_fork },
     { "fork.atfork_single_registration", case_atfork_single_registration },
     { "fork.host_fork_child_unload", case_host_fork_child_unload },
     { "fork.guest_exit45_parent_alive", case_guest_exit45_parent_alive },
@@ -640,6 +821,14 @@ static int load_guest(const char *guest_so)
     RESOLVE(exit45_direct, "guest_exit45_direct", "iFv");
     RESOLVE(atfork_pthread, "guest_atfork_pthread", "iFv");
     RESOLVE(atfork_register, "guest_atfork_register", "iFv");
+    RESOLVE(atfork_register_burst, "guest_atfork_register_burst", "iFLi");
+    RESOLVE(atfork_concurrent, "guest_atfork_concurrent", "iFiiiiii");
+    RESOLVE(atfork_owner_marker_register, "guest_atfork_owner_marker_register",
+            "iFL");
+    RESOLVE(atfork_owner_marker_reset, "guest_atfork_owner_marker_reset",
+            "iFv");
+    RESOLVE(atfork_owner_marker_verify_removed,
+            "guest_atfork_owner_marker_verify_removed", "iFv");
     RESOLVE(vfork_child_call, "guest_vfork_child_call", "iFv");
     RESOLVE(clone_child_call, "guest_clone_child_call", "iFv");
     return 0;
@@ -658,8 +847,11 @@ int main(int argc, char **argv)
             no_fork = 1;
         } else if (strcmp(argv[a], "--guest") == 0 && a + 1 < argc) {
             guest_so = argv[++a];
+        } else if (strcmp(argv[a], "--dummy") == 0 && a + 1 < argc) {
+            g_dummy_so = argv[++a];
         } else {
-            fprintf(stderr, "usage: %s --guest <guest.so> [--no-fork]\n",
+            fprintf(stderr, "usage: %s --guest <guest.so> "
+                    "[--dummy <dummy.so>] [--no-fork]\n",
                     argv[0]);
             return 2;
         }

@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/wait.h>
@@ -23,6 +24,7 @@
 #include "abi/weft_abi.h"
 #include "loader/dl_api.h"
 #include "runtime/weft_runtime.h"
+#include "../../fixtures/mock_engine/mock_engine_test_helpers.h"
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -132,12 +134,6 @@ void ffi_closure_free(void *ptr)
         g_real_ffi_closure_free(ptr);
 }
 
-extern void weft_api_signature_test_stats(unsigned long long *builds,
-                                          unsigned long long *losers,
-                                          unsigned long long *published,
-                                          unsigned long long *invalidated,
-                                          size_t *entries);
-
 static uint32_t f32_bits(float f)
 {
     uint32_t u;
@@ -159,83 +155,6 @@ static uint64_t read_le64(const unsigned char *p)
     for (i = 7; i >= 0; i--)
         v = (v << 8) | p[i];
     return v;
-}
-
-/* Full 13-symbol strong mock engine so the unified bridge can resolve a
- * complete table and tests can use a real live singleton ctx. */
-static int g_method_mock_token;
-static int g_method_mock_handle;
-static int g_method_mock_symbol;
-
-int weft_engine_init(const weft_engine_config *cfg, weft_engine **out)
-{
-    (void)cfg;
-    if (out == NULL)
-        return WEFT_ERR_INVALID;
-    *out = (weft_engine *)(void *)&g_method_mock_token;
-    return WEFT_OK;
-}
-void weft_engine_cleanup(weft_engine *e) { (void)e; }
-void *weft_engine_dlopen(weft_engine *e, const char *path, int mode)
-{
-    (void)e; (void)path; (void)mode;
-    return (void *)&g_method_mock_handle;
-}
-void *weft_engine_dlsym(weft_engine *e, void *handle, const char *name)
-{
-    (void)e; (void)handle; (void)name;
-    return (void *)&g_method_mock_symbol;
-}
-int weft_engine_dlclose(weft_engine *e, void *handle)
-{
-    (void)e; (void)handle;
-    return WEFT_OK;
-}
-int weft_engine_dlinfo(weft_engine *e, void *handle, int req, void *arg)
-{
-    (void)e; (void)handle; (void)req; (void)arg;
-    return WEFT_OK;
-}
-const char *weft_engine_dlerror(weft_engine *e)
-{
-    (void)e;
-    return "mock method_stub engine error";
-}
-int weft_engine_call(weft_engine *e, void *entry, weft_guest_regs *regs)
-{
-    (void)e; (void)entry;
-    if (regs) regs->rax = 0;
-    return WEFT_OK;
-}
-void *weft_engine_make_callback_bridge(weft_engine *e, const void *host_entry,
-                                       const char *signature, uint32_t token)
-{
-    (void)e; (void)host_entry; (void)signature; (void)token;
-    return (void *)&g_method_mock_token;
-}
-int weft_engine_set_symbol_resolver(weft_engine *e, void *fn, void *user)
-{
-    (void)e; (void)fn; (void)user;
-    return WEFT_OK;
-}
-int weft_engine_handle_signal(weft_engine *e, int sig, siginfo_t *info,
-                              ucontext_t *uc)
-{
-    (void)e; (void)sig; (void)info; (void)uc;
-    return WEFT_SIGNAL_UNHANDLED;
-}
-int weft_engine_set_callback_dispatcher(
-    weft_engine *e, weft_engine_callback_dispatch_fn fn, void *user)
-{
-    (void)e; (void)fn; (void)user;
-    return WEFT_OK;
-}
-int weft_engine_invalidate_callback_bridge(weft_engine *e,
-                                           const void *host_entry,
-                                           const char *signature)
-{
-    (void)e; (void)host_entry; (void)signature;
-    return WEFT_OK;
 }
 
 /* Task 2.4 D1: signature API only accepts a live singleton context. */
@@ -1031,24 +950,22 @@ static void test_dlsym_cache_errors(void)
     }
     weft_dlapi_error_clear(ctx);
 
-    /* Replacing ops on the singleton context invalidates old stubs and
-     * installs a fresh cache for the new ops table. */
+    /* Replacing ops on the singleton context releases old stubs and installs
+     * a fresh cache for the new ops table; old pointers are invalid UB and
+     * are not called. */
     m.handler = h_add2;
     {
         void *s1 = weft_method_stub(ctx, "iFii", e_add3);
         void *s2;
-        int (*f1)(int, int);
         int (*f2)(int, int);
         CHECK(s1 != NULL);
         mock_init(&m2);
         m2.handler = h_add2;
         CHECK(set_mock_ops(ctx, &m2) == WEFT_OK);
         s2 = weft_method_stub(ctx, "iFii", e_add3);
-        f1 = (int (*)(int, int))s1;
         f2 = (int (*)(int, int))s2;
-        CHECK(s2 != NULL && s1 != s2);
+        CHECK(s2 != NULL);
         CHECK(f2(10, 20) == 30);
-        CHECK(f1(10, 20) == 0);
     }
 
     weft_api_signature_ctx_destroy(ctx);
@@ -1181,6 +1098,10 @@ static void test_lifecycle_invalidation(void)
     mock_init(&m);
     m.handler = h_add2;
     CHECK(set_mock_ops(ctx, &m) == WEFT_OK);
+    atomic_store_explicit(&g_closure_alloc_calls, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_closure_free_calls, 0, memory_order_relaxed);
+    g_closure_track = 1;
+
     stub1 = weft_method_stub(ctx, "iFii", entry);
     CHECK(stub1 != NULL);
     fn = (int (*)(int, int))stub1;
@@ -1196,47 +1117,50 @@ static void test_lifecycle_invalidation(void)
         CHECK(dfn(1.5, 2.25) == 3.75);
     }
     CHECK(m.calls == 2);
+    CHECK(atomic_load_explicit(&g_closure_alloc_calls,
+                               memory_order_relaxed) == 2);
+    CHECK(atomic_load_explicit(&g_closure_free_calls,
+                               memory_order_relaxed) == 0);
 
-    /* Destroy context: old stubs must safe-fail without touching engine. */
+    /* Destroy context: frees both per-stub closures. Old pointers are invalid
+     * UB after teardown and are not called. */
     weft_api_signature_ctx_destroy(ctx);
-    CHECK(fn(3, 4) == 0);
-    {
-        double (*dfn)(double, double) =
-            (double (*)(double, double))stub2;
-        CHECK(dfn(1.5, 2.25) == 0.0);
-    }
-    CHECK(m.calls == 2);
-    /* Repeating old dead stub is still safe. */
-    CHECK(fn(100, 200) == 0);
+    CHECK(atomic_load_explicit(&g_closure_free_calls,
+                               memory_order_relaxed) == 2);
     CHECK(m.calls == 2);
 
-    /* Reload (re-configure same ctx key): new stub works, old remains dead. */
+    /* Reload (re-configure same ctx key): new stub works. */
     m.handler = h_add2;
     CHECK(set_mock_ops(ctx, &m) == WEFT_OK);
     stub3 = weft_method_stub(ctx, "iFii", entry);
     CHECK(stub3 != NULL);
-    CHECK(stub3 != stub1);
     fn = (int (*)(int, int))stub3;
     CHECK(fn(20, 22) == 42);
     CHECK(m.calls == 3);
-    {
-        int (*old_fn)(int, int) = (int (*)(int, int))stub1;
-        CHECK(old_fn(3, 4) == 0);
-    }
-    CHECK(m.calls == 3);
+    CHECK(atomic_load_explicit(&g_closure_alloc_calls,
+                               memory_order_relaxed) == 3);
 
-    /* Clearing ops invalidates active stubs; setting ops again recovers. */
+    /* Clearing ops frees active stubs; creating a stub is rejected until ops
+     * are installed again. */
     CHECK(weft_api_signature_clear_ops(ctx) == WEFT_OK);
-    CHECK(fn(3, 4) == 0);
-    CHECK(m.calls == 3);
+    CHECK(atomic_load_explicit(&g_closure_free_calls,
+                               memory_order_relaxed) == 3);
+    weft_dlapi_error_clear(ctx);
+    CHECK(weft_method_stub(ctx, "iFii", entry) == NULL);
+    CHECK(weft_dlapi_error_peek(ctx) != NULL);
     CHECK(set_mock_ops(ctx, &m) == WEFT_OK);
     stub1 = weft_method_stub(ctx, "iFii", entry);
     CHECK(stub1 != NULL);
     fn = (int (*)(int, int))stub1;
     CHECK(fn(5, 6) == 11);
     CHECK(m.calls == 4);
+    CHECK(atomic_load_explicit(&g_closure_alloc_calls,
+                               memory_order_relaxed) == 4);
 
     weft_api_signature_ctx_destroy(ctx);
+    CHECK(atomic_load_explicit(&g_closure_free_calls,
+                               memory_order_relaxed) == 4);
+    g_closure_track = 0;
     weft_dlapi_error_clear(ctx);
     pthread_mutex_destroy(&m.lock);
 }
@@ -1526,17 +1450,16 @@ static void test_retired_stubs_bounded_reclaim(void)
     weft_api_signature_ctx_destroy(ctx);
 }
 
-/* Permanent safe-fail regression: old stub pointers must stay safe-fail even
- * after far more than the historical 32-record quarantine generations, and
- * while concurrently retiring/reaping new stubs. */
-static void test_stub_permanent_safety_and_retire_race(void)
+/* Normal per-stub closure ownership: each invalidate/recreate generation
+ * frees the old closure and allocates a fresh one, and the final teardown
+ * leaves no closures leaked. Old pointers are invalid UB; allocators may
+ * reuse their closure storage for new stubs. */
+static void test_stub_closure_reclaim_and_reload(void)
 {
     weft_ctx *ctx = new_ctx();
     mock_engine m;
-    void *old_stub;
-    int (*old_fn)(int, int);
+    void *stub;
     int i;
-    int calls_before;
 
     CHECK(ctx != NULL);
     if (ctx == NULL)
@@ -1544,120 +1467,52 @@ static void test_stub_permanent_safety_and_retire_race(void)
     mock_init(&m);
     m.handler = h_add2;
     CHECK(set_mock_ops(ctx, &m) == WEFT_OK);
-    old_stub = weft_method_stub(ctx, "iFii", (const void *)0x9001);
-    CHECK(old_stub != NULL);
-    if (old_stub == NULL)
-        return;
-    old_fn = (int (*)(int, int))old_stub;
-    CHECK(old_fn(3, 4) == 7);
+    atomic_store_explicit(&g_closure_alloc_calls, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_closure_free_calls, 0, memory_order_relaxed);
+    g_closure_track = 1;
 
-    /* Invalidate/recreate >64 generations; every call to the very first stub
-     * pointer must permanently return 0 and never enter the engine hook. */
+    stub = weft_method_stub(ctx, "iFii", (const void *)0x9001);
+    CHECK(stub != NULL);
+    if (stub != NULL) {
+        int (*fn)(int, int) = (int (*)(int, int))stub;
+        CHECK(fn(3, 4) == 7);
+    }
+
     for (i = 0; i < 96; i++) {
         void *fresh;
+        int (*fn)(int, int);
         CHECK(set_mock_ops(ctx, &m) == WEFT_OK);
         fresh = weft_method_stub(ctx, "iFii",
                                  (const void *)(uintptr_t)(0x9100 + i));
         CHECK(fresh != NULL);
-        calls_before = m.calls;
-        CHECK(old_fn(3, 4) == 0);
-        CHECK(m.calls == calls_before);
-    }
-    calls_before = m.calls;
-    CHECK(old_fn(100, 200) == 0);
-    CHECK(m.calls == calls_before);
-    weft_api_signature_ctx_destroy(ctx);
-}
-
-typedef struct old_stub_caller_arg {
-    _Atomic(void *) *current;
-    atomic_int *stop;
-    atomic_int errors;
-} old_stub_caller_arg;
-
-static void *old_stub_caller(void *opaque)
-{
-    old_stub_caller_arg *a = (old_stub_caller_arg *)opaque;
-
-    while (!atomic_load_explicit(a->stop, memory_order_acquire)) {
-        void *s = atomic_load_explicit(a->current, memory_order_acquire);
-        if (s != NULL) {
-            int (*fn)(int, int) = (int (*)(int, int))s;
-            volatile int r = fn(5, 6);
-            /* 0 = tombstoned safe-fail, 11 = legitimate active call */
-            if (r != 0 && r != 11)
-                atomic_fetch_add(&a->errors, 1);
-        }
-    }
-    return NULL;
-}
-
-static void test_stub_concurrent_call_retire(void)
-{
-    weft_ctx *ctx = new_ctx();
-    mock_engine m;
-    pthread_t th[4];
-    old_stub_caller_arg args[4];
-    _Atomic(void *) current;
-    void *old[128];
-    atomic_int stop;
-    int i;
-    const int generations = 128;
-
-    CHECK(ctx != NULL);
-    if (ctx == NULL)
-        return;
-    mock_init(&m);
-    m.handler = h_add2;
-    CHECK(set_mock_ops(ctx, &m) == WEFT_OK);
-    atomic_init(&stop, 0);
-    atomic_init(&current, NULL);
-    for (i = 0; i < generations; i++)
-        old[i] = NULL;
-
-    /* Publish one active stub, then create/retire 128 generations while worker
-     * threads continuously call whichever stub is currently published. */
-    old[0] = weft_method_stub(ctx, "iFii", (const void *)0x9800);
-    CHECK(old[0] != NULL);
-    if (old[0] == NULL) {
-        weft_api_signature_ctx_destroy(ctx);
-        return;
-    }
-    atomic_store(&current, old[0]);
-    for (i = 0; i < 4; i++) {
-        args[i].current = &current;
-        args[i].stop = &stop;
-        atomic_init(&args[i].errors, 0);
-        CHECK(pthread_create(&th[i], NULL, old_stub_caller, &args[i]) == 0);
-    }
-    for (i = 1; i < generations; i++) {
-        void *fresh;
-        /* Retires the previously published stub while callers may be inside
-         * or entering it, then publishes the next generation. */
-        CHECK(set_mock_ops(ctx, &m) == WEFT_OK);
-        fresh = weft_method_stub(ctx, "iFii",
-                                 (const void *)(uintptr_t)(0x9900 + i));
-        CHECK(fresh != NULL);
-        old[i] = fresh;
-        atomic_store(&current, fresh);
-        sched_yield();
-    }
-    /* Final retire while callers race against it. */
-    CHECK(set_mock_ops(ctx, &m) == WEFT_OK);
-    atomic_store_explicit(&stop, 1, memory_order_release);
-    for (i = 0; i < 4; i++) {
-        pthread_join(th[i], NULL);
-        CHECK(atomic_load(&args[i].errors) == 0);
-    }
-    /* Every historical stub pointer must now permanently safe-fail without
-     * entering the engine hook. */
-    {
-        int calls_before = m.calls;
-        for (i = 0; i < generations; i++)
-            CHECK(((int (*)(int, int))old[i])(5, 6) == 0);
-        CHECK(m.calls == calls_before);
+        if (fresh == NULL)
+            break;
+        fn = (int (*)(int, int))fresh;
+        CHECK(fn(10, 20) == 30);
+        stub = fresh;
     }
     weft_api_signature_ctx_destroy(ctx);
+    CHECK(atomic_load_explicit(&g_closure_alloc_calls,
+                               memory_order_relaxed) == 97);
+    CHECK(atomic_load_explicit(&g_closure_free_calls,
+                               memory_order_relaxed) == 97);
+
+    /* Reload after full teardown yields a fresh working closure. */
+    CHECK(set_mock_ops(ctx, &m) == WEFT_OK);
+    stub = weft_method_stub(ctx, "iFii", (const void *)0x9001);
+    CHECK(stub != NULL);
+    if (stub != NULL) {
+        int (*fn)(int, int) = (int (*)(int, int))stub;
+        CHECK(fn(7, 8) == 15);
+    }
+    weft_api_signature_ctx_destroy(ctx);
+    CHECK(atomic_load_explicit(&g_closure_alloc_calls,
+                               memory_order_relaxed) == 98);
+    CHECK(atomic_load_explicit(&g_closure_free_calls,
+                               memory_order_relaxed) == 98);
+    g_closure_track = 0;
+    weft_dlapi_error_clear(ctx);
+    pthread_mutex_destroy(&m.lock);
 }
 
 /* Task 4.7 red contract: D-returning stubs must pass the original guest entry
@@ -1761,9 +1616,6 @@ static void test_sig_closure_race_and_invalidation(void)
     pthread_barrier_t start_bar;
     pthread_t th[2];
     closure_race_arg race[2];
-    unsigned long long builds0, losers0, published0, invalidated0;
-    unsigned long long builds1, losers1, published1, invalidated1;
-    size_t entries0, entries1;
     void *entry_a = (void *)0xa411;
     void *entry_b = (void *)0xa412;
     void *entry_c = (void *)0xa413;
@@ -1775,10 +1627,8 @@ static void test_sig_closure_race_and_invalidation(void)
     m.handler = h_add2;
     CHECK(set_mock_ops(ctx, &m) == WEFT_OK);
 
-    /* Two concurrent first-time creations for one signature build two
+    /* Two concurrent first-time creations for one key build two per-stub
      * closures; one publishes and the loser closure is destroyed. */
-    weft_api_signature_test_stats(&builds0, &losers0, &published0,
-                                  &invalidated0, &entries0);
     pthread_barrier_init(&start_bar, NULL, 2);
     pthread_barrier_init(&g_closure_barrier, NULL, 2);
     atomic_store_explicit(&g_closure_barrier_on, 1, memory_order_release);
@@ -1801,22 +1651,18 @@ static void test_sig_closure_race_and_invalidation(void)
     pthread_barrier_destroy(&g_closure_barrier);
     pthread_barrier_destroy(&start_bar);
     CHECK(race[0].stub != NULL && race[0].stub == race[1].stub);
-    weft_api_signature_test_stats(&builds1, &losers1, &published1,
-                                  &invalidated1, &entries1);
-    CHECK(builds1 == builds0 + 2);
-    CHECK(published1 == published0 + 1);
-    CHECK(losers1 == losers0 + 1);
-    CHECK(invalidated1 == invalidated0);
-    CHECK(entries1 == entries0 + 1);
     CHECK(atomic_load_explicit(&g_closure_alloc_calls,
                                memory_order_relaxed) == 2);
     CHECK(atomic_load_explicit(&g_closure_free_calls,
                                memory_order_relaxed) == 1);
 
+    /* Release cached stubs from the first case with tracking off so later
+     * closure free counts reflect only the publication-race closure. */
+    CHECK(weft_api_signature_clear_ops(ctx) == WEFT_OK);
+    CHECK(set_mock_ops(ctx, &m) == WEFT_OK);
+
     /* set_ops() during closure creation invalidates publication: the built
      * closure is destroyed and method_stub fails cleanly. */
-    weft_api_signature_test_stats(&builds0, &losers0, &published0,
-                                  &invalidated0, &entries0);
     pthread_mutex_lock(&g_closure_gate_mu);
     g_closure_gate_block_on = 1;
     g_closure_gate_entered = 0;
@@ -1849,12 +1695,6 @@ static void test_sig_closure_race_and_invalidation(void)
     pthread_join(th[0], NULL);
     g_closure_track = 0;
     CHECK(race[0].stub == NULL);
-    weft_api_signature_test_stats(&builds1, &losers1, &published1,
-                                  &invalidated1, &entries1);
-    CHECK(builds1 == builds0 + 1);
-    CHECK(invalidated1 == invalidated0 + 1);
-    CHECK(published1 == published0);
-    CHECK(entries1 == entries0);
     CHECK(atomic_load_explicit(&g_closure_alloc_calls,
                                memory_order_relaxed) == 1);
     CHECK(atomic_load_explicit(&g_closure_free_calls,
@@ -1862,8 +1702,6 @@ static void test_sig_closure_race_and_invalidation(void)
 
     /* clear_ops() during closure creation must also abort publication and
      * release the unpublished closure; reinstalling ops creates it cleanly. */
-    weft_api_signature_test_stats(&builds0, &losers0, &published0,
-                                  &invalidated0, &entries0);
     pthread_mutex_lock(&g_closure_gate_mu);
     g_closure_gate_block_on = 1;
     g_closure_gate_entered = 0;
@@ -1889,12 +1727,6 @@ static void test_sig_closure_race_and_invalidation(void)
     pthread_join(th[0], NULL);
     g_closure_track = 0;
     CHECK(race[0].stub == NULL);
-    weft_api_signature_test_stats(&builds1, &losers1, &published1,
-                                  &invalidated1, &entries1);
-    CHECK(builds1 == builds0 + 1);
-    CHECK(invalidated1 == invalidated0 + 1);
-    CHECK(published1 == published0);
-    CHECK(entries1 == entries0);
     CHECK(atomic_load_explicit(&g_closure_alloc_calls,
                                memory_order_relaxed) == 1);
     CHECK(atomic_load_explicit(&g_closure_free_calls,
@@ -1903,12 +1735,67 @@ static void test_sig_closure_race_and_invalidation(void)
     CHECK(set_mock_ops(ctx, &m) == WEFT_OK);
     race[0].stub = weft_method_stub(ctx, "iFiiiiii", entry_c);
     CHECK(race[0].stub != NULL);
-    weft_api_signature_test_stats(&builds1, &losers1, &published1,
-                                  &invalidated1, &entries1);
-    CHECK(published1 == published0 + 1);
-    CHECK(entries1 == entries0 + 1);
 
     weft_api_signature_ctx_destroy(ctx);
+    weft_dlapi_error_clear(ctx);
+    pthread_mutex_destroy(&m.lock);
+}
+
+/* No permanent shared-closure/slot ceiling: signatures beyond the historical
+ * 1024 shared-closure limit each get their own working closure and are all
+ * released on context teardown. */
+static void test_no_shared_closure_limit(void)
+{
+    enum { STUB_COUNT = 1030 };
+    static const char kinds[5] = { 'i', 'l', 'f', 'd', 'p' };
+    weft_ctx *ctx = new_ctx();
+    mock_engine m;
+    void **stubs;
+    int i;
+    int created = 0;
+
+    CHECK(ctx != NULL);
+    if (ctx == NULL)
+        return;
+    mock_init(&m);
+    m.handler = h_add2;
+    CHECK(set_mock_ops(ctx, &m) == WEFT_OK);
+    stubs = (void **)calloc(STUB_COUNT, sizeof(*stubs));
+    CHECK(stubs != NULL);
+    if (stubs == NULL) {
+        weft_api_signature_ctx_destroy(ctx);
+        pthread_mutex_destroy(&m.lock);
+        return;
+    }
+    atomic_store_explicit(&g_closure_alloc_calls, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_closure_free_calls, 0, memory_order_relaxed);
+    g_closure_track = 1;
+    for (i = 0; i < STUB_COUNT; i++) {
+        char sig[8];
+        unsigned x = (unsigned)i;
+        int j;
+        sig[0] = 'i';
+        sig[1] = 'F';
+        for (j = 0; j < 5; j++) {
+            sig[2 + j] = kinds[x % 5u];
+            x /= 5u;
+        }
+        sig[7] = '\0';
+        stubs[i] = weft_method_stub(ctx, sig, (const void *)0x1234);
+        if (stubs[i] == NULL)
+            break;
+        created++;
+    }
+    CHECK(created == STUB_COUNT);
+    CHECK(atomic_load_explicit(&g_closure_alloc_calls,
+                               memory_order_relaxed) == STUB_COUNT);
+    CHECK(atomic_load_explicit(&g_closure_free_calls,
+                               memory_order_relaxed) == 0);
+    weft_api_signature_ctx_destroy(ctx);
+    CHECK(atomic_load_explicit(&g_closure_free_calls,
+                               memory_order_relaxed) == STUB_COUNT);
+    g_closure_track = 0;
+    free(stubs);
     weft_dlapi_error_clear(ctx);
     pthread_mutex_destroy(&m.lock);
 }
@@ -1924,7 +1811,7 @@ static void test_real_engine_optional(void)
     }
 }
 
-int main(void)
+static int run_method_stub_tests(void)
 {
     test_method_stub_calls();
     test_dlsym_cache_errors();
@@ -1932,15 +1819,73 @@ int main(void)
     test_lifecycle_invalidation();
     test_ops_user_pin_during_dlsym_hook();
     test_retired_stubs_bounded_reclaim();
-    test_stub_permanent_safety_and_retire_race();
-    test_stub_concurrent_call_retire();
+    test_stub_closure_reclaim_and_reload();
     test_x87_return_no_heap_thunk();
     test_engine_stack_no_64k_heap_alloc();
     test_sig_closure_race_and_invalidation();
+    test_no_shared_closure_limit();
     test_real_engine_optional();
     test_d1_fake_and_unloaded_ctx_rejected();
 
     printf("method_stub tests: %d passed, %d failed, %d skipped\n",
            g_pass, g_fail, g_skip);
     return g_fail == 0 ? 0 : 1;
+}
+
+int main(void)
+{
+    char tmpdir[512];
+    char engine_src[1200];
+    char engine_so[1200];
+    char bin_path[1200];
+    const char *root;
+    pid_t pid;
+    int status;
+
+    if (getenv("WEFT_METHOD_STUB_CHILD") != NULL)
+        return run_method_stub_tests();
+
+    root = mock_repo_root();
+    if (!mock_make_tmpdir("weft_method_stub", tmpdir, sizeof(tmpdir))) {
+        fprintf(stderr, "method_stub setup: cannot create temp dir\n");
+        return 1;
+    }
+    snprintf(engine_src, sizeof(engine_src),
+             "%s/tests/fixtures/mock_engine/mock_engine.c", root);
+    snprintf(engine_so, sizeof(engine_so), "%s/libweft-engine.so", tmpdir);
+    snprintf(bin_path, sizeof(bin_path), "%s/method_stub_child", tmpdir);
+    if (mock_compile_shared(engine_src, engine_so, "") != 0 ||
+        mock_copy_file("/proc/self/exe", bin_path) != 0 ||
+        chmod(bin_path, 0755) != 0) {
+        fprintf(stderr, "method_stub setup: mock engine/self copy failed\n");
+        mock_remove_tree(tmpdir);
+        return 1;
+    }
+    fflush(NULL);
+    pid = fork();
+    if (pid == 0) {
+        setenv("WEFT_METHOD_STUB_CHILD", "1", 1);
+        execl(bin_path, bin_path, (char *)NULL);
+        _exit(127);
+    }
+    if (pid < 0) {
+        mock_remove_tree(tmpdir);
+        return 1;
+    }
+    status = mock_wait_child(pid, 120000);
+    mock_remove_tree(tmpdir);
+    if (status == -2) {
+        fprintf(stderr, "method_stub child timed out\n");
+        return 1;
+    }
+    if (status < 0) {
+        fprintf(stderr, "method_stub child wait failed\n");
+        return 1;
+    }
+    if (WIFEXITED(status))
+        return WEXITSTATUS(status);
+    if (WIFSIGNALED(status))
+        fprintf(stderr, "method_stub child died by signal %d\n",
+                WTERMSIG(status));
+    return 1;
 }

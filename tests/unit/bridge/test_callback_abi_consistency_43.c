@@ -359,6 +359,217 @@ static void test_struct_return_regression(void)
 }
 
 /* ====================================================================== */
+/* 1b. Closure path vs direct host-call path ABI consistency              */
+/* ====================================================================== */
+
+typedef struct abi43_s8 {
+    int32_t a;
+    int32_t b;
+} abi43_s8;
+
+static int abi43_host_add(int a, int b) { return a + b; }
+
+static double abi43_host_add_d(double a, double b) { return a + b; }
+
+static abi43_s8 abi43_host_s8(abi43_s8 in)
+{
+    abi43_s8 out;
+    out.a = in.a + 1;
+    out.b = in.b * 2;
+    return out;
+}
+
+static int abi43_cb_add(void *ud, const weft_abi_value *args, size_t nargs,
+                        weft_abi_value *ret, char *errbuf, size_t errlen)
+{
+    (void)ud;
+    (void)errbuf;
+    (void)errlen;
+    if (nargs != 2)
+        return WEFT_ERR_INVALID;
+    ret->kind = WEFT_ABI_VALUE_INT;
+    ret->u64 = (uint64_t)(int64_t)((int32_t)args[0].u64 +
+                                   (int32_t)args[1].u64);
+    return WEFT_OK;
+}
+
+static int abi43_cb_add_d(void *ud, const weft_abi_value *args, size_t nargs,
+                          weft_abi_value *ret, char *errbuf, size_t errlen)
+{
+    double a, b, r;
+    (void)ud;
+    (void)errbuf;
+    (void)errlen;
+    if (nargs != 2)
+        return WEFT_ERR_INVALID;
+    memcpy(&a, &args[0].u64, sizeof(a));
+    memcpy(&b, &args[1].u64, sizeof(b));
+    r = a + b;
+    ret->kind = WEFT_ABI_VALUE_F64;
+    memcpy(&ret->u64, &r, sizeof(ret->u64));
+    return WEFT_OK;
+}
+
+static int abi43_cb_s8(void *ud, const weft_abi_value *args, size_t nargs,
+                       weft_abi_value *ret, char *errbuf, size_t errlen)
+{
+    abi43_s8 in;
+    abi43_s8 *out = (abi43_s8 *)ud;
+    const unsigned char *src;
+    (void)errbuf;
+    (void)errlen;
+    if (nargs != 1 || out == NULL)
+        return WEFT_ERR_INVALID;
+    src = (args[0].ptr != NULL) ? (const unsigned char *)args[0].ptr
+                                : args[0].bytes;
+    memcpy(&in, src, sizeof(in));
+    out->a = in.a + 1;
+    out->b = in.b * 2;
+    ret->kind = WEFT_ABI_VALUE_MEMORY;
+    ret->ptr = out;
+    ret->size = sizeof(*out);
+    return WEFT_OK;
+}
+
+static weft_abi_value abi43_val_f64(double d)
+{
+    weft_abi_value v;
+    memset(&v, 0, sizeof(v));
+    v.kind = WEFT_ABI_VALUE_F64;
+    memcpy(&v.u64, &d, sizeof(d));
+    return v;
+}
+
+static double abi43_get_f64(const weft_abi_value *v)
+{
+    double d = 0.0;
+    memcpy(&d, &v->u64, sizeof(d));
+    return d;
+}
+
+static weft_abi_value abi43_val_mem(const void *p, size_t n)
+{
+    weft_abi_value v;
+    memset(&v, 0, sizeof(v));
+    v.kind = WEFT_ABI_VALUE_MEMORY;
+    v.ptr = p;
+    v.size = n;
+    return v;
+}
+
+static void test_closure_vs_call_cross_path(void)
+{
+#if !defined(FFI_CLOSURES) || !FFI_CLOSURES
+    return;
+#else
+    weft_sig_parsed *p = NULL;
+    weft_stub_closure *cl = NULL;
+    weft_abi_value args[2];
+    weft_abi_value ret;
+    char err[256];
+
+    /* Scalar int: direct CIF call and per-signature libffi closure agree. */
+    if (parse_ok("iFii", &p) == WEFT_OK) {
+        args[0] = val_int(10);
+        args[1] = val_int((uint64_t)(int64_t)-3);
+        memset(&ret, 0, sizeof(ret));
+        err[0] = '\0';
+        CHECK_RC(weft_stub_call((void *)&abi43_host_add, p, args, &ret, err,
+                                sizeof(err)), WEFT_OK);
+        CHECK(ret.kind == WEFT_ABI_VALUE_INT && ret.u64 == 7);
+
+        cl = NULL;
+        CHECK_RC(weft_stub_closure_create(p, abi43_cb_add, NULL, &cl, err,
+                                          sizeof(err)), WEFT_OK);
+        if (cl != NULL) {
+            int (*fn)(int, int) =
+                (int (*)(int, int))weft_stub_closure_entry(cl);
+            CHECK(fn(10, -3) == 7);
+            memset(&ret, 0, sizeof(ret));
+            CHECK_RC(weft_stub_closure_call(cl, args, &ret, err,
+                                            sizeof(err)), WEFT_OK);
+            CHECK(ret.kind == WEFT_ABI_VALUE_INT && ret.u64 == 7);
+            weft_stub_closure_destroy(cl);
+        }
+        weft_sig_free(p);
+        p = NULL;
+    }
+
+    /* Double args/return. */
+    if (parse_ok("dFdd", &p) == WEFT_OK) {
+        args[0] = abi43_val_f64(1.5);
+        args[1] = abi43_val_f64(2.25);
+        memset(&ret, 0, sizeof(ret));
+        err[0] = '\0';
+        CHECK_RC(weft_stub_call((void *)&abi43_host_add_d, p, args, &ret,
+                                err, sizeof(err)), WEFT_OK);
+        CHECK(ret.kind == WEFT_ABI_VALUE_F64 &&
+              abi43_get_f64(&ret) == 3.75);
+
+        cl = NULL;
+        CHECK_RC(weft_stub_closure_create(p, abi43_cb_add_d, NULL, &cl, err,
+                                          sizeof(err)), WEFT_OK);
+        if (cl != NULL) {
+            double (*fn)(double, double) =
+                (double (*)(double, double))weft_stub_closure_entry(cl);
+            CHECK(fn(1.5, 2.25) == 3.75);
+            memset(&ret, 0, sizeof(ret));
+            CHECK_RC(weft_stub_closure_call(cl, args, &ret, err,
+                                            sizeof(err)), WEFT_OK);
+            CHECK(ret.kind == WEFT_ABI_VALUE_F64 &&
+                  abi43_get_f64(&ret) == 3.75);
+            weft_stub_closure_destroy(cl);
+        }
+        weft_sig_free(p);
+        p = NULL;
+    }
+
+    /* 8-byte struct arg/return. */
+    if (parse_ok("H{ii}FH{ii}", &p) == WEFT_OK) {
+        abi43_s8 in = { 2, 5 };
+        abi43_s8 out;
+        args[0] = abi43_val_mem(&in, sizeof(in));
+        memset(&ret, 0, sizeof(ret));
+        err[0] = '\0';
+        CHECK_RC(weft_stub_call((void *)&abi43_host_s8, p, args, &ret, err,
+                                sizeof(err)), WEFT_OK);
+        CHECK(ret.kind == WEFT_ABI_VALUE_MEMORY && ret.size == sizeof(out));
+        if (ret.size == sizeof(out)) {
+            memcpy(&out, ret.ptr != NULL ? ret.ptr : ret.bytes, sizeof(out));
+            CHECK(out.a == 3 && out.b == 10);
+        }
+
+        memset(&out, 0, sizeof(out));
+        cl = NULL;
+        CHECK_RC(weft_stub_closure_create(p, abi43_cb_s8, &out, &cl, err,
+                                          sizeof(err)), WEFT_OK);
+        if (cl != NULL) {
+            abi43_s8 (*fn)(abi43_s8) =
+                (abi43_s8 (*)(abi43_s8))weft_stub_closure_entry(cl);
+            abi43_s8 two = fn(in);
+            CHECK(two.a == 3 && two.b == 10);
+            out.a = 0;
+            out.b = 0;
+            memset(&ret, 0, sizeof(ret));
+            CHECK_RC(weft_stub_closure_call(cl, args, &ret, err,
+                                            sizeof(err)), WEFT_OK);
+            CHECK(ret.kind == WEFT_ABI_VALUE_MEMORY &&
+                  ret.size == sizeof(abi43_s8));
+            if (ret.size == sizeof(abi43_s8)) {
+                abi43_s8 via;
+                memcpy(&via, ret.ptr != NULL ? ret.ptr : ret.bytes,
+                       sizeof(via));
+                CHECK(via.a == 3 && via.b == 10);
+            }
+            weft_stub_closure_destroy(cl);
+        }
+        weft_sig_free(p);
+        p = NULL;
+    }
+#endif
+}
+
+/* ====================================================================== */
 /* 2. A-tail + custom mem_ops red tests                                   */
 /* ====================================================================== */
 
@@ -947,6 +1158,7 @@ int main(void)
     test_integer_normalization_matrix();
     test_ffi_return_normalization();
     test_struct_return_regression();
+    test_closure_vs_call_cross_path();
     test_a_tail_pointer_bypasses_mem_ops();
     test_a_tail_forged_overflow_rejected();
     test_small_mem_region_no_4096_window();

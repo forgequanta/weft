@@ -273,10 +273,10 @@ static int check_host_advice_region(const char *name, const char *region,
             TEST_FAIL(name,
                       "guest madvise(%s) on host %s unexpectedly succeeded",
                       advices[i].label, region);
-        } else if (rc != EPERM && rc != EINVAL) {
+        } else if (rc != EPERM) {
             TEST_FAIL(name,
                       "guest madvise(%s) on host %s returned %d "
-                      "(expected EPERM/EINVAL)",
+                      "(expected EPERM)",
                       advices[i].label, region, rc);
         }
         changed = writable ? check_pattern(target, len, seed) != 0
@@ -302,10 +302,10 @@ static int check_host_advice_region(const char *name, const char *region,
             TEST_FAIL(name,
                       "guest posix_madvise(%s) on host %s unexpectedly "
                       "succeeded", posix_advices[i].label, region);
-        } else if (rc != EPERM && rc != EINVAL) {
+        } else if (rc != EPERM) {
             TEST_FAIL(name,
                       "guest posix_madvise(%s) on host %s returned %d "
-                      "(expected EPERM/EINVAL)",
+                      "(expected EPERM)",
                       posix_advices[i].label, region, rc);
         }
         if (changed) {
@@ -1697,6 +1697,12 @@ static int case_madvise_guest_edges(void)
              "partial DONTNEED_LOCKED"},
             {"mem_madvise_shared_dontneed", "iFv", "shared DONTNEED"},
             {"mem_madvise_elf_reject", "iFv", "ELF DONTNEED reject"},
+            {"mem_madvise_subpage_ro_reject", "iFv",
+             "4K subpage read-only DONTNEED reject"},
+            {"mem_madvise_elf_nondontneed_reject", "iFv",
+             "ELF non-DONTNEED reject"},
+            {"mem_madvise_ro_nondontneed_reject", "iFv",
+             "read-only non-DONTNEED reject"},
         };
         size_t i;
         for (i = 0; i < sizeof(simple) / sizeof(simple[0]); i++) {
@@ -1710,6 +1716,18 @@ static int case_madvise_guest_edges(void)
             }
         }
         {
+            typedef int (*arg_fn)(int);
+            arg_fn fn = (arg_fn)lookup_sym(
+                &s, name, "mem_madvise_unaligned_nondontneed", "iFi");
+            if (fn != NULL) {
+                int rc = fn(sysconf(_SC_PAGESIZE) > 4096 ? 1 : 0);
+                if (rc != 0)
+                    TEST_FAIL(name,
+                              "unaligned non-DONTNEED reject failed rc=%d",
+                              rc);
+            }
+        }
+        {
             typedef int (*mixed_fn)(int);
             mixed_fn fn = (mixed_fn)lookup_sym(&s, name,
                                                "mem_madvise_mixed_file",
@@ -1718,6 +1736,17 @@ static int case_madvise_guest_edges(void)
                 int rc = fn(fd);
                 if (rc != 0)
                     TEST_FAIL(name, "mixed file DONTNEED failed rc=%d", rc);
+            }
+        }
+        {
+            typedef int (*file_fn)(int);
+            file_fn fn = (file_fn)lookup_sym(
+                &s, name, "mem_madvise_file_nondontneed_reject", "iFi");
+            if (fn != NULL) {
+                int rc = fn(fd);
+                if (rc != 0)
+                    TEST_FAIL(name, "file non-DONTNEED reject failed rc=%d",
+                              rc);
             }
         }
     }

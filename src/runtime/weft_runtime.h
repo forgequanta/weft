@@ -56,25 +56,36 @@ struct weft_ctx {
     char *log_path;
     weft_log *log;
     uint64_t generation;
-    /* Atomic combined lifecycle state: bit0=live, bit1=closing,
-     * bits2.. = active operation reference count. Accessed with __atomic
-     * builtins so the signal fast path can pin lock-free. */
+    /* Atomic liveness flag (bit0=live). Accessed with __atomic builtins so
+     * liveness checks and the signal fast path stay lock-free. */
     uint32_t state;
     weft_fork_state fork_state;
     int fork_state_initialized;
 };
 
-/* Task 2.6 lifecycle/activity helpers (context.c). */
+/* Lifecycle helpers (context.c). The historical pin names are retained as
+ * simple liveness checks: there is no active count or unload BUSY negotiation.
+ * pin() rejects a context whose final teardown is in progress so new public
+ * entries fail; pin_callback() still allows in-progress guest fini/callback
+ * cleanup, and is_closing() reports the simple teardown-in-progress bit. */
 int weft_runtime_ctx_pin(weft_ctx *w);
 int weft_runtime_ctx_pin_callback(weft_ctx *w);
 void weft_runtime_ctx_unpin(weft_ctx *w);
 int weft_runtime_call_enter_callback(weft_ctx *w);
 int weft_runtime_ctx_is_closing(const weft_ctx *w);
-unsigned int weft_runtime_ctx_active_count(const weft_ctx *w);
 
 /* Debug lock-order helpers (runtime_api.c): levels are ascending
  * state(10) -> module(30) -> registry(40). Engine hooks/guest/user callbacks
- * must be invoked with depth == 0. */
+ * must be invoked with depth == 0. The tracker is compiled in for debug
+ * builds (!NDEBUG) unless explicitly overridden, and becomes a no-op in
+ * release builds. */
+#ifndef WEFT_LOCK_ORDER_CHECKS
+#if defined(NDEBUG)
+#define WEFT_LOCK_ORDER_CHECKS 0
+#else
+#define WEFT_LOCK_ORDER_CHECKS 1
+#endif
+#endif
 #define WEFT_LOCK_LEVEL_STATE 10
 #define WEFT_LOCK_LEVEL_MODULE 30
 #define WEFT_LOCK_LEVEL_REGISTRY 40

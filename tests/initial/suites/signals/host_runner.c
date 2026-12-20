@@ -1,5 +1,5 @@
 /*
- * Host runner for the Weft signals/crash diagnostics suite (task 6.3a).
+ * Host runner for the Weft signals/crash diagnostics suite.
  *
  * Contract cases (see openspec/changes/weft-generic-nbl design D6 and the
  * weft-runtime profile "信号协同与宿主共存"):
@@ -120,9 +120,9 @@ static void exit_segv_handler(int sig, siginfo_t *info, void *uc)
     _exit((int)g_segv_exit_code);
 }
 
-/* Task 6.1: SA_SIGINFO ucontext contract for EmitSignal.  Exit 60 when valid,
- * 61 on NULL ucontext, 62 on invalid siginfo, 63/64/65 when PC/SP/RAX do not
- * carry the guest fault context. */
+/* SA_SIGINFO ucontext contract for EmitSignal. Exit 60 when valid, 61 on
+ * NULL ucontext, 62 on invalid siginfo, 63/64/65 when PC/SP/RAX do not carry
+ * the guest fault context. */
 static void sigill_ucontext_handler(int sig, siginfo_t *info, void *uc)
 {
     ucontext_t *ctx = (ucontext_t *)uc;
@@ -295,8 +295,8 @@ static int child_host_handlers_preserved(struct test_env *env)
 }
 
 /* ------------------------------------------------------------------ */
-/* Task 6.1: guest-modified async handler must be restored on unload, */
-/* and an untouched SIGTERM disposition must remain unchanged.        */
+/* Guest-modified async handler must be restored on unload, and an   */
+/* untouched SIGTERM disposition must remain unchanged.               */
 /* ------------------------------------------------------------------ */
 static int child_guest_async_handler_restored(struct test_env *env)
 {
@@ -373,9 +373,8 @@ static int child_guest_async_handler_restored(struct test_env *env)
 }
 
 /* ------------------------------------------------------------------ */
-/* Task 6.1: EmitSignal(SIGILL) + host SA_SIGINFO handler (default and */
-/* host_dispatch modes).  Default currently passes NULL ucontext;      */
-/* host_dispatch currently bypasses host handler via SIG_DFL+raise.    */
+/* EmitSignal(SIGILL) + host SA_SIGINFO handler in default and         */
+/* host_dispatch modes: both chain with a valid guest ucontext.        */
 /* ------------------------------------------------------------------ */
 static int child_emit_signal_common(struct test_env *env, int host_dispatch,
                                     const char *name)

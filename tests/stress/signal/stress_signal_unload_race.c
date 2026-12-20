@@ -1,18 +1,17 @@
 /*
- * Task 6.3 stress fixture: concurrent signal forwarding vs weft_unload().
+ * Signal forwarding stress fixture for legal context lifecycle ordering.
  *
- * Uses the strong mock engine in signal_mock_engine.h and the real weft_core
- * signal/lifecycle code. The mock engine tracks active handler entries and
- * marks a violation if cleanup runs while a handler is active.
+ * Uses the mock engine in signal_mock_engine.c (compiled beside a temporary
+ * copy of this test, see signal_mock_harness.h) and the real weft_core signal
+ * forwarding/lifecycle code.
  *
- *   1. Deterministic: hold an in-flight weft_handle_signal() in the engine and
- *      call weft_unload(); the unload must return WEFT_ERR_BUSY without
- *      cleaning up/freeing the engine. After the handler returns, unload
- *      succeeds and cleanup runs once.
- *   2. Race stress: worker threads hammer weft_handle_signal() while the main
- *      thread repeatedly loads/unloads the singleton context. No handler may
- *      observe a cleaned-up engine and no UAF/crash may occur (also suitable
- *      for ASan/TSan runs).
+ *   1. Valid-context concurrency: multiple threads call weft_handle_signal()
+ *      on a live context; all calls complete before unload, and unload runs
+ *      cleanup exactly once with no mock violation.
+ *   2. Repeated load/handler/unload cycles: every cycle starts workers on the
+ *      fresh live context, joins them, then unloads and verifies one cleanup
+ *      per cycle. Overlapping unload with in-flight handler calls is caller UB
+ *      under the simplified lifecycle contract and is not exercised.
  */
 #define _GNU_SOURCE
 
@@ -29,10 +28,8 @@
 
 #include "weft.h"
 #include "signal/forward.h"
-#include "signal_mock_engine.h"
+#include "signal_mock_harness.h"
 
-static volatile uintptr_t g_live_ctx_word;
-static volatile int g_stop_workers;
 static volatile int g_worker_errors;
 static volatile long g_worker_calls;
 
@@ -42,7 +39,7 @@ static long stress_iters(void)
     long n;
 
     if (v == NULL || v[0] == '\0')
-        return 200;
+        return 20;
     n = strtol(v, NULL, 10);
     if (n <= 0)
         return 1;
@@ -51,247 +48,160 @@ static long stress_iters(void)
     return n;
 }
 
-static int wait_flag(volatile int *flag, int timeout_ms)
-{
-    struct timespec start, now;
-
-    clock_gettime(CLOCK_MONOTONIC, &start);
-    for (;;) {
-        if (__atomic_load_n(flag, __ATOMIC_ACQUIRE))
-            return 1;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        if ((now.tv_sec - start.tv_sec) * 1000 +
-                (now.tv_nsec - start.tv_nsec) / 1000000 >= timeout_ms)
-            return 0;
-        sched_yield();
-    }
-}
-
-struct single_arg {
+struct handler_arg {
     weft_ctx *w;
-    int rc;
+    int calls;
 };
 
-static void *single_handler_thread(void *p)
+static void *signal_worker(void *opaque)
 {
-    struct single_arg *a = (struct single_arg *)p;
+    struct handler_arg *a = (struct handler_arg *)opaque;
     siginfo_t si;
     ucontext_t uc;
 
     memset(&si, 0, sizeof(si));
     memset(&uc, 0, sizeof(uc));
     si.si_signo = SIGUSR1;
-    a->rc = weft_handle_signal(a->w, SIGUSR1, &si, &uc);
-    return NULL;
-}
-
-static void *signal_worker(void *arg)
-{
-    siginfo_t si;
-    ucontext_t uc;
-
-    (void)arg;
-    memset(&si, 0, sizeof(si));
-    memset(&uc, 0, sizeof(uc));
-    si.si_signo = SIGUSR1;
-    while (!__atomic_load_n(&g_stop_workers, __ATOMIC_ACQUIRE)) {
-        uintptr_t word = __atomic_load_n(&g_live_ctx_word, __ATOMIC_ACQUIRE);
-        if (word != 0) {
-            int rc = weft_handle_signal((weft_ctx *)word, SIGUSR1, &si, &uc);
-            if (rc != WEFT_SIGNAL_HANDLED && rc != WEFT_SIGNAL_INVALID &&
-                rc != WEFT_SIGNAL_UNHANDLED) {
-                __atomic_add_fetch(&g_worker_errors, 1, __ATOMIC_RELAXED);
-            }
-        }
+    for (int i = 0; i < a->calls; i++) {
+        int rc = weft_handle_signal(a->w, SIGUSR1, &si, &uc);
+        if (rc != WEFT_SIGNAL_HANDLED)
+            __atomic_add_fetch(&g_worker_errors, 1, __ATOMIC_RELAXED);
         __atomic_add_fetch(&g_worker_calls, 1, __ATOMIC_RELAXED);
-        sched_yield();
     }
     return NULL;
 }
 
-static int deterministic_busy_test(void)
+static int run_workers(weft_ctx *w, int calls)
 {
-    weft_ctx *w;
-    mock_signal_engine_state *st;
-    pthread_t th;
-    struct single_arg arg;
-    int cleanup_before, violation_before;
+    pthread_t workers[2];
+    struct handler_arg args[2];
 
-    w = weft_load(NULL);
-    if (w == NULL) {
-        const char *err = weft_dlerror(NULL);
-        fprintf(stderr, "[FAIL] signal.unload_busy: weft_load failed: %s\n",
-                err ? err : "(no dlerror)");
-        return 1;
+    for (int i = 0; i < 2; i++) {
+        args[i].w = w;
+        args[i].calls = calls;
+        if (pthread_create(&workers[i], NULL, signal_worker, &args[i]) != 0) {
+            fprintf(stderr, "[FAIL] signal.valid_context: pthread_create\n");
+            for (int j = 0; j < i; j++)
+                (void)pthread_join(workers[j], NULL);
+            return -1;
+        }
     }
-    st = g_mock_sig_state;
-    if (st == NULL) {
-        fprintf(stderr, "[FAIL] signal.unload_busy: mock state missing\n");
-        (void)weft_unload(w);
-        return 1;
-    }
-    __atomic_store_n(&st->wait_in_handler, 1, __ATOMIC_RELEASE);
-    __atomic_store_n(&st->handler_entered, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&st->handler_release, 0, __ATOMIC_RELEASE);
-
-    arg.w = w;
-    arg.rc = -999;
-    if (pthread_create(&th, NULL, single_handler_thread, &arg) != 0) {
-        fprintf(stderr, "[FAIL] signal.unload_busy: pthread_create failed\n");
-        (void)weft_unload(w);
-        return 1;
-    }
-    if (!wait_flag(&st->handler_entered, 5000)) {
-        fprintf(stderr,
-                "[FAIL] signal.unload_busy: handler thread never entered\n");
-        __atomic_store_n(&st->handler_release, 1, __ATOMIC_RELEASE);
-        (void)pthread_join(th, NULL);
-        (void)weft_unload(w);
-        return 1;
-    }
-
-    cleanup_before = __atomic_load_n(&g_mock_sig_cleanup_calls, __ATOMIC_RELAXED);
-    violation_before =
-        __atomic_load_n(&g_mock_sig_violation, __ATOMIC_RELAXED);
-    if (weft_unload(w) != WEFT_ERR_BUSY) {
-        fprintf(stderr,
-                "[FAIL] signal.unload_busy: unload did not return BUSY while "
-                "a signal handler was in flight\n");
-        __atomic_store_n(&st->handler_release, 1, __ATOMIC_RELEASE);
-        (void)pthread_join(th, NULL);
-        return 1;
-    }
-    if (__atomic_load_n(&g_mock_sig_cleanup_calls, __ATOMIC_RELAXED) !=
-            cleanup_before ||
-        __atomic_load_n(&st->alive, __ATOMIC_ACQUIRE) == 0) {
-        fprintf(stderr,
-                "[FAIL] signal.unload_busy: engine was cleaned up/freed while "
-                "handler was active\n");
-        __atomic_store_n(&st->handler_release, 1, __ATOMIC_RELEASE);
-        (void)pthread_join(th, NULL);
-        return 1;
-    }
-
-    __atomic_store_n(&st->handler_release, 1, __ATOMIC_RELEASE);
-    (void)pthread_join(th, NULL);
-    if (arg.rc != WEFT_SIGNAL_HANDLED) {
-        fprintf(stderr,
-                "[FAIL] signal.unload_busy: in-flight handler returned %d "
-                "(expected HANDLED)\n", arg.rc);
-        return 1;
-    }
-    if (__atomic_load_n(&g_mock_sig_violation, __ATOMIC_RELAXED) !=
-        violation_before) {
-        fprintf(stderr,
-                "[FAIL] signal.unload_busy: mock engine observed use after "
-                "cleanup\n");
-        return 1;
-    }
-    if (weft_unload(w) != WEFT_OK) {
-        fprintf(stderr,
-                "[FAIL] signal.unload_busy: retry unload failed after handler "
-                "returned\n");
-        return 1;
-    }
-    if (__atomic_load_n(&g_mock_sig_cleanup_calls, __ATOMIC_RELAXED) !=
-        cleanup_before + 1) {
-        fprintf(stderr,
-                "[FAIL] signal.unload_busy: engine cleanup did not run "
-                "exactly once\n");
-        return 1;
-    }
-    printf("[PASS] signal.unload_busy: unload returned BUSY while in-flight "
-           "signal pinned engine, then cleaned up safely\n");
+    for (int i = 0; i < 2; i++)
+        (void)pthread_join(workers[i], NULL);
     return 0;
 }
 
-static int race_stress_test(long iters)
+static int deterministic_valid_context_test(void)
 {
-    pthread_t workers[2];
-    long i;
+    weft_ctx *w;
+
+    __atomic_store_n(&g_worker_errors, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_worker_calls, 0, __ATOMIC_RELAXED);
+    mock_sig_reset_counters();
+    w = weft_load(NULL);
+    if (w == NULL) {
+        const char *err = weft_dlerror(NULL);
+        fprintf(stderr, "[FAIL] signal.valid_context: weft_load failed: %s\n",
+                err ? err : "(no dlerror)");
+        return 1;
+    }
+    if (run_workers(w, 200) != 0) {
+        (void)weft_unload(w);
+        return 1;
+    }
+    if (__atomic_load_n(&g_worker_errors, __ATOMIC_RELAXED) != 0 ||
+        mock_sig_handle_calls() != 400 || mock_sig_cleanup_calls() != 0) {
+        fprintf(stderr,
+                "[FAIL] signal.valid_context: errors=%d handled=%d cleanup=%d\n",
+                __atomic_load_n(&g_worker_errors, __ATOMIC_RELAXED),
+                mock_sig_handle_calls(), mock_sig_cleanup_calls());
+        (void)weft_unload(w);
+        return 1;
+    }
+    if (weft_unload(w) != WEFT_OK) {
+        fprintf(stderr, "[FAIL] signal.valid_context: unload failed\n");
+        return 1;
+    }
+    if (mock_sig_cleanup_calls() != 1 || mock_sig_violation() != 0) {
+        fprintf(stderr,
+                "[FAIL] signal.valid_context: cleanup=%d violation=%d\n",
+                mock_sig_cleanup_calls(), mock_sig_violation());
+        return 1;
+    }
+    printf("[PASS] signal.valid_context: concurrent handlers on live context "
+           "completed before clean unload\n");
+    return 0;
+}
+
+static int reload_cycles_test(long cycles)
+{
     int failures = 0;
 
-    g_stop_workers = 0;
-    g_worker_errors = 0;
-    g_worker_calls = 0;
-    g_live_ctx_word = 0;
-
-    for (int t = 0; t < 2; t++) {
-        if (pthread_create(&workers[t], NULL, signal_worker, NULL) != 0) {
-            fprintf(stderr, "[FAIL] signal.unload_race: pthread_create\n");
-            g_stop_workers = 1;
-            for (int j = 0; j < t; j++)
-                (void)pthread_join(workers[j], NULL);
-            return 1;
-        }
-    }
-
-    for (i = 0; i < iters; i++) {
+    __atomic_store_n(&g_worker_errors, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_worker_calls, 0, __ATOMIC_RELAXED);
+    mock_sig_reset_counters();
+    for (long i = 0; i < cycles; i++) {
         weft_ctx *w = weft_load(NULL);
-        int rc;
-
         if (w == NULL) {
             const char *err = weft_dlerror(NULL);
-            fprintf(stderr, "[FAIL] signal.unload_race: load failed: %s\n",
+            fprintf(stderr, "[FAIL] signal.reload_cycles: load failed: %s\n",
                     err ? err : "(no dlerror)");
             failures++;
             break;
         }
-        __atomic_store_n(&g_live_ctx_word, (uintptr_t)w, __ATOMIC_RELEASE);
-        __atomic_store_n(&g_stop_workers, 0, __ATOMIC_RELEASE);
-        for (;;) {
-            rc = weft_unload(w);
-            if (rc == WEFT_OK)
-                break;
-            if (rc == WEFT_ERR_BUSY) {
-                sched_yield();
-                continue;
-            }
+        if (run_workers(w, 100) != 0) {
+            failures++;
+            (void)weft_unload(w);
+            break;
+        }
+        if (weft_unload(w) != WEFT_OK) {
             fprintf(stderr,
-                    "[FAIL] signal.unload_race: unload returned %d\n", rc);
+                    "[FAIL] signal.reload_cycles: unload cycle=%ld failed\n",
+                    i);
             failures++;
             break;
         }
-        __atomic_store_n(&g_live_ctx_word, 0, __ATOMIC_RELEASE);
-        if (failures != 0)
+        if (mock_sig_cleanup_calls() != (int)i + 1) {
+            fprintf(stderr,
+                    "[FAIL] signal.reload_cycles: cleanup cycle=%ld got=%d\n",
+                    i, mock_sig_cleanup_calls());
+            failures++;
             break;
-    }
-
-    /* Stop and join workers. */
-    __atomic_store_n(&g_stop_workers, 1, __ATOMIC_RELEASE);
-    for (int t = 0; t < 2; t++)
-        (void)pthread_join(workers[t], NULL);
-
-    if (__atomic_load_n(&g_mock_sig_violation, __ATOMIC_RELAXED) != 0) {
-        fprintf(stderr,
-                "[FAIL] signal.unload_race: mock engine observed handler after "
-                "cleanup\n");
-        failures++;
+        }
     }
     if (__atomic_load_n(&g_worker_errors, __ATOMIC_RELAXED) != 0) {
-        fprintf(stderr,
-                "[FAIL] signal.unload_race: %d unexpected handler return(s)\n",
+        fprintf(stderr, "[FAIL] signal.reload_cycles: unexpected handler rc "
+                        "count=%d\n",
                 __atomic_load_n(&g_worker_errors, __ATOMIC_RELAXED));
         failures++;
     }
+    if (mock_sig_violation() != 0) {
+        fprintf(stderr, "[FAIL] signal.reload_cycles: mock violation\n");
+        failures++;
+    }
     if (failures == 0) {
-        printf("[PASS] signal.unload_race: %ld load/unload cycles with "
-               "concurrent signal calls, %ld handler attempts, no violation\n",
-               iters,
-               __atomic_load_n(&g_worker_calls, __ATOMIC_RELAXED));
+        printf("[PASS] signal.reload_cycles: %ld legal load/handler/unload "
+               "cycles, %ld handler calls, no violation\n",
+               cycles, __atomic_load_n(&g_worker_calls, __ATOMIC_RELAXED));
     }
     return failures == 0 ? 0 : 1;
 }
 
 int main(void)
 {
+    int exit_code = 0;
+    int bootstrap;
     int failures = 0;
 
-    mock_sig_reset_counters();
-    failures += deterministic_busy_test();
-
-    mock_sig_reset_counters();
-    failures += race_stress_test(stress_iters());
-
+    bootstrap = signal_mock_harness_reexec("weft-signal-unload", &exit_code);
+    if (bootstrap > 0)
+        return exit_code;
+    if (bootstrap < 0) {
+        fprintf(stderr, "[FAIL] signal.reload_cycles: cannot prepare mock "
+                        "engine layout\n");
+        return 2;
+    }
+    failures += deterministic_valid_context_test();
+    failures += reload_cycles_test(stress_iters());
     return failures == 0 ? 0 : 1;
 }

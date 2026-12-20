@@ -310,7 +310,8 @@ int main(void)
      * instrumented TSan coverage. */
     printf("[SKIP] exit.stress.cleanup: TSan runtime cannot coexist with "
            "unsanitized box64 guest signal/exit path; covered by ASan+UBSan "
-           "and plain runs\n");
+           "and plain runs plus the pure-Weft mock-engine "
+           "stress_exit_fork_atexit_core fixture under TSan\n");
     return WEFT_TEST_SKIP_RETURN_CODE;
 #endif
     char root[PATH_MAX];

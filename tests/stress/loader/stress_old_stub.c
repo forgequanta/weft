@@ -1,11 +1,15 @@
 /*
- * Task 7.2 stress fixture: old stub lifetime and IFUNC rollback under the real
- * embedded engine (libweft.so + libweft-engine.so) with a sanitized harness.
+ * Stress fixture: legal stub lifetime across reload and IFUNC failure rollback
+ * under the real embedded engine (libweft.so + libweft-engine.so) with a
+ * sanitized harness.
  *
  * Exercises explicit/global/pseudo host/guest stubs across repeated
- * weft_load/weft_unload cycles (old stub calls must fail safely, fresh stubs
- * in the next cycle must work), plus repeated failed eager IFUNC fixups that
- * roll back a dlopen without leaking/breaking the next successful load.
+ * weft_load/weft_unload cycles: stubs are called only while their target
+ * context/library is live, each cycle obtains fresh working stubs, and unload
+ * must release prior resources cleanly enough for the next cycle. Also runs
+ * repeated failed eager IFUNC fixups that roll back a dlopen through ordinary
+ * cleanup without leaking or breaking subsequent loads. Calling stale stub
+ * pointers after unload/close is caller UB and is intentionally not tested.
  *
  * The real box64 engine is unsanitized and its signal/JIT context conflicts
  * with the TSan runtime; this fixture reports an explicit SKIP under TSan and
@@ -165,6 +169,24 @@ static int compile_guest(const char *root, const char *dep_src,
     return 0;
 }
 
+static void cleanup_compiled_guest_tmp(const char *tmpdir,
+                                       const char *dep_so,
+                                       const char *rb_so)
+{
+    char rb_src[PATH_MAX];
+    char *dot;
+
+    unlink(dep_so);
+    unlink(rb_so);
+    snprintf(rb_src, sizeof(rb_src), "%s", rb_so);
+    dot = strrchr(rb_src, '.');
+    if (dot)
+        *dot = '\0';
+    strncat(rb_src, ".c", sizeof(rb_src) - strlen(rb_src) - 1);
+    unlink(rb_src);
+    rmdir(tmpdir);
+}
+
 static long stress_rounds(void)
 {
     const char *env = getenv("WEFT_STRESS_ITERS");
@@ -230,16 +252,9 @@ static int run_old_stub_round(const char *guest_so, int round)
                     round);
             return 1;
         }
-        for (int i = 0; i < 2; i++) {
-            if (f_exp() == 41 || f_def() == 41 || f_pseudo() == 41 ||
-                call_i(5) == 10) {
-                fprintf(stderr,
-                        "stress.loader.old_stub: round %d stale stub returned "
-                        "live result exp=%d def=%d pseudo=%d host=%d\n",
-                        round, f_exp(), f_def(), f_pseudo(), call_i(5));
-                return 1;
-            }
-        }
+        /* Old stub pointers are invalid after unload (UB to call); the next
+         * cycle obtains and uses fresh stubs and proves resources were
+         * released cleanly. */
     }
     return 0;
 }
@@ -260,7 +275,12 @@ static int run_rollback_rounds(const char *rb_so, int rounds)
         }
         void *h = g_api.dlopen_fn(w, rb_so, RTLD_NOW);
         const char *err = g_api.dlerror_fn(w);
-        if (h != NULL || err == NULL || strstr(err, "rollback failed") != NULL) {
+        /* The eager IFUNC resolver call must fail after the resolver returns
+         * NULL, and the loader must roll the dlopen back cleanly (its
+         * diagnostic must not report a rollback failure). */
+        if (h != NULL || err == NULL || err[0] == '\0' ||
+            strstr(err, "rollback failed") != NULL ||
+            strstr(err, "IFUNC") == NULL) {
             fprintf(stderr,
                     "stress.loader.old_stub: rollback round %d h=%p err=%s\n",
                     r, h, err ? err : "(null)");
@@ -271,6 +291,19 @@ static int run_rollback_rounds(const char *rb_so, int rounds)
         }
         if (g_api.unload(w) != WEFT_OK) {
             fprintf(stderr, "stress.loader.old_stub: rollback unload %d\n", r);
+            return 1;
+        }
+        /* A clean context after failed IFUNC rollback must be reusable. */
+        w = g_api.load(NULL);
+        if (!w) {
+            fprintf(stderr,
+                    "stress.loader.old_stub: rollback reload ctx %d failed\n",
+                    r);
+            return 1;
+        }
+        if (g_api.unload(w) != WEFT_OK) {
+            fprintf(stderr, "stress.loader.old_stub: rollback reload unload %d\n",
+                    r);
             return 1;
         }
     }
@@ -289,7 +322,8 @@ int main(void)
 #if defined(__SANITIZE_THREAD__) && __SANITIZE_THREAD__
     printf("[SKIP] stress.loader.old_stub: TSan runtime cannot coexist with "
            "unsanitized box64 engine/JIT signal path; covered by ASan+UBSan "
-           "and plain runs plus pure-Weft stale-hook/resolver TSan stress\n");
+           "and plain runs plus the pure-Weft mock-engine "
+           "stress_loader_mock_lifecycle fixture under TSan\n");
     return WEFT_TEST_SKIP_RETURN_CODE;
 #endif
     alarm(60);
@@ -339,7 +373,7 @@ int main(void)
     snprintf(rb_so, sizeof(rb_so), "%s/libguest_rollback_stress.so", tmpdir);
     if (compile_guest(root, dep_src, dep_so, rb_so) != 0) {
         printf("[FAIL] stress.loader.old_stub: guest compile failed\n");
-        rmdir(tmpdir);
+        cleanup_compiled_guest_tmp(tmpdir, dep_so, rb_so);
         dlclose(g_api.lib);
         return 1;
     }
@@ -382,23 +416,12 @@ int main(void)
             }
         }
     }
-    unlink(dep_so);
-    unlink(rb_so);
-    {
-        char rb_src[PATH_MAX];
-        snprintf(rb_src, sizeof(rb_src), "%s", rb_so);
-        char *dot = strrchr(rb_src, '.');
-        if (dot)
-            *dot = '\0';
-        strncat(rb_src, ".c", sizeof(rb_src) - strlen(rb_src) - 1);
-        unlink(rb_src);
-    }
-    rmdir(tmpdir);
+    cleanup_compiled_guest_tmp(tmpdir, dep_so, rb_so);
     dlclose(g_api.lib);
     if (g_failures != 0)
         return 1;
-    printf("[PASS] stress.loader.old_stub: %ld old-stub cycles and 5 IFUNC "
-           "rollback cycles\n",
+    printf("[PASS] stress.loader.old_stub: %ld legal reload/stub cycles and 5 "
+           "IFUNC rollback cycles\n",
            rounds);
     fflush(stdout);
     return 0;

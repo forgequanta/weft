@@ -33,7 +33,7 @@
 #include "weft.h"
 #include "loader/dl_api.h"
 #include "signal/forward.h"
-#include "signal_mock_engine.h"
+#include "signal_mock_harness.h"
 
 static volatile int g_hold_next_lock;
 static volatile int g_in_signal_handler;
@@ -250,12 +250,10 @@ static int child_run(void)
         fprintf(stderr, "signal.lock_deadlock: unload failed\n");
         return 1;
     }
-    if (__atomic_load_n(&g_mock_sig_cleanup_calls, __ATOMIC_RELAXED) != 1 ||
-        __atomic_load_n(&g_mock_sig_violation, __ATOMIC_RELAXED) != 0) {
+    if (mock_sig_cleanup_calls() != 1 || mock_sig_violation() != 0) {
         fprintf(stderr,
                 "signal.lock_deadlock: cleanup=%d violation=%d\n",
-                __atomic_load_n(&g_mock_sig_cleanup_calls, __ATOMIC_RELAXED),
-                __atomic_load_n(&g_mock_sig_violation, __ATOMIC_RELAXED));
+                mock_sig_cleanup_calls(), mock_sig_violation());
         return 1;
     }
     return 0;
@@ -291,7 +289,17 @@ int main(void)
 {
     pid_t pid;
     int status;
+    int exit_code = 0;
+    int bootstrap;
 
+    bootstrap = signal_mock_harness_reexec("weft-signal-lock", &exit_code);
+    if (bootstrap > 0)
+        return exit_code;
+    if (bootstrap < 0) {
+        fprintf(stderr, "signal.lock_deadlock: cannot prepare mock engine "
+                        "layout\n");
+        return 2;
+    }
     fflush(NULL);
     pid = fork();
     if (pid < 0) {

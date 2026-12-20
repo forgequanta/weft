@@ -1,14 +1,18 @@
 /*
  * Task 7.2 stress fixture: pure-Weft fork/atfork/atexit lifecycle.
  *
- * Links the sanitized Weft core + strong mock signal engine so fork/atfork
- * state resets, concurrent worker-count queries, and child atexit teardown
- * (weft_unload in an atexit callback) can run under ASan+UBSan and TSan
- * without the unsanitized box64 engine. Real guest exit/atexit coverage
- * remains in tests/stress/exit/stress_cleanup.c (ASan+UBSan/plain).
+ * Links the sanitized Weft core and runs from a temporary executable layout
+ * containing a freshly compiled mock libweft-engine.so, so deterministic
+ * $ORIGIN engine loading works under ASan+UBSan and TSan without the
+ * unsanitized box64 engine. Fork/atfork state resets, concurrent worker-count
+ * queries, and child atexit teardown (weft_unload in an atexit callback) run
+ * in the re-executed child. Real guest exit/atexit coverage remains in
+ * tests/stress/exit/stress_cleanup.c (ASan+UBSan/plain).
  */
 #define _GNU_SOURCE
+#include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -17,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -24,7 +29,150 @@
 
 #include "weft.h"
 #include "runtime/fork.h"
-#include "../signal/signal_mock_engine.h"
+
+static int copy_file(const char *src, const char *dst)
+{
+    int in = open(src, O_RDONLY);
+    int out;
+    char buf[64 * 1024];
+    ssize_t n;
+
+    if (in < 0)
+        return -1;
+    out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    if (out < 0) {
+        close(in);
+        return -1;
+    }
+    while ((n = read(in, buf, sizeof(buf))) > 0) {
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(out, buf + off, (size_t)(n - off));
+            if (w <= 0) {
+                close(in);
+                close(out);
+                return -1;
+            }
+            off += w;
+        }
+    }
+    close(in);
+    if (close(out) != 0)
+        return -1;
+    return n < 0 ? -1 : 0;
+}
+
+static void remove_layout(const char *dir)
+{
+    char path[PATH_MAX];
+    if (dir == NULL || dir[0] == '\0')
+        return;
+    snprintf(path, sizeof(path), "%s/stress_fork_atexit_core", dir);
+    (void)unlink(path);
+    snprintf(path, sizeof(path), "%s/libweft-engine.so", dir);
+    (void)unlink(path);
+    (void)rmdir(dir);
+}
+
+/* Deterministic $ORIGIN loading requires libweft-engine.so beside the
+ * executable. Re-exec this test from a temp directory containing a compiled
+ * mock engine and a copy of this binary; the wrapper parent cleans it up. */
+static int maybe_reexec(int *exit_code)
+{
+    const char *marker = getenv("WEFT_FORK_ATEXIT_REEXEC");
+    const char *tmpbase;
+    char tmpl[PATH_MAX];
+    char dir[PATH_MAX];
+    char root[PATH_MAX];
+    char engine_src[PATH_MAX];
+    char engine_so[PATH_MAX];
+    char self[PATH_MAX];
+    char self_copy[PATH_MAX];
+    char cmd[PATH_MAX * 4];
+    const char *file = __FILE__;
+    const char *rel = strstr(file, "/tests/stress/exit/");
+    ssize_t len;
+    pid_t pid;
+    int status = 0;
+
+    if (marker != NULL && marker[0] != '\0')
+        return 0;
+    if (rel == NULL || file[0] != '/') {
+        fprintf(stderr, "stress.exit.fork_atexit: cannot locate repo root\n");
+        return -1;
+    }
+    len = (ssize_t)(rel - file);
+    if (len <= 0 || (size_t)len >= sizeof(root)) {
+        fprintf(stderr, "stress.exit.fork_atexit: invalid repo root path\n");
+        return -1;
+    }
+    memcpy(root, file, (size_t)len);
+    root[len] = '\0';
+    tmpbase = getenv("TMPDIR");
+    if (tmpbase == NULL || tmpbase[0] == '\0')
+        tmpbase = "/tmp";
+    snprintf(tmpl, sizeof(tmpl), "%s/weft-fork-atexit.XXXXXX", tmpbase);
+    {
+        char *made = mkdtemp(tmpl);
+        if (made == NULL) {
+            fprintf(stderr, "stress.exit.fork_atexit: mkdtemp failed\n");
+            return -1;
+        }
+        snprintf(dir, sizeof(dir), "%s", made);
+    }
+    snprintf(engine_src, sizeof(engine_src),
+             "%s/tests/fixtures/mock_engine/mock_engine.c", root);
+    snprintf(engine_so, sizeof(engine_so), "%s/libweft-engine.so", dir);
+    snprintf(cmd, sizeof(cmd),
+             "cc -std=gnu11 -O0 -g -shared -fPIC -D_GNU_SOURCE "
+             "-I'%s/include' -I'%s/src' '%s' -o '%s' >/dev/null 2>&1",
+             root, root, engine_src, engine_so);
+    if (system(cmd) != 0) {
+        fprintf(stderr, "stress.exit.fork_atexit: mock engine compile failed\n");
+        remove_layout(dir);
+        return -1;
+    }
+    len = readlink("/proc/self/exe", self, sizeof(self) - 1);
+    if (len <= 0 || (size_t)len >= sizeof(self) - 1) {
+        fprintf(stderr, "stress.exit.fork_atexit: cannot resolve executable\n");
+        remove_layout(dir);
+        return -1;
+    }
+    self[len] = '\0';
+    snprintf(self_copy, sizeof(self_copy), "%s/stress_fork_atexit_core", dir);
+    if (copy_file(self, self_copy) != 0) {
+        fprintf(stderr, "stress.exit.fork_atexit: cannot copy executable\n");
+        remove_layout(dir);
+        return -1;
+    }
+    fflush(NULL);
+    pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "stress.exit.fork_atexit: reexec fork failed\n");
+        remove_layout(dir);
+        return -1;
+    }
+    if (pid == 0) {
+        char *argv[] = { self_copy, NULL };
+        (void)setenv("WEFT_FORK_ATEXIT_REEXEC", "1", 1);
+        execv(self_copy, argv);
+        _exit(127);
+    }
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            remove_layout(dir);
+            return -1;
+        }
+    }
+    remove_layout(dir);
+    if (WIFEXITED(status))
+        *exit_code = WEXITSTATUS(status);
+    else if (WIFSIGNALED(status))
+        *exit_code = 128 + WTERMSIG(status);
+    else
+        *exit_code = 1;
+    return 1;
+}
 
 static atomic_int g_prepare_calls;
 static atomic_int g_parent_calls;
@@ -156,6 +304,13 @@ int main(void)
     long rounds = stress_rounds();
     long completed = 0;
     uint64_t atfork_id = 0;
+    int reexec_code = 0;
+    int reexec_rc = maybe_reexec(&reexec_code);
+
+    if (reexec_rc < 0)
+        return 1;
+    if (reexec_rc > 0)
+        return reexec_code;
 
     alarm(60);
     memset(&st, 0, sizeof(st));

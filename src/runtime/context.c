@@ -52,7 +52,6 @@
 
 struct weft_core {
     weft_engine *engine;
-    int closing;
     weft_engine_config engine_config;
     char *library_paths;
     char *log_path;
@@ -77,11 +76,12 @@ static uint64_t g_next_generation = 1;
 static pthread_once_t g_ctx_early_atfork_once = PTHREAD_ONCE_INIT;
 static pthread_once_t g_ctx_atfork_once = PTHREAD_ONCE_INIT;
 
+/* Simple atomic lifecycle word: bit0=LIVE, bit1=UNLOADING. The UNLOADING bit
+ * blocks new public resolution/registration/loading entry points once final
+ * teardown starts; it is not an active reference count and does not imply
+ * waiting for in-flight calls (callers guarantee quiescence by contract). */
 #define WEFT_CTX_STATE_LIVE 0x1u
-#define WEFT_CTX_STATE_CLOSING 0x2u
-#define WEFT_CTX_ACTIVE_SHIFT 2u
-#define WEFT_CTX_ACTIVE_INC (1u << WEFT_CTX_ACTIVE_SHIFT)
-#define WEFT_CTX_ACTIVE_MAX (0x3fffffffu)
+#define WEFT_CTX_STATE_UNLOADING 0x2u
 
 static void state_lock(void)
 {
@@ -191,12 +191,10 @@ static void context_atfork_child(void)
         __atomic_store_n(&g_fork_child_unsafe, 1, __ATOMIC_RELEASE);
         singleton_ctx_reset();
     } else if (g_core != NULL) {
-        /* Only the forking thread survives in the child. Drop active-pin
-         * counts belonging to vanished threads and keep one usable reference.
-         * A concurrent unload on another thread was waited out in prepare, so
-         * any remaining context here is live and not closing. */
+        /* Only the forking thread survives in the child. Keep one usable
+         * reference; any concurrent unload on another thread was waited out
+         * in prepare. */
         g_core->refcount = 1;
-        g_core->closing = 0;
         __atomic_store_n(&g_singleton_ctx.state, WEFT_CTX_STATE_LIVE,
                          __ATOMIC_RELEASE);
     } else {
@@ -298,10 +296,9 @@ static void singleton_ctx_reset(void)
     g_singleton_ctx.fork_state_initialized = 0;
 }
 
-/* Run module/runtime teardown for the singleton context. Caller must have
- * already transitioned the ctx state to CLOSING/not-live and must hold no
- * internal locks. Returns WEFT_ERR_BUSY if the engine preflight refused to
- * tear down because guest threads/TLS cleanup are still active. */
+/* Run module/runtime teardown for the singleton context. The caller
+ * guarantees no other thread is using the context and must hold no internal
+ * locks. */
 static int singleton_ctx_teardown(void)
 {
     return weft_runtime_ctx_teardown(&g_singleton_ctx);
@@ -313,9 +310,8 @@ static void core_release_storage(struct weft_core *core, int cleanup_engine)
         return;
     if (cleanup_engine && core->engine) {
         weft_engine_fns fns;
-        /* Public unload preflight reserves the engine against new root calls
-         * and waits active frames before teardown, so this cleanup commits
-         * without a late BUSY; no post-free engine pointer access is needed. */
+        /* Caller guarantees the context is quiet, so teardown runs directly
+         * with no reservation/preflight negotiation. */
         if (weft_engine_bridge_try_get(&fns) && fns.cleanup)
             fns.cleanup(core->engine);
     }
@@ -422,8 +418,8 @@ static int config_matches_core(const weft_config *cfg,
     return 1;
 }
 
-static weft_ctx *load_attach_active_locked(const weft_config *norm,
-                                           struct weft_core *core)
+static weft_ctx *load_attach_locked(const weft_config *norm,
+                                    struct weft_core *core)
 {
     if (!config_matches_core(norm, core)) {
         weft_error_set(NULL,
@@ -610,42 +606,31 @@ weft_ctx *weft_load(const weft_config *cfg)
 
     pthread_mutex_lock(&g_load_lock);
     for (;;) {
-        int need_wait = 0;
-
         state_lock();
-        while (g_core &&
-               (g_core->closing ||
-                weft_runtime_ctx_is_closing(&g_singleton_ctx))) {
-            if (g_unload_in_progress &&
-                pthread_equal(g_unload_thread, pthread_self())) {
+        if (g_unload_in_progress) {
+            if (pthread_equal(g_unload_thread, pthread_self())) {
                 state_unlock();
                 pthread_mutex_unlock(&g_load_lock);
                 weft_error_set(NULL,
-                               "weft_load: context is closing/busy; retry "
-                               "after pending unload completes");
+                               "weft_load: context is unloading; cannot load "
+                               "reentrantly");
                 return NULL;
             }
-            need_wait = 1;
-            break;
-        }
-        if (need_wait) {
-            /* Never sleep on g_state_cond while holding g_load_lock: cleanup
-             * re-entry into weft_load (fini/engine cleanup) must be able to
-             * acquire g_load_lock and observe closing without deadlocking the
-             * unload thread that will broadcast completion. */
+            /* Serialize a new load behind an in-progress final unload so a
+             * concurrent load never attaches to a context being torn down.
+             * Never sleep while holding g_load_lock (fini/cleanup reentry and
+             * fork prepare must still be able to progress). */
             state_unlock();
             pthread_mutex_unlock(&g_load_lock);
             state_lock();
-            while (g_core &&
-                   (g_core->closing ||
-                    weft_runtime_ctx_is_closing(&g_singleton_ctx)))
+            while (g_unload_in_progress)
                 pthread_cond_wait(&g_state_cond, &g_state_lock);
             state_unlock();
             pthread_mutex_lock(&g_load_lock);
             continue;
         }
         if (g_core) {
-            ctx = load_attach_active_locked(&norm, g_core);
+            ctx = load_attach_locked(&norm, g_core);
             if (!ctx) {
                 if (!weft_dlapi_error_is_set(NULL))
                     weft_error_set(NULL,
@@ -683,8 +668,6 @@ weft_ctx *weft_load(const weft_config *cfg)
 int weft_unload(weft_ctx *w)
 {
     struct weft_core *core;
-    uint32_t s;
-    uint32_t active;
 
     if (!w) {
         weft_error_set(NULL, "weft_unload: NULL context");
@@ -714,18 +697,13 @@ int weft_unload(weft_ctx *w)
     }
 
     core = g_core;
-    s = __atomic_load_n(&g_singleton_ctx.state, __ATOMIC_ACQUIRE);
-    active = s >> WEFT_CTX_ACTIVE_SHIFT;
-    if (core->closing) {
-        /* Closing may either be a pending BUSY-close (active operations still
-         * draining) or an in-progress cleanup performed by another thread. */
-        if (active != 0 || g_unload_in_progress) {
-            state_unlock();
-            weft_error_set(w,
-                           "weft_unload: context is already closing/busy");
-            return WEFT_ERR_BUSY;
-        }
-        goto do_close;
+    if (g_unload_in_progress) {
+        /* Reentrant or concurrent final unload while teardown is already
+         * running. Callers must quiesce before the last unload; fail without
+         * touching the in-progress teardown. */
+        state_unlock();
+        weft_error_set(w, "weft_unload: context is already unloading");
+        return WEFT_ERR_BUSY;
     }
     if (core->refcount > 1) {
         int remaining;
@@ -739,84 +717,34 @@ int weft_unload(weft_ctx *w)
         return WEFT_OK;
     }
 
-    /* Last reference: atomically mark closing while keeping LIVE set (so a
-     * retry can distinguish closing from fully unloaded) and check active
-     * operations. Pin/unpin are lock-free CAS on the same state word. */
-    for (;;) {
-        s = __atomic_load_n(&g_singleton_ctx.state, __ATOMIC_ACQUIRE);
-        if (!(s & WEFT_CTX_STATE_LIVE)) {
-            state_unlock();
-            if ((uintptr_t)w >= 0x1000u &&
-                ((uintptr_t)w & (sizeof(void *) - 1u)) == 0)
-                weft_error_set(
-                    w, "weft_unload: unknown or already unloaded context %p",
-                    (void *)w);
-            else
-                weft_error_set(
-                    NULL,
-                    "weft_unload: unknown or already unloaded context %p",
-                    (void *)w);
-            return WEFT_ERR_NOT_FOUND;
-        }
-        active = s >> WEFT_CTX_ACTIVE_SHIFT;
-        {
-            uint32_t closing_state = s | WEFT_CTX_STATE_CLOSING;
-            if (closing_state != s) {
-                if (!__atomic_compare_exchange_n(
-                        &g_singleton_ctx.state, &s, closing_state, 0,
-                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-                    continue;
-            }
-        }
-        if (active != 0) {
-            core->closing = 1;
-            state_unlock();
-            weft_error_set(w,
-                           "weft_unload: context is busy (%u active engine "
-                           "operations); retry after they finish",
-                           (unsigned)active);
-            return WEFT_ERR_BUSY;
-        }
-        break;
-    }
-
-do_close:
-    core->closing = 1;
+    /* Last reference: caller guarantees the context is quiet, so tear down
+     * directly with no active-pin/BUSY/preflight negotiation. Mark UNLOADING
+     * while keeping LIVE set so in-progress guest fini/callback cleanup paths
+     * remain usable, while new public load/resolve/register entries fail. */
     g_unload_in_progress = 1;
     g_unload_thread = pthread_self();
+    __atomic_store_n(&g_singleton_ctx.state,
+                     WEFT_CTX_STATE_LIVE | WEFT_CTX_STATE_UNLOADING,
+                     __ATOMIC_RELEASE);
     if (core->log)
         weft_log_write(core->log,
                        "weft_unload: shutting down engine (generation=%llu)",
                        (unsigned long long)core->generation);
     state_unlock();
 
-    /* State lock is not held during stub invalidation, guest fini/dlclose,
-     * callback/signature teardown or engine cleanup. */
+    /* State lock is not held during guest fini/dlclose, callback/signature
+     * teardown or engine cleanup. */
     weft_runtime_lock_order_require_none("weft_unload cleanup");
     int teardown_rc = singleton_ctx_teardown();
     if (teardown_rc != WEFT_OK) {
-        /* Preflight refused before any destructive teardown: restore the
-         * singleton to LIVE and clear closing bookkeeping so the context
-         * remains valid and unload can be retried after workers/calls exit. */
-        state_lock();
-        g_unload_in_progress = 0;
-        memset(&g_unload_thread, 0, sizeof(g_unload_thread));
-        core->closing = 0;
-        {
-            uint32_t cur = __atomic_load_n(&g_singleton_ctx.state,
-                                           __ATOMIC_ACQUIRE);
-            cur &= ~WEFT_CTX_STATE_CLOSING;
-            __atomic_store_n(&g_singleton_ctx.state, cur, __ATOMIC_RELEASE);
-        }
-        pthread_cond_broadcast(&g_state_cond);
-        state_unlock();
-        if (teardown_rc == WEFT_ERR_BUSY) {
-            weft_error_set(w,
-                           "weft_unload: active guest calls/threads/TLS "
-                           "cleanup still active; retry unload after they "
-                           "finish");
-        }
-        return teardown_rc;
+        /* Module teardown hooks are best-effort cleanup; there is no rollback
+         * once final teardown has started. Record the failure and still
+         * finalize/invalidate the singleton so no torn context remains live. */
+        if (core->log)
+            weft_log_write(core->log,
+                           "weft_unload: teardown reported error %d; "
+                           "finalizing context anyway",
+                           teardown_rc);
     }
     if (__atomic_load_n(&g_fork_child_unsafe, __ATOMIC_ACQUIRE)) {
         /* This thread forked from inside its own unload cleanup (e.g. guest
@@ -829,6 +757,7 @@ do_close:
             g_core = NULL;
         singleton_ctx_reset();
         g_unload_in_progress = 0;
+        memset(&g_unload_thread, 0, sizeof(g_unload_thread));
         pthread_cond_broadcast(&g_state_cond);
         state_unlock();
         weft_error_set(w,
@@ -843,8 +772,16 @@ do_close:
         g_core = NULL;
     singleton_ctx_reset();
     g_unload_in_progress = 0;
+    memset(&g_unload_thread, 0, sizeof(g_unload_thread));
     pthread_cond_broadcast(&g_state_cond);
     state_unlock();
+    if (teardown_rc != WEFT_OK) {
+        weft_error_set(w,
+                       "weft_unload: teardown reported error %d; context was "
+                       "unloaded",
+                       teardown_rc);
+        return teardown_rc;
+    }
     return WEFT_OK;
 }
 
@@ -861,6 +798,10 @@ int weft_ctx_is_live(const weft_ctx *w)
             WEFT_CTX_STATE_LIVE) != 0;
 }
 
+/* Simple liveness check for call sites still using the historical pin helper
+ * names. There is no active reference count and no waiting/BUSY negotiation:
+ * a context being torn down rejects new public entries, while in-progress
+ * guest fini/callback cleanup paths use pin_callback and remain allowed. */
 int weft_runtime_ctx_pin(weft_ctx *w)
 {
     uint32_t s;
@@ -868,52 +809,25 @@ int weft_runtime_ctx_pin(weft_ctx *w)
     if (w != &g_singleton_ctx)
         return WEFT_ERR_NOT_INIT;
     s = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);
-    for (;;) {
-        if (s & WEFT_CTX_STATE_CLOSING)
-            return WEFT_ERR_BUSY;
-        if (!(s & WEFT_CTX_STATE_LIVE))
-            return WEFT_ERR_NOT_INIT;
-        if ((s >> WEFT_CTX_ACTIVE_SHIFT) >= WEFT_CTX_ACTIVE_MAX)
-            return WEFT_ERR_BUSY;
-        {
-            uint32_t next = s + WEFT_CTX_ACTIVE_INC;
-            if (__atomic_compare_exchange_n(&w->state, &s, next, 0,
-                                            __ATOMIC_ACQ_REL,
-                                            __ATOMIC_ACQUIRE))
-                return WEFT_OK;
-        }
-    }
+    if (!(s & WEFT_CTX_STATE_LIVE))
+        return WEFT_ERR_NOT_INIT;
+    if (s & WEFT_CTX_STATE_UNLOADING)
+        return WEFT_ERR_NOT_INIT;
+    return WEFT_OK;
 }
 
-/* Callback/TLS-fini dispatch during teardown may pin a context that is
- * already LIVE|CLOSING (before callback state destruction), but never a fully
- * unloaded/reloaded one. */
 int weft_runtime_ctx_pin_callback(weft_ctx *w)
 {
-    uint32_t s;
     if (w != &g_singleton_ctx)
         return WEFT_ERR_NOT_INIT;
-    s = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);
-    for (;;) {
-        if (!(s & WEFT_CTX_STATE_LIVE))
-            return WEFT_ERR_NOT_INIT;
-        if ((s >> WEFT_CTX_ACTIVE_SHIFT) >= WEFT_CTX_ACTIVE_MAX)
-            return WEFT_ERR_BUSY;
-        {
-            uint32_t next = s + WEFT_CTX_ACTIVE_INC;
-            if (__atomic_compare_exchange_n(&w->state, &s, next, 0,
-                                            __ATOMIC_ACQ_REL,
-                                            __ATOMIC_ACQUIRE))
-                return WEFT_OK;
-        }
-    }
+    if (!(__atomic_load_n(&w->state, __ATOMIC_ACQUIRE) & WEFT_CTX_STATE_LIVE))
+        return WEFT_ERR_NOT_INIT;
+    return WEFT_OK;
 }
 
 void weft_runtime_ctx_unpin(weft_ctx *w)
 {
-    if (w != &g_singleton_ctx)
-        return;
-    __atomic_fetch_sub(&w->state, WEFT_CTX_ACTIVE_INC, __ATOMIC_RELEASE);
+    (void)w;
 }
 
 int weft_runtime_ctx_is_closing(const weft_ctx *w)
@@ -921,14 +835,5 @@ int weft_runtime_ctx_is_closing(const weft_ctx *w)
     if (w != &g_singleton_ctx)
         return 1;
     return (__atomic_load_n(&w->state, __ATOMIC_ACQUIRE) &
-            WEFT_CTX_STATE_CLOSING) != 0;
-}
-
-unsigned int weft_runtime_ctx_active_count(const weft_ctx *w)
-{
-    uint32_t s;
-    if (w != &g_singleton_ctx)
-        return 0;
-    s = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);
-    return (unsigned int)(s >> WEFT_CTX_ACTIVE_SHIFT);
+            WEFT_CTX_STATE_UNLOADING) != 0;
 }

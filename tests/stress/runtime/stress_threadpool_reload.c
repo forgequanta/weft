@@ -21,7 +21,7 @@
 #include <unistd.h>
 
 #include "weft.h"
-#include "../callback/hostfunc_mock_engine.h"
+#include "runtime_mock_harness.h"
 
 #define NPOOL 4
 
@@ -177,7 +177,18 @@ int main(void)
     pthread_t tids[NPOOL];
     long cycles = stress_cycles();
     int inner = 4;
+    int exit_code = 0;
+    int bootstrap;
 
+    bootstrap = runtime_mock_harness_reexec("weft-runtime-threadpool",
+                                            &exit_code);
+    if (bootstrap > 0)
+        return exit_code;
+    if (bootstrap < 0) {
+        fprintf(stderr, "[FAIL] stress.threadpool_reload: cannot prepare mock "
+                        "engine layout\n");
+        return 2;
+    }
     alarm(60);
     g_hosts[0] = (const void *)&pool_hf0;
     g_hosts[1] = (const void *)&pool_hf1;

@@ -44,6 +44,7 @@
 
 #include "weft_engine.h"
 #include "loader/weft_loader.h"
+#include "weft_default_policy_table.h"
 
 /* ------------------------------------------------------------------------- */
 /* Small utilities                                                           */
@@ -561,15 +562,10 @@ static void add_missing_sym(Analysis *a, const char *library, const char *sym)
     m->symbol = xstrdup(sym);
 }
 
-/* Built-in guest library search directories (matches engine defaults). */
+/* Built-in guest library search directories (shared with the loader policy
+ * and engine default table via weft_default_policy_table.h). */
 static const char *const k_default_guest_dirs[] = {
-    "/lib/x86_64-linux-gnu",
-    "/usr/lib/x86_64-linux-gnu",
-    "/usr/x86_64-linux-gnu/lib",
-    "/usr/lib/box64-x86_64-linux-gnu",
-    "/opt/box64/lib64",
-    "/usr/gnemul/lat-x86_64/lib/x86_64-linux-gnu",
-    "/usr/gnemul/lat-x86_64/usr/lib/x86_64-linux-gnu",
+    WEFT_DEFAULT_LIBRARY_ABSOLUTE_DIR_LIST,
     NULL
 };
 

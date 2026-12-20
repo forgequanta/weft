@@ -74,17 +74,17 @@ Weft 加载器负责在 LoongArch64 进程中解析、加载、重定位和卸�
 - **WHEN** 库被 dynarec 翻译执行后正常 `dlclose` 且引用归零
 - **THEN** 关联 dynablock 被清理或失效，后续调用不访问已解除映射内存
 
-### Requirement: wrapped 与 emulated 库策略
+### Requirement: wrapped/emulated 单一策略路径
 
-引擎 SHALL 对每个 `DT_NEEDED` 库按显式策略选择 wrapped native 或 emulated x86：用户配置的 `forced_wrapped`/`forced_emulated` 优先；默认系统基础库（libc/libm/libpthread/libdl/librt 等）wrapped，应用自带 x86 库 emulated，X11/GL/ALSA 等可配置；wrapped 符号缺失时 MUST 尝试明确回退或报错，不得静默返回错误地址；库搜索路径 MUST 来自显式配置而非宿主 `LD_LIBRARY_PATH`/`LD_PRELOAD` 污染。
+引擎 SHALL 对每个 `DT_NEEDED` 库通过唯一显式策略路径选择 wrapped native 或 emulated x86：默认由与文档一致的静态分类表或核心注入的策略快照决定，不提供公开 `forced_wrapped`/`forced_emulated` 配置；wrapped 加载/符号失败不得静默回退到另一类别。库搜索路径 MUST 来自显式配置或默认搜索集，不得受宿主 `LD_LIBRARY_PATH`/`LD_PRELOAD` 污染。
 
-#### Scenario: 强制模拟与强制包装
-- **WHEN** 用户把某库加入 `forced_emulated` 或 `forced_wrapped` 并加载依赖它的 guest 库
-- **THEN** 该库按指定模式加载并解析符号
+#### Scenario: 默认策略与文档一致
+- **WHEN** 加载基础运行时库、应用自带 x86 库或显式策略指定类别的库
+- **THEN** 实际 wrapped/emulated 类别与文档化默认表及核心策略一致
 
-#### Scenario: 强制模拟绕过包装符号缺口
-- **WHEN** 默认 wrapped 库缺少 guest 所需符号且配置允许回退到 emulated 实现
-- **THEN** 引擎加载 emulated x86 库并成功解析符号，或在禁止回退时返回明确缺失符号错误
+#### Scenario: 不存在公开强制分类配置
+- **WHEN** 审查公开 API、配置结构、聚合文档与规格
+- **THEN** 不存在 `forced_wrapped`/`forced_emulated` 或等价未接入的强制分类承诺，真实加载只走单一策略路径
 
 #### Scenario: 宿主环境变量不污染
 - **WHEN** 宿主环境存在指向宿主库的 `LD_LIBRARY_PATH`/`LD_PRELOAD`

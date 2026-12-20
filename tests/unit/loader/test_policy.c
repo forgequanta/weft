@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include "loader/weft_loader.h"
+#include "weft_default_policy_table.h"
 
 static int g_failures = 0;
 static int g_checks = 0;
@@ -459,6 +460,75 @@ static void test_explicit_search_paths_only(void)
     rmdir(dir);
 }
 
+static void test_default_search_paths_contract(void)
+{
+    const char *paths = weft_loader_default_search_paths();
+    static const char *const abs_dirs[] = {
+        WEFT_DEFAULT_LIBRARY_ABSOLUTE_DIR_LIST,
+        NULL,
+    };
+    size_t i;
+
+    CHECK(paths != NULL);
+    if (paths == NULL)
+        return;
+    /* Documented default set, kept in the shared policy table header. */
+    CHECK(strcmp(paths,
+                 ".:lib:lib64:x86_64:bin64:libs64"
+                 ":/lib/x86_64-linux-gnu"
+                 ":/usr/lib/x86_64-linux-gnu"
+                 ":/usr/x86_64-linux-gnu/lib"
+                 ":/usr/lib/box64-x86_64-linux-gnu"
+                 ":/opt/box64/lib64"
+                 ":/usr/gnemul/lat-x86_64/lib/x86_64-linux-gnu"
+                 ":/usr/gnemul/lat-x86_64/usr/lib/x86_64-linux-gnu") == 0);
+    /* Split shared-header view: relative entries plus absolute dirs list. */
+    CHECK(strcmp(paths, WEFT_DEFAULT_LIBRARY_SEARCH_PATHS) == 0);
+    CHECK(strcmp(WEFT_DEFAULT_LIBRARY_SEARCH_PATHS,
+                 WEFT_DEFAULT_LIBRARY_RELATIVE_PATHS
+                 ":/lib/x86_64-linux-gnu"
+                 ":/usr/lib/x86_64-linux-gnu"
+                 ":/usr/x86_64-linux-gnu/lib"
+                 ":/usr/lib/box64-x86_64-linux-gnu"
+                 ":/opt/box64/lib64"
+                 ":/usr/gnemul/lat-x86_64/lib/x86_64-linux-gnu"
+                 ":/usr/gnemul/lat-x86_64/usr/lib/x86_64-linux-gnu") == 0);
+    CHECK(sizeof(abs_dirs) / sizeof(abs_dirs[0]) - 1 ==
+          WEFT_DEFAULT_LIBRARY_ABSOLUTE_DIR_COUNT);
+    CHECK(WEFT_DEFAULT_LIBRARY_ABSOLUTE_DIR_COUNT == 7);
+    for (i = 0; abs_dirs[i] != NULL; i++) {
+        CHECK(abs_dirs[i][0] == '/');
+        CHECK(strstr(paths, abs_dirs[i]) != NULL);
+    }
+    {
+        size_t xcount = 0;
+#define WEFT_TEST_COUNT_DIR(dir)                                             \
+    do {                                                                     \
+        xcount++;                                                            \
+        CHECK(strstr(paths, (dir)) != NULL);                                 \
+    } while (0);
+        WEFT_DEFAULT_LIBRARY_ABSOLUTE_DIRS(WEFT_TEST_COUNT_DIR)
+#undef WEFT_TEST_COUNT_DIR
+        CHECK(xcount == WEFT_DEFAULT_LIBRARY_ABSOLUTE_DIR_COUNT);
+    }
+    /* Policy decisions and default paths never reference removed public
+     * forced classification knobs. */
+    {
+        weft_loader_policy p;
+        char err[128];
+        CHECK(init_default_policy(&p) == WEFT_OK);
+        CHECK(weft_loader_decide(&p, "libxcb-render.so.0", NULL, err,
+                                 sizeof(err)) == WEFT_LOAD_DECISION_EMULATED);
+        CHECK(weft_loader_decide(&p, "libxcb-render-util.so.0", NULL, err,
+                                 sizeof(err)) == WEFT_LOAD_DECISION_EMULATED);
+        CHECK(weft_loader_decide(&p, "libstdc++.so.6", NULL, err,
+                                 sizeof(err)) == WEFT_LOAD_DECISION_EMULATED);
+        CHECK(weft_loader_decide(&p, "libc.so.6", NULL, err, sizeof(err)) ==
+              WEFT_LOAD_DECISION_WRAPPED);
+        weft_loader_policy_free(&p);
+    }
+}
+
 int main(void)
 {
     test_system_default_classification();
@@ -466,6 +536,7 @@ int main(void)
     test_invalid_inputs_and_errors();
     test_policy_lifecycle_paths();
     test_explicit_search_paths_only();
+    test_default_search_paths_contract();
 
     if (g_failures) {
         fprintf(stderr, "loader_policy: %d/%d checks FAILED\n", g_failures,

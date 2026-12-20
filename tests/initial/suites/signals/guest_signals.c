@@ -54,9 +54,9 @@ int guest_sigusr1_self_test(void)
     return (int)guest_usr1_count;
 }
 
-/* Task 6.1: install a guest SIGUSR1 handler and leave it installed (do not
- * restore the previous disposition).  Host must restore its original handler
- * when the engine is unloaded. */
+/* Install a guest SIGUSR1 handler and leave it installed (do not restore the
+ * previous disposition). Host must restore its original handler when the
+ * engine is unloaded. */
 static void guest_usr1_leave_handler(int sig)
 {
     (void)sig;
@@ -76,11 +76,11 @@ int guest_install_usr1_leave_handler(void)
     return 0;
 }
 
-/* Task 6.1: execute UD2 so box64 reaches EmitSignal(X64_SIGILL).  With no
- * guest handler, the host SA_SIGINFO handler must be chained with a valid
- * siginfo_t/ucontext_t (and must not be bypassed in host_dispatch mode).
- * Record the guest stack pointer and pin RAX so the host handler can verify
- * the ucontext carries guest register state, not Weft-internal addresses. */
+/* Execute UD2 so box64 reaches EmitSignal(X64_SIGILL). With no guest handler,
+ * the host SA_SIGINFO handler must be chained with a valid siginfo_t and
+ * ucontext_t (and must not be bypassed in host_dispatch mode). Record the
+ * guest stack pointer and pin RAX so the host handler can verify the ucontext
+ * carries guest register state, not Weft-internal addresses. */
 volatile unsigned long guest_ud2_rsp;
 
 __attribute__((noinline, visibility("default")))
@@ -93,9 +93,9 @@ void guest_exec_ud2(void)
                          ::: "rax", "memory");
 }
 
-/* Task 6.1 follow-up: guest writes an SA_SIGINFO disposition with a NULL
- * handler (Linux distinguishes this from plain SIG_DFL via the SA_SIGINFO
- * flag).  Unload must still restore the host's original handler. */
+/* Guest writes an SA_SIGINFO disposition with a NULL handler (Linux
+ * distinguishes this from plain SIG_DFL via the SA_SIGINFO flag). Unload must
+ * still restore the host's original handler. */
 __attribute__((noinline, visibility("default")))
 int guest_set_usr1_siginfo_null(void)
 {
@@ -114,9 +114,9 @@ static void guest_trap_dummy(int sig)
     (void)sig;
 }
 
-/* Task 6.1 follow-up: first let Weft save the host SIGTRAP disposition via a
- * guest modification, then restore guest SIGTRAP to SIG_DFL.  Used to check
- * host_dispatch chain fallback reads the host's live handler afterwards. */
+/* First let Weft save the host SIGTRAP disposition via a guest modification,
+ * then restore guest SIGTRAP to SIG_DFL. Used to check host_dispatch chain
+ * fallback reads the host's live handler afterwards. */
 __attribute__((noinline, visibility("default")))
 int guest_prepare_sigtrap_default(void)
 {

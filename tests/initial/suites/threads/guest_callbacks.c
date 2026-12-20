@@ -1,7 +1,7 @@
 /*
- * Guest fixture for frame-aware reservation / fini-TLS host callback tests.
- * It intentionally leaves probe_host_cb undefined; host runner registers it
- * via weft_register_hostfunc() before loading this DSO.
+ * Guest fixture for fini/TLS host-callback and nested-loader tests. It leaves
+ * probe_host_cb undefined; the host runner registers it via
+ * weft_register_hostfunc() before loading this DSO.
  */
 #define _GNU_SOURCE
 #include <pthread.h>

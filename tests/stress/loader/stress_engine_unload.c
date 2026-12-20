@@ -1,60 +1,48 @@
 /*
- * Task 7.2 stress fixture: 6.7/6.9 unload snapshot ownership/rollback paths
- * against the real embedded engine (unsanitized libweft-engine.so) with a
- * sanitized test harness.
+ * Stress fixture: legal load/dlopen/dlclose/unload resource release cycles
+ * against the real embedded engine (libweft.so + libweft-engine.so).
  *
- * Covers:
- *   - commit snapshot OOM fail-closed (WEFT_TEST_FORCE_OOM_UNLOADING_TRACK):
- *     close returns NOMEM, handle/stub stays usable, retry succeeds;
- *   - wrapped post-FreeBridge window: FIND_OWNER BUSY and root call rejected
- *     until commit cleanup, invalid close must not clear the snapshot;
- *   - owner CANCEL race: owner preflight reservation is canceled (test delay
- *     hook) while a worker starts a new final close that installs its own
- *     snapshot; the new snapshot remains effective in its post-FreeBridge
- *     window.
+ * The previous snapshot/OOM/CANCEL fault-injection cases depended on removed
+ * production WEFT_TEST_* hooks and private DI protocol requests. This fixture
+ * instead checks the legal lifecycle contract repeatedly: each cycle creates a
+ * context, opens a wrapped host library, resolves and calls a signature stub,
+ * closes the handle, unloads the context, and verifies the next cycle works
+ * cleanly. Overlapping close/unload with live calls is caller UB and is not
+ * exercised.
  *
- * TSan cannot coexist with the unsanitized box64 engine signal/JIT runtime in
- * the same process, so this fixture reports an explicit SKIP under TSan and is
- * covered by ASan+UBSan and plain runs plus pure-Weft TSan stress.
+ * The real box64 engine is unsanitized and conflicts with the TSan runtime;
+ * this fixture reports an explicit SKIP under TSan and runs under ASan+UBSan
+ * and plain builds.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
 #include <limits.h>
-#include <pthread.h>
-#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
-#include <time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
-#include "weft_engine.h"
+#include "weft.h"
 
 #ifndef WEFT_TEST_SKIP_RETURN_CODE
 #define WEFT_TEST_SKIP_RETURN_CODE 77
 #endif
 
-#define DI_PREFLIGHT_DLCLOSE 0x57454602
-#define DI_CANCEL_DLCLOSE 0x57454603
-#define DI_FIND_OWNER 0x57454605
-
-typedef struct engine_api {
+typedef struct weft_api {
     void *lib;
-    int (*init)(const weft_engine_config *, weft_engine **);
-    void (*cleanup)(weft_engine *);
-    void *(*dlopen_fn)(weft_engine *, const char *, int);
-    void *(*dlsym_fn)(weft_engine *, void *, const char *);
-    int (*dlclose_fn)(weft_engine *, void *);
-    int (*dlinfo_fn)(weft_engine *, void *, int, void *);
-    const char *(*dlerror_fn)(weft_engine *);
-    int (*call_fn)(weft_engine *, void *, weft_guest_regs *);
-} engine_api;
+    weft_ctx *(*load)(const weft_config *);
+    int (*unload)(weft_ctx *);
+    void *(*dlopen_fn)(weft_ctx *, const char *, int);
+    int (*dlclose_fn)(weft_ctx *, void *);
+    void *(*dlsym_sig)(weft_ctx *, void *, const char *, const char *);
+    const char *(*dlerror_fn)(weft_ctx *);
+} weft_api;
 
-static engine_api g_api;
-static int g_failures;
+static weft_api g_api;
 
 static int find_root(char *out, size_t cap)
 {
@@ -70,20 +58,21 @@ static int find_root(char *out, size_t cap)
     return 1;
 }
 
-static int load_engine_api(const char *root)
+static int load_api(const char *root, int *lib_opened)
 {
-    const char *envp = getenv("WEFT_ENGINE_PATH");
+    const char *envp = getenv("WEFT_LIBWEFT");
     char path[PATH_MAX];
     const char *cands[6];
     int n = 0;
 
+    *lib_opened = 0;
     memset(&g_api, 0, sizeof(g_api));
     if (envp && envp[0])
         cands[n++] = envp;
-    snprintf(path, sizeof(path), "%s/build/libweft-engine.so", root);
+    snprintf(path, sizeof(path), "%s/build/libweft.so", root);
     cands[n++] = path;
-    cands[n++] = "./libweft-engine.so";
-    cands[n++] = "libweft-engine.so";
+    cands[n++] = "./libweft.so";
+    cands[n++] = "build/libweft.so";
     cands[n] = NULL;
     for (int i = 0; cands[i]; i++) {
         g_api.lib = dlopen(cands[i], RTLD_NOW | RTLD_LOCAL);
@@ -92,25 +81,21 @@ static int load_engine_api(const char *root)
     }
     if (!g_api.lib)
         return 0;
-    g_api.init = (int (*)(const weft_engine_config *, weft_engine **))
-        dlsym(g_api.lib, "weft_engine_init");
-    g_api.cleanup = (void (*)(weft_engine *))
-        dlsym(g_api.lib, "weft_engine_cleanup");
-    g_api.dlopen_fn = (void *(*)(weft_engine *, const char *, int))
-        dlsym(g_api.lib, "weft_engine_dlopen");
-    g_api.dlsym_fn = (void *(*)(weft_engine *, void *, const char *))
-        dlsym(g_api.lib, "weft_engine_dlsym");
-    g_api.dlclose_fn = (int (*)(weft_engine *, void *))
-        dlsym(g_api.lib, "weft_engine_dlclose");
-    g_api.dlinfo_fn = (int (*)(weft_engine *, void *, int, void *))
-        dlsym(g_api.lib, "weft_engine_dlinfo");
-    g_api.dlerror_fn = (const char *(*)(weft_engine *))
-        dlsym(g_api.lib, "weft_engine_dlerror");
-    g_api.call_fn = (int (*)(weft_engine *, void *, weft_guest_regs *))
-        dlsym(g_api.lib, "weft_engine_call");
-    if (!g_api.init || !g_api.cleanup || !g_api.dlopen_fn ||
-        !g_api.dlsym_fn || !g_api.dlclose_fn || !g_api.dlinfo_fn ||
-        !g_api.dlerror_fn || !g_api.call_fn) {
+    *lib_opened = 1;
+    g_api.load = (weft_ctx *(*)(const weft_config *))
+        dlsym(g_api.lib, "weft_load");
+    g_api.unload = (int (*)(weft_ctx *))dlsym(g_api.lib, "weft_unload");
+    g_api.dlopen_fn = (void *(*)(weft_ctx *, const char *, int))
+        dlsym(g_api.lib, "weft_dlopen");
+    g_api.dlclose_fn = (int (*)(weft_ctx *, void *))
+        dlsym(g_api.lib, "weft_dlclose");
+    g_api.dlsym_sig =
+        (void *(*)(weft_ctx *, void *, const char *, const char *))
+            dlsym(g_api.lib, "weft_dlsym_with_signature");
+    g_api.dlerror_fn = (const char *(*)(weft_ctx *))
+        dlsym(g_api.lib, "weft_dlerror");
+    if (!g_api.load || !g_api.unload || !g_api.dlopen_fn ||
+        !g_api.dlclose_fn || !g_api.dlsym_sig || !g_api.dlerror_fn) {
         dlclose(g_api.lib);
         memset(&g_api, 0, sizeof(g_api));
         return 0;
@@ -118,261 +103,136 @@ static int load_engine_api(const char *root)
     return 1;
 }
 
-static int init_engine(weft_engine **out)
+static long stress_rounds(void)
 {
-    weft_engine_config cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.struct_size = sizeof(cfg);
-    cfg.abi_version = WEFT_ABI_VERSION;
-    cfg.dynarec = 0;
-    cfg.exit_policy = WEFT_EXIT_LINUX;
-    return g_api.init(&cfg, out);
+    const char *env = getenv("WEFT_STRESS_ITERS");
+    if (env != NULL && env[0] != '\0') {
+        char *end = NULL;
+        long v = strtol(env, &end, 10);
+        if (end != NULL && *end == '\0' && v > 0)
+            return v;
+    }
+    return 12;
 }
 
-struct close_arg {
-    weft_engine *e;
+static int run_cycle(long round)
+{
+    weft_ctx *w = g_api.load(NULL);
     void *h;
-    int retry_busy;
-    int rc;
-    int tries;
-};
+    void *stub;
+    int (*unlink_fn)(const char *) = NULL;
 
-static void *close_worker(void *opaque)
-{
-    struct close_arg *a = (struct close_arg *)opaque;
-    a->rc = -999;
-    a->tries = 0;
-    for (;;) {
-        int rc = g_api.dlclose_fn(a->e, a->h);
-        a->tries++;
-        if (rc == WEFT_OK) {
-            a->rc = WEFT_OK;
-            break;
-        }
-        if (a->retry_busy && rc == WEFT_ERR_BUSY && a->tries < 2000) {
-            usleep(2000);
-            continue;
-        }
-        a->rc = rc;
-        break;
-    }
-    return NULL;
-}
-
-static int test_oom_fail_closed(void)
-{
-    weft_engine *e = NULL;
-    void *h, *stub;
-
-    if (init_engine(&e) != WEFT_OK || !e)
-        return -1;
-    h = g_api.dlopen_fn(e, "librt.so.1", RTLD_NOW | RTLD_GLOBAL);
-    if (!h) {
-        g_api.cleanup(e);
-        return 77;
-    }
-    stub = g_api.dlsym_fn(e, h, "clock_nanosleep");
-    if (!stub) {
-        g_api.cleanup(e);
-        return 1;
-    }
-    setenv("WEFT_TEST_FORCE_OOM_UNLOADING_TRACK", "1", 1);
-    int oom_rc = g_api.dlclose_fn(e, h);
-    unsetenv("WEFT_TEST_FORCE_OOM_UNLOADING_TRACK");
-    if (oom_rc != WEFT_ERR_NOMEM) {
+    if (w == NULL) {
         fprintf(stderr,
-                "stress.loader.engine_unload.oom: close rc=%d expected %d\n",
-                oom_rc, WEFT_ERR_NOMEM);
-        g_api.cleanup(e);
+                "stress.loader.engine_unload: round %ld load failed: %s\n",
+                round, g_api.dlerror_fn(NULL) ? g_api.dlerror_fn(NULL)
+                                               : "(no dlerror)");
         return 1;
     }
-    if (g_api.dlsym_fn(e, h, "clock_nanosleep") == NULL) {
+    h = g_api.dlopen_fn(w, "librt.so.1", RTLD_NOW | RTLD_GLOBAL);
+    if (h == NULL) {
+        const char *err = g_api.dlerror_fn(w);
+        printf("[SKIP] stress.loader.engine_unload: wrapped librt.so.1 "
+               "unavailable: %s\n", err ? err : "(no dlerror)");
+        fflush(stdout);
+        g_api.unload(w);
+        return WEFT_TEST_SKIP_RETURN_CODE;
+    }
+    stub = g_api.dlsym_sig(w, h, "mq_unlink", "iFp");
+    if (stub == NULL) {
         fprintf(stderr,
-                "stress.loader.engine_unload.oom: stub/handle invalidated "
-                "after OOM\n");
-        g_api.cleanup(e);
+                "stress.loader.engine_unload: round %ld dlsym mq_unlink "
+                "failed\n", round);
+        g_api.dlclose_fn(w, h);
+        g_api.unload(w);
         return 1;
     }
-    int retry_rc = g_api.dlclose_fn(e, h);
-    if (retry_rc != WEFT_OK) {
+    memcpy(&unlink_fn, &stub, sizeof(unlink_fn));
+    if (unlink_fn("/weft-no-such-mqueue") == 0) {
         fprintf(stderr,
-                "stress.loader.engine_unload.oom: retry close rc=%d\n",
-                retry_rc);
-        g_api.cleanup(e);
+                "stress.loader.engine_unload: round %ld unexpected mq_unlink "
+                "success\n", round);
+        g_api.dlclose_fn(w, h);
+        g_api.unload(w);
         return 1;
     }
-    g_api.cleanup(e);
-    printf("[PASS] stress.loader.engine_unload.oom: snapshot OOM failed closed "
-           "and retry closed cleanly\n");
-    return 0;
-}
-
-static int test_post_free_window(void)
-{
-    weft_engine *e = NULL;
-    void *h, *bridge, *owner = (void *)0x1;
-    pthread_t th;
-    struct close_arg arg;
-
-    if (init_engine(&e) != WEFT_OK || !e)
-        return -1;
-    h = g_api.dlopen_fn(e, "librt.so.1", RTLD_NOW | RTLD_GLOBAL);
-    if (!h) {
-        g_api.cleanup(e);
-        return 77;
-    }
-    bridge = g_api.dlsym_fn(e, h, "clock_nanosleep");
-    if (!bridge) {
-        g_api.cleanup(e);
-        return 1;
-    }
-    setenv("WEFT_TEST_WRAPPED_POST_FREE_DELAY_MS", "500", 1);
-    memset(&arg, 0, sizeof(arg));
-    arg.e = e;
-    arg.h = h;
-    arg.rc = -999;
-    if (pthread_create(&th, NULL, close_worker, &arg) != 0) {
-        g_api.cleanup(e);
-        return 1;
-    }
-    usleep(120 * 1000);
-    int find_rc = g_api.dlinfo_fn(e, bridge, DI_FIND_OWNER, &owner);
-    weft_guest_regs regs;
-    memset(&regs, 0, sizeof(regs));
-    regs.rflags = 0x202;
-    int call_rc = g_api.call_fn(e, bridge, &regs);
-    int invalid_rc = g_api.dlclose_fn(e, (void *)(uintptr_t)0xdead1);
-    pthread_join(th, NULL);
-    unsetenv("WEFT_TEST_WRAPPED_POST_FREE_DELAY_MS");
-    if (arg.rc != WEFT_OK || find_rc != WEFT_ERR_BUSY ||
-        call_rc != WEFT_ERR_NOT_INIT || regs.rax != 0 ||
-        invalid_rc != WEFT_ERR_INVALID) {
+    if (g_api.dlclose_fn(w, h) != WEFT_OK) {
         fprintf(stderr,
-                "stress.loader.engine_unload.postfree: close=%d find=%d "
-                "call=%d rax=%llu invalid=%d\n",
-                arg.rc, find_rc, call_rc, (unsigned long long)regs.rax,
-                invalid_rc);
-        g_api.cleanup(e);
+                "stress.loader.engine_unload: round %ld dlclose failed\n",
+                round);
+        g_api.unload(w);
         return 1;
     }
-    h = g_api.dlopen_fn(e, "librt.so.1", RTLD_NOW | RTLD_GLOBAL);
-    if (!h || !g_api.dlsym_fn(e, h, "clock_nanosleep") ||
-        g_api.dlclose_fn(e, h) != WEFT_OK) {
+    if (g_api.unload(w) != WEFT_OK) {
         fprintf(stderr,
-                "stress.loader.engine_unload.postfree: reload/close failed\n");
-        g_api.cleanup(e);
+                "stress.loader.engine_unload: round %ld unload failed\n",
+                round);
         return 1;
     }
-    g_api.cleanup(e);
-    printf("[PASS] stress.loader.engine_unload.postfree: post-FreeBridge "
-           "snapshot window stayed fail-closed\n");
-    return 0;
-}
-
-static int test_owner_cancel_race(void)
-{
-    weft_engine *e = NULL;
-    void *h, *bridge, *owner = (void *)0x1;
-    pthread_t th;
-    struct close_arg arg;
-    int timeout = 2000;
-
-    if (init_engine(&e) != WEFT_OK || !e)
-        return -1;
-    h = g_api.dlopen_fn(e, "librt.so.1", RTLD_NOW | RTLD_GLOBAL);
-    if (!h) {
-        g_api.cleanup(e);
-        return 77;
-    }
-    bridge = g_api.dlsym_fn(e, h, "clock_nanosleep");
-    if (!bridge) {
-        g_api.cleanup(e);
-        return 1;
-    }
-    if (g_api.dlinfo_fn(e, h, DI_PREFLIGHT_DLCLOSE, &timeout) != WEFT_OK) {
-        fprintf(stderr,
-                "stress.loader.engine_unload.cancel: preflight failed\n");
-        g_api.cleanup(e);
-        return 1;
-    }
-    setenv("WEFT_TEST_WRAPPED_POST_FREE_DELAY_MS", "700", 1);
-    setenv("WEFT_TEST_CANCEL_CLEANUP_DELAY_MS", "200", 1);
-    memset(&arg, 0, sizeof(arg));
-    arg.e = e;
-    arg.h = h;
-    arg.retry_busy = 1;
-    arg.rc = -999;
-    if (pthread_create(&th, NULL, close_worker, &arg) != 0) {
-        g_api.cleanup(e);
-        return 1;
-    }
-    usleep(20 * 1000);
-    int cancel_rc = g_api.dlinfo_fn(e, h, DI_CANCEL_DLCLOSE, &timeout);
-    int invalid_rc = g_api.dlclose_fn(e, (void *)(uintptr_t)0xdead2);
-    int find_rc = g_api.dlinfo_fn(e, bridge, DI_FIND_OWNER, &owner);
-    weft_guest_regs regs;
-    memset(&regs, 0, sizeof(regs));
-    regs.rflags = 0x202;
-    int call_rc = g_api.call_fn(e, bridge, &regs);
-    pthread_join(th, NULL);
-    unsetenv("WEFT_TEST_WRAPPED_POST_FREE_DELAY_MS");
-    unsetenv("WEFT_TEST_CANCEL_CLEANUP_DELAY_MS");
-    if (cancel_rc != WEFT_OK || arg.rc != WEFT_OK ||
-        find_rc != WEFT_ERR_BUSY || call_rc != WEFT_ERR_NOT_INIT ||
-        regs.rax != 0 || invalid_rc != WEFT_ERR_INVALID) {
-        fprintf(stderr,
-                "stress.loader.engine_unload.cancel: cancel=%d close=%d "
-                "tries=%d find=%d call=%d rax=%llu invalid=%d\n",
-                cancel_rc, arg.rc, arg.tries, find_rc, call_rc,
-                (unsigned long long)regs.rax, invalid_rc);
-        g_api.cleanup(e);
-        return 1;
-    }
-    g_api.cleanup(e);
-    printf("[PASS] stress.loader.engine_unload.cancel: owner CANCEL race kept "
-           "new final-close snapshot active\n");
     return 0;
 }
 
 int main(void)
 {
     char root[PATH_MAX];
-    int rc;
+    long rounds;
+    pid_t pid;
+    int status = 0;
+    int lib_opened = 0;
 
 #if defined(__SANITIZE_THREAD__) && __SANITIZE_THREAD__
     printf("[SKIP] stress.loader.engine_unload: TSan runtime cannot coexist "
            "with unsanitized box64 engine signal/JIT path; covered by "
-           "ASan+UBSan/plain runs plus pure-Weft TSan snapshots stress\n");
+           "ASan+UBSan/plain runs plus the pure-Weft mock-engine "
+           "stress_loader_mock_lifecycle fixture under TSan\n");
     return WEFT_TEST_SKIP_RETURN_CODE;
 #endif
+    alarm(60);
     if (!find_root(root, sizeof(root))) {
         printf("[FAIL] stress.loader.engine_unload: cannot locate repo root\n");
         return 1;
     }
-    if (!load_engine_api(root)) {
-        printf("[SKIP] stress.loader.engine_unload: libweft-engine.so "
-               "unavailable\n");
-        return WEFT_TEST_SKIP_RETURN_CODE;
-    }
-    alarm(60);
-    rc = test_oom_fail_closed();
-    if (rc == 77) {
-        printf("[SKIP] stress.loader.engine_unload: wrapped librt.so.1 "
-               "unavailable\n");
-        dlclose(g_api.lib);
-        return WEFT_TEST_SKIP_RETURN_CODE;
-    }
-    if (rc != 0)
-        g_failures++;
-    if (rc == 0 && test_post_free_window() != 0)
-        g_failures++;
-    if (rc == 0 && test_owner_cancel_race() != 0)
-        g_failures++;
-    dlclose(g_api.lib);
-    if (g_failures != 0)
+    if (!load_api(root, &lib_opened)) {
+        if (!lib_opened) {
+            printf("[SKIP] stress.loader.engine_unload: libweft.so missing "
+                   "(set WEFT_LIBWEFT or provide %s/build/libweft.so)\n", root);
+            return WEFT_TEST_SKIP_RETURN_CODE;
+        }
+        printf("[FAIL] stress.loader.engine_unload: libweft.so missing required "
+               "public API symbols\n");
         return 1;
-    printf("[PASS] stress.loader.engine_unload: OOM/post-FreeBridge/owner "
-           "CANCEL snapshot stress\n");
-    fflush(stdout);
-    return 0;
+    }
+    rounds = stress_rounds();
+    fflush(NULL);
+    pid = fork();
+    if (pid < 0) {
+        printf("[FAIL] stress.loader.engine_unload: fork failed: %s\n",
+               strerror(errno));
+        dlclose(g_api.lib);
+        return 1;
+    }
+    if (pid == 0) {
+        int fail = 0;
+        for (long r = 0; r < rounds && fail == 0; r++)
+            fail = run_cycle(r);
+        if (fail != 0)
+            _exit(fail == WEFT_TEST_SKIP_RETURN_CODE ? fail : 1);
+        printf("[PASS] stress.loader.engine_unload: %ld legal "
+               "load/dlopen/dlclose/unload cycles\n", rounds);
+        fflush(stdout);
+        _exit(0);
+    }
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            status = -1;
+            break;
+        }
+    }
+    dlclose(g_api.lib);
+    if (status < 0 || !WIFEXITED(status)) {
+        printf("[FAIL] stress.loader.engine_unload: child status=0x%x\n",
+               status);
+        return 1;
+    }
+    return WEXITSTATUS(status);
 }

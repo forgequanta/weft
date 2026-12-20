@@ -11,49 +11,12 @@
 
 #define WEFT_LOADER_PATH_MAX 4096
 
-/*
- * Built-in wrapped libraries: base runtimes with a box64 wrapped backend and
- * the X11/xcb/GL/ALSA/audio/Vulkan host-native family. libstdc++ and libgcc_s
- * have no wrapped backend and are intentionally classified as emulated.
- *
- * libxcb-render and libxcb-render-util are intentionally emulated because
- * their box64 wrapped tables are incomplete (for example libcairo requires
- * xcb_render_* symbols absent from the wrapped libxcb-render export set).
- *
- * The same table and strict matching rule (".so" optionally followed by
- * ".digits" components) lives in third_party/box64/src/box64context.c for the
- * engine's no-hook default; keep them identical (locked by the loader suite
- * direct-engine-vs-policy comparison test).
- */
+/* Shared with third_party/box64/src/box64context.c so the loader policy and
+ * the engine's no-hook default cannot drift apart. */
+#include "weft_default_policy_table.h"
+
 static const char *const k_default_wrapped[] = {
-    "libc.so",          "libm.so",          "libpthread.so",
-    "libdl.so",         "librt.so",         "ld-linux-x86-64.so",
-    "libresolv.so",     "libutil.so",       "libanl.so",
-    "libcrypt.so",      "libnsl.so",        "libmvec.so",
-    "libatomic.so",     "libbsd.so",
-    "libX11.so",        "libXext.so",       "libXrender.so",
-    "libXrandr.so",     "libXfixes.so",     "libXcursor.so",
-    "libXi.so",         "libXinerama.so",   "libXxf86vm.so",
-    "libXft.so",        "libXss.so",        "libXpm.so",
-    "libXau.so",        "libXdmcp.so",      "libX11-xcb.so",
-    "libXtst.so",       "libXt.so",         "libXaw.so",
-    "libXcomposite.so", "libXdamage.so",    "libXpresent.so",
-    "libXmu.so",        "libSM.so",         "libICE.so",
-    "libxkbcommon.so",  "libxkbcommon-x11.so",
-    "libxkbfile.so",    "libxkbregistry.so",
-    "libxcb.so",        "libxcb-cursor.so", "libxcb-xfixes.so",
-    "libxcb-shape.so",  "libxcb-shm.so",    "libxcb-randr.so",
-    "libxcb-present.so", "libxcb-image.so", "libxcb-keysyms.so",
-    "libxcb-xtest.so",  "libxcb-glx.so",    "libxcb-dri2.so",
-    "libxcb-dri3.so",   "libxcb-icccm.so",  "libxcb-util.so",
-    "libxcb-res.so",
-    "libxcb-sync.so",   "libxcb-xinerama.so", "libxcb-xinput.so",
-    "libxcb-xkb.so",
-    "libGL.so",         "libGLX.so",        "libGLX_nvidia.so",
-    "libEGL.so",        "libGLESv2.so",     "libGLU.so",
-    "libOpenGL.so",     "libasound.so",     "libpulse.so",
-    "libpulse-simple.so", "libpulse-mainloop-glib.so",
-    "libvulkan.so",     "libtcmalloc_minimal.so",
+    WEFT_DEFAULT_WRAPPED_LIB_TOKENS
 };
 
 /* ------------------------------------------------------------------------- */
@@ -284,14 +247,7 @@ weft_load_decision weft_loader_decide(const weft_loader_policy *policy,
 
 const char *weft_loader_default_search_paths(void)
 {
-    return ".:lib:lib64:x86_64:bin64:libs64"
-           ":/lib/x86_64-linux-gnu"
-           ":/usr/lib/x86_64-linux-gnu"
-           ":/usr/x86_64-linux-gnu/lib"
-           ":/usr/lib/box64-x86_64-linux-gnu"
-           ":/opt/box64/lib64"
-           ":/usr/gnemul/lat-x86_64/lib/x86_64-linux-gnu"
-           ":/usr/gnemul/lat-x86_64/usr/lib/x86_64-linux-gnu";
+    return WEFT_DEFAULT_LIBRARY_SEARCH_PATHS;
 }
 
 static int is_regular_file(const char *path)

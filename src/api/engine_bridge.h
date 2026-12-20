@@ -4,11 +4,14 @@
 /*
  * Centralized libweft-engine.so loader and function table (task 2.2 / D2).
  *
- * The bridge resolves all 13 engine entry points as one unit. The table is
- * published as resolved only after every symbol has been found; failed
- * resolutions are never permanently cached and can be retried by a later call.
- * Once resolved, the cached table is reused by context/loader/callback/signal
- * without performing any additional dlopen().
+ * The bridge resolves all 13 engine entry points as one unit. The engine is
+ * loaded deterministically from $ORIGIN/libweft-engine.so (the directory of
+ * this library, via the anchor below); there is no weak-symbol fallback and no
+ * generic dlopen() search path, so host LD_LIBRARY_PATH cannot redirect it.
+ * The table is published as resolved only after every symbol has been found;
+ * failed resolutions are never permanently cached and can be retried by a
+ * later call. Once resolved, the cached table is reused by
+ * context/loader/callback/signal without performing any additional dlopen().
  */
 
 #include <signal.h>
@@ -17,6 +20,7 @@
 #include <ucontext.h>
 
 #include "weft_engine.h"
+#include "weft_engine_protocol.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -52,6 +56,22 @@ int weft_engine_bridge_resolve(weft_engine_fns *out, char *errbuf,
  * Returns 1 and copies the table if resolved, otherwise returns 0 without
  * attempting dlopen. */
 int weft_engine_bridge_try_get(weft_engine_fns *out);
+
+/* Typed private-protocol operations layered over the resolved engine table.
+ * These validate/initialize the versioned request structs from
+ * weft_engine_protocol.h and must be used instead of direct dlinfo requests
+ * with ad-hoc integer codes.
+ *
+ * find_owner_ex returns the owning handle in *owner_out and the
+ * WEFT_ENGINE_FIND_OWNER_RESULT_* bits in *flags_out (zero when no special
+ * retention indication is reported); on failure both outputs are cleared.
+ * find_owner is the convenience wrapper that ignores result flags. */
+int weft_engine_bridge_find_owner_ex(const weft_engine_fns *fns,
+                                     weft_engine *e, const void *entry,
+                                     void **owner_out, uint32_t *flags_out);
+int weft_engine_bridge_find_owner(const weft_engine_fns *fns,
+                                  weft_engine *e, const void *entry,
+                                  void **owner_out);
 
 /* Last resolution error text for the current thread (never NULL). */
 const char *weft_engine_bridge_last_error(void);

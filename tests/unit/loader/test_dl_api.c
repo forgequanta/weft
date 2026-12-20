@@ -137,38 +137,41 @@ static void test_tls_error_semantics(void)
     CHECK(weft_dlapi_error_is_set(NULL) == 0);
     CHECK(weft_dlapi_error_get(NULL) == NULL);
 
-    /* Per-context isolation within one thread. */
+    /* Bounded slots: NULL uses the global slot; all non-NULL context pointers
+     * map to the single singleton-context slot without dereferencing them.
+     * Global and context errors stay isolated within one thread. */
     CHECK(weft_dlapi_error_init(a) == WEFT_OK);
     CHECK(weft_dlapi_error_init(b) == WEFT_OK);
+    CHECK(weft_dlapi_error_set(NULL, "global-slot") == WEFT_OK);
     CHECK(weft_dlapi_error_set(a, "alpha-%d", 1) == WEFT_OK);
-    CHECK(weft_dlapi_error_set(b, "beta-%d", 2) == WEFT_OK);
+    CHECK(strcmp(weft_dlapi_error_peek(NULL), "global-slot") == 0);
     CHECK(strcmp(weft_dlapi_error_peek(a), "alpha-1") == 0);
-    CHECK(strcmp(weft_dlapi_error_peek(b), "beta-2") == 0);
-    CHECK(strcmp(weft_dlapi_error_get(a), "alpha-1") == 0);
-    CHECK(weft_dlapi_error_get(a) == NULL);
-    CHECK(strcmp(weft_dlapi_error_get(b), "beta-2") == 0);
+    /* Another non-NULL pointer observes the same bounded context slot. */
+    CHECK(strcmp(weft_dlapi_error_peek(b), "alpha-1") == 0);
+    CHECK(weft_dlapi_error_set(b, "beta-%d", 2) == WEFT_OK);
+    CHECK(strcmp(weft_dlapi_error_peek(a), "beta-2") == 0);
+    CHECK(strcmp(weft_dlapi_error_get(a), "beta-2") == 0);
     CHECK(weft_dlapi_error_get(b) == NULL);
+    CHECK(strcmp(weft_dlapi_error_get(NULL), "global-slot") == 0);
     CHECK(weft_dlapi_error_get(NULL) == NULL);
 
     /* Invalid formats are rejected without crashing. */
     CHECK(weft_dlapi_error_set(a, NULL) == WEFT_ERR_INVALID);
     CHECK(weft_dlapi_error_set_text(a, NULL) == WEFT_ERR_INVALID);
 
-    /* Destroy clears the current thread's slot and invalidates the context. */
+    /* Destroy clears the current thread's context slot (not global). */
     CHECK(weft_dlapi_error_set(a, "old-context-error") == WEFT_OK);
+    CHECK(weft_dlapi_error_set(NULL, "global-kept") == WEFT_OK);
     weft_dlapi_error_destroy(a);
     CHECK(weft_dlapi_error_get(a) == NULL);
     CHECK(weft_dlapi_error_peek(a) == NULL);
+    CHECK(strcmp(weft_dlapi_error_get(NULL), "global-kept") == 0);
 
-    /* Re-initializing the same opaque pointer gets a fresh generation. */
+    /* Re-initializing the same opaque pointer starts with an empty slot. */
     CHECK(weft_dlapi_error_init(a) == WEFT_OK);
     CHECK(weft_dlapi_error_get(a) == NULL);
     CHECK(weft_dlapi_error_set(a, "new-context-error") == WEFT_OK);
     CHECK(strcmp(weft_dlapi_error_get(a), "new-context-error") == 0);
-    /* Destroying A does not affect B. */
-    CHECK(weft_dlapi_error_set(b, "still-here") == WEFT_OK);
-    weft_dlapi_error_destroy(a);
-    CHECK(strcmp(weft_dlapi_error_get(b), "still-here") == 0);
     weft_dlapi_error_destroy(b);
     weft_dlapi_error_destroy(b); /* idempotent */
     weft_dlapi_error_destroy(NULL);
@@ -295,7 +298,7 @@ static void test_handle_validation(void)
 static void test_dlinfo_forwarding(void)
 {
     const weft_ctx *ctx = fake_ctx(&marker_a);
-    const weft_ctx *no_ops_ctx = fake_ctx(&marker_b);
+    const weft_ctx *no_ops_ctx = NULL;
     void *h1 = (void *)(uintptr_t)0x1000;
     void *h2 = (void *)(uintptr_t)0x2000;
     void *unknown = (void *)(uintptr_t)0xBEEF;
@@ -415,7 +418,7 @@ static void test_dlinfo_forwarding(void)
 static void test_dlsym_forwarding(void)
 {
     const weft_ctx *ctx = fake_ctx(&marker_a);
-    const weft_ctx *no_ops_ctx = fake_ctx(&marker_b);
+    const weft_ctx *no_ops_ctx = NULL;
     void *h1 = (void *)(uintptr_t)0x1000;
     void *unknown = (void *)(uintptr_t)0xDEAD;
     void *sym;

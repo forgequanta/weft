@@ -18,12 +18,16 @@
 #include <sched.h>
 #include <signal.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+extern int __register_atfork(void (*)(void), void (*)(void),
+                             void (*)(void), void *);
 
 /* ------------------------------------------------------------------------- */
 /* Basic guest functions used to prove guest code keeps working after fork.  */
@@ -253,6 +257,310 @@ int guest_atfork_pthread(void)
 int guest_atfork_register(void)
 {
     return reg_atfork_order(1);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Concurrent atfork registration/fork stress and lib-unload removal.        */
+/* ------------------------------------------------------------------------- */
+
+static void stress_noop(void) {}
+static volatile int stress_stop;
+static volatile int stress_fork_ready;
+static int stress_callbacks_registered;
+
+static void stress_prepare_reregister(void)
+{
+    __register_atfork(NULL, NULL, stress_noop, NULL);
+}
+static void stress_parent_reregister(void)
+{
+    __register_atfork(NULL, NULL, stress_noop, NULL);
+}
+/* Runs in the forked child. Re-registering exercises the atfork table lock
+ * after fork; a stale inherited lock would deadlock this child. */
+static void stress_child_reregister(void)
+{
+    __register_atfork(NULL, NULL, stress_noop, NULL);
+}
+
+static int write_sync_byte(int fd, char c)
+{
+    ssize_t r;
+    do {
+        r = write(fd, &c, 1);
+    } while (r < 0 && errno == EINTR);
+    return r == 1 ? 0 : -1;
+}
+
+static void wait_sync_byte(int fd)
+{
+    char c;
+    ssize_t r;
+    do {
+        r = read(fd, &c, 1);
+    } while (r < 0 && errno == EINTR);
+}
+
+/* Register a large batch of callbacks owned by an external library handle
+ * (raw guest address supplied by the host). All callbacks are NULL so fork
+ * traversal/removal stress does not require executing foreign library code. */
+int guest_atfork_register_burst(uint64_t handle, int count)
+{
+    int i;
+    for (i = 0; i < count; i++) {
+        int rc = __register_atfork(NULL, NULL, NULL, (void *)(uintptr_t)handle);
+        if (rc != 0)
+            return rc;
+    }
+    return 0;
+}
+
+/* Observable callbacks owned by an external dummy library handle. */
+static int owner_pipe[2] = { -1, -1 };
+static volatile int owner_prep_seen;
+static volatile int owner_parent_seen;
+
+static void owner_prep_cb(void)
+{
+    owner_prep_seen = 1;
+    if (owner_pipe[1] >= 0)
+        (void)write_sync_byte(owner_pipe[1], 'p');
+}
+static void owner_parent_cb(void)
+{
+    owner_parent_seen = 1;
+    if (owner_pipe[1] >= 0)
+        (void)write_sync_byte(owner_pipe[1], 'P');
+}
+static void owner_child_cb(void)
+{
+    if (owner_pipe[1] >= 0)
+        (void)write_sync_byte(owner_pipe[1], 'c');
+}
+
+int guest_atfork_owner_marker_register(uint64_t handle)
+{
+    int rc;
+    if (owner_pipe[0] >= 0) {
+        close(owner_pipe[0]);
+        close(owner_pipe[1]);
+    }
+    owner_pipe[0] = owner_pipe[1] = -1;
+    owner_prep_seen = 0;
+    owner_parent_seen = 0;
+    if (pipe(owner_pipe) != 0)
+        return -1;
+    rc = __register_atfork(owner_prep_cb, owner_parent_cb, owner_child_cb,
+                           (void *)(uintptr_t)handle);
+    if (rc != 0) {
+        close(owner_pipe[0]);
+        close(owner_pipe[1]);
+        owner_pipe[0] = owner_pipe[1] = -1;
+        return rc;
+    }
+    return 0;
+}
+
+int guest_atfork_owner_marker_reset(void)
+{
+    if (owner_pipe[0] >= 0) {
+        close(owner_pipe[0]);
+        close(owner_pipe[1]);
+    }
+    owner_pipe[0] = owner_pipe[1] = -1;
+    owner_prep_seen = 0;
+    owner_parent_seen = 0;
+    if (pipe(owner_pipe) != 0)
+        return -1;
+    return 0;
+}
+
+int guest_atfork_owner_marker_verify_removed(void)
+{
+    int rd, wr;
+    pid_t pid;
+    int status = 0;
+    char buf[16];
+    ssize_t n;
+
+    if (owner_pipe[0] < 0 || owner_pipe[1] < 0)
+        return -1;
+    rd = owner_pipe[0];
+    wr = owner_pipe[1];
+    pid = fork();
+    if (pid < 0) {
+        close(rd);
+        close(wr);
+        owner_pipe[0] = owner_pipe[1] = -1;
+        return -2;
+    }
+    if (pid == 0)
+        _exit(0);
+    close(wr);
+    owner_pipe[0] = owner_pipe[1] = -1;
+    if (wait_child(pid, &status) != 0 ||
+        !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        close(rd);
+        return -3;
+    }
+    n = read(rd, buf, sizeof(buf));
+    close(rd);
+    if (owner_prep_seen || owner_parent_seen || n > 0)
+        return 1;
+    return 0;
+}
+
+typedef struct {
+    int iterations;
+    int use_register;
+    int failed;
+} reg_worker_arg;
+
+static void *reg_worker(void *p)
+{
+    reg_worker_arg *a = (reg_worker_arg *)p;
+    int i;
+
+    for (i = 0; i < a->iterations; i++) {
+        int rc;
+        if (__atomic_load_n(&stress_stop, __ATOMIC_ACQUIRE))
+            break;
+        if (a->use_register)
+            rc = __register_atfork(NULL, NULL, NULL, NULL);
+        else
+            rc = pthread_atfork(NULL, NULL, NULL);
+        if (rc != 0) {
+            __atomic_store_n(&a->failed, 1, __ATOMIC_RELEASE);
+            break;
+        }
+    }
+    return NULL;
+}
+
+typedef struct {
+    int iterations;
+    int failed;
+} fork_worker_arg;
+
+static void *fork_worker(void *p)
+{
+    fork_worker_arg *a = (fork_worker_arg *)p;
+    int i;
+    int ready_sent = 0;
+
+    for (i = 0; i < a->iterations; i++) {
+        pid_t pid;
+        int status = 0;
+        int wait_failed;
+        if (__atomic_load_n(&stress_stop, __ATOMIC_ACQUIRE))
+            break;
+        pid = fork();
+        if (pid < 0) {
+            __atomic_store_n(&a->failed, 1, __ATOMIC_RELEASE);
+            break;
+        }
+        if (pid == 0)
+            _exit(0);
+        wait_failed = wait_child(pid, &status) != 0 ||
+                      !WIFEXITED(status) || WEXITSTATUS(status) != 0;
+        if (!ready_sent) {
+            ready_sent = 1;
+            __atomic_add_fetch(&stress_fork_ready, 1, __ATOMIC_RELEASE);
+        }
+        if (wait_failed) {
+            __atomic_store_n(&a->failed, 1, __ATOMIC_RELEASE);
+            break;
+        }
+    }
+    if (!ready_sent)
+        __atomic_add_fetch(&stress_fork_ready, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+int guest_atfork_concurrent(int reg_threads, int reg_iters,
+                            int fork_threads, int fork_iters,
+                            int ready_fd, int release_fd)
+{
+    pthread_t reg_th[8];
+    pthread_t fork_th[4];
+    reg_worker_arg reg_args[8];
+    fork_worker_arg fork_args[4];
+    int reg_created = 0;
+    int fork_created = 0;
+    int i;
+    int failed = 0;
+    int create_err = 0;
+
+    if (reg_threads < 0 || reg_threads > 8 ||
+        fork_threads < 0 || fork_threads > 4)
+        return -1;
+    if (!stress_callbacks_registered) {
+        stress_callbacks_registered = 1;
+        __register_atfork(stress_prepare_reregister,
+                          stress_parent_reregister,
+                          stress_child_reregister, NULL);
+    }
+    __atomic_store_n(&stress_stop, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&stress_fork_ready, 0, __ATOMIC_RELEASE);
+    for (i = 0; i < reg_threads; i++) {
+        reg_args[i].iterations = reg_iters;
+        reg_args[i].use_register = i & 1;
+        reg_args[i].failed = 0;
+        if (pthread_create(&reg_th[i], NULL, reg_worker, &reg_args[i]) != 0) {
+            create_err = -2;
+            break;
+        }
+        reg_created++;
+    }
+    if (!create_err) {
+        for (i = 0; i < fork_threads; i++) {
+            fork_args[i].iterations = fork_iters;
+            fork_args[i].failed = 0;
+            if (pthread_create(&fork_th[i], NULL, fork_worker,
+                               &fork_args[i]) != 0) {
+                create_err = -3;
+                break;
+            }
+            fork_created++;
+        }
+    }
+    if (create_err) {
+        __atomic_store_n(&stress_stop, 1, __ATOMIC_RELEASE);
+        for (i = 0; i < reg_created; i++)
+            pthread_join(reg_th[i], NULL);
+        for (i = 0; i < fork_created; i++)
+            pthread_join(fork_th[i], NULL);
+        (void)write_sync_byte(ready_fd, 'E');
+        return create_err;
+    }
+    /* Wait until every fork worker completed its first fork and entered the
+     * loop before telling the host it may perform concurrent weft_dlclose. */
+    while (__atomic_load_n(&stress_fork_ready, __ATOMIC_ACQUIRE) <
+           fork_created)
+        sched_yield();
+    if (write_sync_byte(ready_fd, 'R') != 0) {
+        __atomic_store_n(&stress_stop, 1, __ATOMIC_RELEASE);
+        for (i = 0; i < reg_created; i++)
+            pthread_join(reg_th[i], NULL);
+        for (i = 0; i < fork_created; i++)
+            pthread_join(fork_th[i], NULL);
+        return -5;
+    }
+    wait_sync_byte(release_fd);
+    __atomic_store_n(&stress_stop, 1, __ATOMIC_RELEASE);
+    for (i = 0; i < reg_created; i++) {
+        pthread_join(reg_th[i], NULL);
+        if (__atomic_load_n(&reg_args[i].failed, __ATOMIC_ACQUIRE))
+            failed = 1;
+    }
+    for (i = 0; i < fork_created; i++) {
+        pthread_join(fork_th[i], NULL);
+        if (__atomic_load_n(&fork_args[i].failed, __ATOMIC_ACQUIRE))
+            failed = 1;
+    }
+    if (failed)
+        return -4;
+    return 0;
 }
 
 /* ------------------------------------------------------------------------- */

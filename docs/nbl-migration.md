@@ -128,8 +128,8 @@ rm -rf "$TMPD"
 | `A`（va_list）尾部 | guest x86 va_list → 宿主 va_list（标量/指针/浮点） | 相同方向支持标量/指针/提升后的浮点；聚合体与 `long double` 在 va_list 内返回 `WEFT_ERR_UNSUPPORTED` |
 | `NULL_TERMINATED` 策略 | 仅支持 `vaargs_type='p'`；`include_terminator=true` 把终止 NULL 作为额外 `p` 传入，`false` 扫描到 NULL 但不传终止符 | 语义一致；非 `'p'` 类型返回错误（不 abort）。C 语言 `va_arg` 直到 NULL 的消费函数必须用 `include_terminator=true`；`false` 仅在宿主按其它方式知道参数个数时使用 |
 | 参数省略/错误签名 | 非法签名/策略/c_signature 触发 `guarantee failed` + SIGABRT | 返回 `false`/`NULL` 并设置可读错误文本（`nbl_compat` 用 `weft_nbl_compat_last_error()`；运行时层写入日志/`weft_dlerror`），宿主进程不终止 |
-| `unregister_hostfunc` | 注销条目；未定义旧指针行为 | 注销后按名解析失败；旧 bridge 标记失效、不释放，旧 guest 指针调用安全失败且不会进入宿主函数；第二次注销返回失败 |
-| 生命周期 | `nbl_unload` 销毁实例 | `nbl_unload` 调 `weft_unload` 清理注册表/bridge/句柄；可再次 `nbl_load`；卸载后旧指针/旧桩安全失败（卸载时不得有并发 guest 调用） |
+| `unregister_hostfunc` | 注销条目；未定义旧指针行为 | 注销立即移除按名解析可见性并回收 entry/bridge 记录；再次注销返回失败；注销后再次注册可使用新条目；旧 guest 指针/旧 bridge 立即失效，再次调用属调用方 UB |
+| 生命周期 | `nbl_unload` 销毁实例 | `nbl_unload` 调 `weft_unload` 清理注册表/bridge/句柄；可再次 `nbl_load`；卸载后旧指针/旧桩立即失效（卸载时不得有并发 guest 调用，旧指针调用属调用方 UB） |
 
 说明：
 
@@ -203,20 +203,20 @@ tests/compat/test_nbl_shim_swap.sh --tamper   # 负向自检：篡改期望值�
   `shim_str_dup`/`shim_free_str`、`shim_ld_exact`（80-bit `D` 精度）、
   `shim_make_pair`/`shim_pair_sum`（结构体）、`shim_call_cb`（回调指针）；
 - 运行时错误路径：未知符号、非法签名、host→guest `V` 拒绝、非法回调签名、
-  NULL 参数、回调重复/冲突、注销后旧 guest 指针安全失败、`nbl_rt_shutdown()`
-  后重新 `nbl_rt_ensure()`；
+  NULL 参数、回调重复/冲突、注销后不再调用旧指针、注销后再次注册与新回调可用、
+  二次注销返回错误、`nbl_rt_shutdown()` 后重新 `nbl_rt_ensure()`；
 - `nbl_compat` Nbl 风格路径：`nbl_load`/`dlopen`/`dlsym_with_signature`/
   `method_stub`/`dlclose`/`nbl_unload`，按名称解析宿主导出函数与 hostdata 读写，
   `with_callback` / `with_callback_arg`（`V` 与 `A`）/ `NULL_TERMINATED`
   `include_terminator` 0/1、非法 `c_signature`/策略/索引错误不 abort、非法运行时
-  签名安全失败且不调用宿主、注销后安全失败与重复加载/卸载。
+  签名安全失败且不调用宿主、注销后解析可见性移除与重复加载/卸载。
 
 当前实测结果（`tests/compat/test_nbl_shim_swap.sh`）：
 
 ```text
 [PASS] shim.generated_wrapper
 [PASS] shim.runtime_errors
-[PASS] shim.callback_unregister_safe
+[PASS] shim.callback_unregister_contract
 [PASS] shim.shutdown_reload
 [PASS] compat.basic_and_symbols
 [PASS] compat.vaargs_callbacks
@@ -245,12 +245,12 @@ tests/compat/test_nbl_shim_swap.sh --tamper   # 负向自检：篡改期望值�
 
 - 生成式 wrapper 会把 `nbl_rt_resolve` 结果缓存在函数内静态变量中；正常运行期
   间应保持 `nbl_rt_ensure()` 上下文存活。`nbl_rt_shutdown()` 是测试/生命周期
-  辅助扩展，卸载后旧 wrapper 缓存桩按 Weft 契约安全失败，但不会自动重新解析，
-  因此不要在生成的 wrapper 仍被调用时关闭运行时；需要重载时由宿主丢弃旧 wrapper
-  或直接重新调用 `nbl_rt_resolve`。
+  辅助扩展，卸载后旧 wrapper 缓存桩立即失效（再次调用属调用方 UB），且不会自动
+  重新解析，因此不要在生成的 wrapper 仍被调用时关闭运行时；需要重载时由宿主
+  丢弃旧 wrapper 或直接重新调用 `nbl_rt_resolve`。
 - `nbl_compat` 的 `unregister_hostfunc` 按 entry 匹配（`name` 仅作诊断/匹配提示），
-  与 NBL 文档一致；已注销桥的调用是安全失败（返回值非原宿主结果），不应依赖
-  其具体返回值。
+  与 NBL 文档一致；已注销桥的旧指针立即失效，再次调用属调用方 UB，不作为安全
+  失败契约。
 - 调用 `weft_unload`/`nbl_unload` 时必须保证没有并发 guest 调用或回调正在执行；
   这是 Weft 的卸载契约。
 - `D` 标量已保留 80-bit 数值精度；含 `long double` 的聚合体在宿主调用桩/va_list

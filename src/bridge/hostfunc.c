@@ -169,8 +169,11 @@ int weft_hostfunc_unregister(weft_registry *reg, const void *entry,
                              const char *name)
 {
     int rc = weft_registry_unregister(reg, entry, name);
-    if (rc == WEFT_OK)
+    if (rc == WEFT_OK) {
+        /* The registry already unlinked and reclaimed the record; drop
+         * cached signature CIFs so no unregistration state remains. */
         weft_stub_cif_cache_clear();
+    }
     return rc;
 }
 

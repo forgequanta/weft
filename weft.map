@@ -1,3 +1,8 @@
+/*
+ * Public libweft.so ABI only (exactly 16 weft_* exports).
+ * Internal libweft-engine.so exports are maintained separately by
+ * packaging/verify_package.sh's explicit engine allowlist.
+ */
 {
     global:
         weft_load;

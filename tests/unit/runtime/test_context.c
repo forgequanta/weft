@@ -1,9 +1,10 @@
 /*
- * Unit tests for the Weft runtime context / error / log module (task 6.1).
+ * Unit tests for the Weft runtime context / error / log module.
  *
- * The test binary provides strong mock definitions of the weak engine hooks
- * used by src/runtime/context.c (weft_engine_init/cleanup/dlerror), so the
- * root weft_core target does not need to link libweft-engine.so.
+ * Engine loading is deterministic from $ORIGIN/libweft-engine.so. The test
+ * compiles a controlled mock engine into a temporary directory, copies itself
+ * beside it and re-executes from there, then resolves mock control variables
+ * from the loaded engine shared object via dlsym.
  */
 #define _GNU_SOURCE
 
@@ -25,6 +26,7 @@
 
 #include "loader/dl_api.h"
 #include "runtime/weft_runtime.h"
+#include "../../fixtures/mock_engine/mock_engine_test_helpers.h"
 
 static int g_failures = 0;
 static int g_checks = 0;
@@ -130,114 +132,233 @@ static int make_test_tmpdir(char *out, size_t cap, const char *prefix)
 }
 
 /* ------------------------------------------------------------------------- */
-/* Mock engine (strong definitions satisfy weak references in context.c)     */
+/* Controlled mock libweft-engine.so + re-exec from its $ORIGIN directory    */
 /* ------------------------------------------------------------------------- */
 
-static pthread_mutex_t g_mock_mu = PTHREAD_MUTEX_INITIALIZER;
-static int g_mock_token = 0x5EED;
-static int g_init_calls = 0;
-static int g_cleanup_calls = 0;
-static int g_live_engines = 0;
-static int g_last_cleanup_was_null = 0;
-static weft_engine *g_last_cleanup_engine = NULL;
+static const char g_mock_engine_src[] =
+    "#include \"weft.h\"\n"
+    "#include \"weft_engine.h\"\n"
+    "#include <pthread.h>\n"
+    "#include <stdio.h>\n"
+    "#include <string.h>\n"
+    "pthread_mutex_t g_mock_mu = PTHREAD_MUTEX_INITIALIZER;\n"
+    "int g_mock_token = 0x5EED;\n"
+    "int g_init_calls;\n"
+    "int g_cleanup_calls;\n"
+    "int g_live_engines;\n"
+    "int g_last_cleanup_was_null;\n"
+    "weft_engine *g_last_cleanup_engine;\n"
+    "weft_engine_config g_last_cfg;\n"
+    "int g_last_cfg_valid;\n"
+    "int g_last_lib_was_null;\n"
+    "int g_last_log_was_null;\n"
+    "char g_last_library_paths[512];\n"
+    "char g_last_log_path[512];\n"
+    "int g_mock_init_status = WEFT_OK;\n"
+    "int g_mock_init_fail_with_out;\n"
+    "int g_mock_init_out_null;\n"
+    "const char *g_mock_error_text;\n"
+    "static int s_mock_token;\n"
+    "int weft_engine_init(const weft_engine_config *cfg, weft_engine **out)\n"
+    "{\n"
+    "    int status;\n"
+    "    if (!cfg || cfg->struct_size != sizeof(weft_engine_config) ||\n"
+    "        cfg->abi_version != WEFT_ABI_VERSION) {\n"
+    "        g_mock_error_text = \"mock engine: invalid ABI handshake\";\n"
+    "        if (out) *out = NULL;\n"
+    "        return WEFT_ERR_INVALID;\n"
+    "    }\n"
+    "    pthread_mutex_lock(&g_mock_mu);\n"
+    "    g_init_calls++;\n"
+    "    g_last_cfg = *cfg;\n"
+    "    g_last_cfg_valid = 1;\n"
+    "    g_last_lib_was_null = (cfg->library_paths == NULL);\n"
+    "    g_last_log_was_null = (cfg->log_path == NULL);\n"
+    "    if (cfg->library_paths)\n"
+    "        snprintf(g_last_library_paths, sizeof(g_last_library_paths), \"%s\", cfg->library_paths);\n"
+    "    else g_last_library_paths[0] = '\\0';\n"
+    "    if (cfg->log_path)\n"
+    "        snprintf(g_last_log_path, sizeof(g_last_log_path), \"%s\", cfg->log_path);\n"
+    "    else g_last_log_path[0] = '\\0';\n"
+    "    status = g_mock_init_status;\n"
+    "    if (out) *out = NULL;\n"
+    "    if (status != WEFT_OK) {\n"
+    "        if (out && g_mock_init_fail_with_out) *out = (weft_engine *)(void *)&g_mock_token;\n"
+    "        pthread_mutex_unlock(&g_mock_mu);\n"
+    "        return status;\n"
+    "    }\n"
+    "    if (g_mock_init_out_null) { pthread_mutex_unlock(&g_mock_mu); return WEFT_OK; }\n"
+    "    if (!out) { pthread_mutex_unlock(&g_mock_mu); return WEFT_ERR_INVALID; }\n"
+    "    g_live_engines++;\n"
+    "    *out = (weft_engine *)(void *)&g_mock_token;\n"
+    "    pthread_mutex_unlock(&g_mock_mu);\n"
+    "    return WEFT_OK;\n"
+    "}\n"
+    "void weft_engine_cleanup(weft_engine *e)\n"
+    "{\n"
+    "    pthread_mutex_lock(&g_mock_mu);\n"
+    "    g_cleanup_calls++;\n"
+    "    g_last_cleanup_engine = e;\n"
+    "    if (!e) g_last_cleanup_was_null = 1;\n"
+    "    else if (e == (weft_engine *)(void *)&g_mock_token) {\n"
+    "        if (g_live_engines > 0) g_live_engines--;\n"
+    "    }\n"
+    "    pthread_mutex_unlock(&g_mock_mu);\n"
+    "}\n"
+    "const char *weft_engine_dlerror(weft_engine *e)\n"
+    "{ (void)e; return g_mock_error_text ? g_mock_error_text : \"mock engine error\"; }\n"
+    "void *weft_engine_dlopen(weft_engine *e, const char *p, int m)\n"
+    "{ (void)e; (void)p; (void)m; return (void *)&s_mock_token; }\n"
+    "void *weft_engine_dlsym(weft_engine *e, void *h, const char *n)\n"
+    "{ (void)e; (void)h; (void)n; return (void *)&s_mock_token; }\n"
+    "int weft_engine_dlclose(weft_engine *e, void *h)\n"
+    "{ (void)e; (void)h; return WEFT_OK; }\n"
+    "int weft_engine_dlinfo(weft_engine *e, void *h, int r, void *a)\n"
+    "{ (void)e; (void)h; (void)r; (void)a; return WEFT_OK; }\n"
+    "int weft_engine_call(weft_engine *e, void *en, weft_guest_regs *regs)\n"
+    "{ (void)e; (void)en; if (regs) regs->rax = 42; return WEFT_OK; }\n"
+    "void *weft_engine_make_callback_bridge(weft_engine *e, const void *he,\n"
+    "                                       const char *sig, uint32_t tok)\n"
+    "{ (void)e; (void)he; (void)sig; (void)tok; return (void *)&s_mock_token; }\n"
+    "int weft_engine_set_symbol_resolver(weft_engine *e, void *f, void *u)\n"
+    "{ (void)e; (void)f; (void)u; return WEFT_OK; }\n"
+    "int weft_engine_handle_signal(weft_engine *e, int s, siginfo_t *i, ucontext_t *u)\n"
+    "{ (void)e; (void)s; (void)i; (void)u; return WEFT_SIGNAL_HANDLED; }\n"
+    "int weft_engine_set_callback_dispatcher(weft_engine *e, weft_engine_callback_dispatch_fn f, void *u)\n"
+    "{ (void)e; (void)f; (void)u; return WEFT_OK; }\n"
+    "int weft_engine_invalidate_callback_bridge(weft_engine *e, const void *h, const char *s)\n"
+    "{ (void)e; (void)h; (void)s; return WEFT_OK; }\n";
 
-static weft_engine_config g_last_cfg;
-static int g_last_cfg_valid = 0;
-static int g_last_lib_was_null = 0;
-static int g_last_log_was_null = 0;
-static char g_last_library_paths[512];
-static char g_last_log_path[512];
+static void *g_mock_lib;
+static char g_context_dir[512];
+static pthread_mutex_t *p_g_mock_mu;
+static int *p_g_mock_token;
+static int *p_g_init_calls;
+static int *p_g_cleanup_calls;
+static int *p_g_live_engines;
+static int *p_g_last_cleanup_was_null;
+static weft_engine **p_g_last_cleanup_engine;
+static weft_engine_config *p_g_last_cfg;
+static int *p_g_last_cfg_valid;
+static int *p_g_last_lib_was_null;
+static int *p_g_last_log_was_null;
+static char (*p_g_last_library_paths)[512];
+static char (*p_g_last_log_path)[512];
+static int *p_g_mock_init_status;
+static int *p_g_mock_init_fail_with_out;
+static int *p_g_mock_init_out_null;
+static const char **p_g_mock_error_text;
 
-/* Failure injection controls. */
-static int g_mock_init_status = WEFT_OK;
-static int g_mock_init_fail_with_out = 0;
-static int g_mock_init_out_null = 0;
-static const char *g_mock_error_text = NULL;
+#define g_mock_mu (*p_g_mock_mu)
+#define g_mock_token (*p_g_mock_token)
+#define g_init_calls (*p_g_init_calls)
+#define g_cleanup_calls (*p_g_cleanup_calls)
+#define g_live_engines (*p_g_live_engines)
+#define g_last_cleanup_was_null (*p_g_last_cleanup_was_null)
+#define g_last_cleanup_engine (*p_g_last_cleanup_engine)
+#define g_last_cfg (*p_g_last_cfg)
+#define g_last_cfg_valid (*p_g_last_cfg_valid)
+#define g_last_lib_was_null (*p_g_last_lib_was_null)
+#define g_last_log_was_null (*p_g_last_log_was_null)
+#define g_last_library_paths (*p_g_last_library_paths)
+#define g_last_log_path (*p_g_last_log_path)
+#define g_mock_init_status (*p_g_mock_init_status)
+#define g_mock_init_fail_with_out (*p_g_mock_init_fail_with_out)
+#define g_mock_init_out_null (*p_g_mock_init_out_null)
+#define g_mock_error_text (*p_g_mock_error_text)
 
-/* Task 2.5 controls: deterministic blocking inside mock engine hooks,
- * captured callback dispatcher/token, cleanup reentry and lock-order probe. */
-enum {
-    MOCK_BLOCK_NONE = 0,
-    MOCK_BLOCK_DLOPEN = 1,
-    MOCK_BLOCK_DLSYM = 2,
-    MOCK_BLOCK_DLCLOSE = 3,
-    MOCK_BLOCK_CALL = 4,
-    MOCK_BLOCK_SIGNAL = 5,
-    MOCK_BLOCK_CALLBACK = 6
-};
-static pthread_mutex_t g_block_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_block_cv = PTHREAD_COND_INITIALIZER;
-static int g_block_op = MOCK_BLOCK_NONE;
-static int g_block_entered = 0;
-static int g_block_release = 0;
-
-static weft_engine_callback_dispatch_fn g_mock_dispatch_fn = NULL;
-static void *g_mock_dispatch_user = NULL;
-static const void *g_mock_bridge_entry = NULL;
-static char g_mock_bridge_sig[64];
-static uint32_t g_mock_bridge_token = 0;
-
-static int g_mock_cleanup_action = 0;
-static int g_mock_cleanup_reentered = 0;
-static int g_mock_dlclose_calls = 0;
-
-static pthread_mutex_t g_cleanup_reentry_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_cleanup_reentry_cv = PTHREAD_COND_INITIALIZER;
-static int g_cleanup_reentry_entered = 0;
-static int g_cleanup_reentry_allow = 0;
-static int g_cleanup_reentry_done = 0;
-static int g_cleanup_reentry_nested_nonnull = -1;
-
-static int g_mock_hook_reenter = 0;
-static int g_mock_hook_reenter_done = 0;
-static int g_mock_hook_reenter_rc = -999;
-static weft_ctx *g_mock_hook_ctx = NULL;
-static int g_mock_hook_data = 0x1234;
-
-static void mock_block_set(int op)
+static int bind_mock_engine_controls(void)
 {
-    pthread_mutex_lock(&g_block_mu);
-    g_block_op = op;
-    g_block_entered = 0;
-    g_block_release = 0;
-    pthread_mutex_unlock(&g_block_mu);
+    char path[1024];
+    void *lib;
+    const char *dir = getenv("WEFT_CONTEXT_DIR");
+    if (!dir || !dir[0])
+        return 0;
+    snprintf(g_context_dir, sizeof(g_context_dir), "%s", dir);
+    snprintf(path, sizeof(path), "%s/libweft-engine.so", dir);
+    lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!lib)
+        return 0;
+    g_mock_lib = lib;
+    p_g_mock_mu = (pthread_mutex_t *)dlsym(lib, "g_mock_mu");
+    p_g_mock_token = (int *)dlsym(lib, "g_mock_token");
+    p_g_init_calls = (int *)dlsym(lib, "g_init_calls");
+    p_g_cleanup_calls = (int *)dlsym(lib, "g_cleanup_calls");
+    p_g_live_engines = (int *)dlsym(lib, "g_live_engines");
+    p_g_last_cleanup_was_null = (int *)dlsym(lib, "g_last_cleanup_was_null");
+    p_g_last_cleanup_engine =
+        (weft_engine **)dlsym(lib, "g_last_cleanup_engine");
+    p_g_last_cfg = (weft_engine_config *)dlsym(lib, "g_last_cfg");
+    p_g_last_cfg_valid = (int *)dlsym(lib, "g_last_cfg_valid");
+    p_g_last_lib_was_null = (int *)dlsym(lib, "g_last_lib_was_null");
+    p_g_last_log_was_null = (int *)dlsym(lib, "g_last_log_was_null");
+    p_g_last_library_paths = (char (*)[512])dlsym(lib, "g_last_library_paths");
+    p_g_last_log_path = (char (*)[512])dlsym(lib, "g_last_log_path");
+    p_g_mock_init_status = (int *)dlsym(lib, "g_mock_init_status");
+    p_g_mock_init_fail_with_out =
+        (int *)dlsym(lib, "g_mock_init_fail_with_out");
+    p_g_mock_init_out_null = (int *)dlsym(lib, "g_mock_init_out_null");
+    p_g_mock_error_text = (const char **)dlsym(lib, "g_mock_error_text");
+    return p_g_mock_mu && p_g_mock_token && p_g_init_calls &&
+           p_g_cleanup_calls && p_g_live_engines &&
+           p_g_last_cleanup_was_null && p_g_last_cleanup_engine &&
+           p_g_last_cfg && p_g_last_cfg_valid && p_g_last_lib_was_null &&
+           p_g_last_log_was_null && p_g_last_library_paths &&
+           p_g_last_log_path && p_g_mock_init_status &&
+           p_g_mock_init_fail_with_out && p_g_mock_init_out_null &&
+           p_g_mock_error_text;
 }
 
-static void mock_block_release(void)
+static int write_text_file(const char *path, const char *text)
 {
-    pthread_mutex_lock(&g_block_mu);
-    g_block_release = 1;
-    pthread_cond_broadcast(&g_block_cv);
-    pthread_mutex_unlock(&g_block_mu);
+    FILE *f = fopen(path, "w");
+    if (!f)
+        return -1;
+    fputs(text, f);
+    if (fclose(f) != 0)
+        return -1;
+    return 0;
 }
 
-static void mock_block_wait_entered(void)
+static int bootstrap_context_harness(void)
 {
-    pthread_mutex_lock(&g_block_mu);
-    while (!g_block_entered)
-        pthread_cond_wait(&g_block_cv, &g_block_mu);
-    pthread_mutex_unlock(&g_block_mu);
-}
+    char tmpdir[512], src[1024], so[1024], bin[1024];
+    pid_t pid;
+    int status = 0;
 
-static void mock_block_maybe(int op)
-{
-    pthread_mutex_lock(&g_block_mu);
-    if (g_block_op == op) {
-        g_block_entered = 1;
-        pthread_cond_broadcast(&g_block_cv);
-        while (!g_block_release)
-            pthread_cond_wait(&g_block_cv, &g_block_mu);
+    if (!mock_make_tmpdir("weft_context_harness", tmpdir, sizeof(tmpdir)))
+        return 2;
+    snprintf(src, sizeof(src), "%s/mock_engine.c", tmpdir);
+    snprintf(so, sizeof(so), "%s/libweft-engine.so", tmpdir);
+    snprintf(bin, sizeof(bin), "%s/context_test", tmpdir);
+    if (write_text_file(src, g_mock_engine_src) != 0 ||
+        mock_compile_shared(src, so, "") != 0 ||
+        mock_copy_file("/proc/self/exe", bin) != 0) {
+        fprintf(stderr, "runtime_context: failed to prepare mock engine dir\n");
+        mock_remove_tree(tmpdir);
+        return 2;
     }
-    pthread_mutex_unlock(&g_block_mu);
-}
-
-static void mock_block_reset(void)
-{
-    pthread_mutex_lock(&g_block_mu);
-    g_block_op = MOCK_BLOCK_NONE;
-    g_block_entered = 0;
-    g_block_release = 0;
-    pthread_mutex_unlock(&g_block_mu);
+    fflush(NULL);
+    pid = fork();
+    if (pid < 0) {
+        mock_remove_tree(tmpdir);
+        return 2;
+    }
+    if (pid == 0) {
+        setenv("WEFT_CONTEXT_DIR", tmpdir, 1);
+        execl(bin, bin, (char *)NULL);
+        _exit(127);
+    }
+    if (waitpid(pid, &status, 0) != pid) {
+        mock_remove_tree(tmpdir);
+        return 2;
+    }
+    mock_remove_tree(tmpdir);
+    if (WIFEXITED(status))
+        return WEXITSTATUS(status);
+    if (WIFSIGNALED(status))
+        return 128 + WTERMSIG(status);
+    return 2;
 }
 
 static void mock_reset(void)
@@ -258,224 +379,7 @@ static void mock_reset(void)
     g_mock_init_fail_with_out = 0;
     g_mock_init_out_null = 0;
     g_mock_error_text = NULL;
-    g_mock_dispatch_fn = NULL;
-    g_mock_dispatch_user = NULL;
-    g_mock_bridge_entry = NULL;
-    g_mock_bridge_sig[0] = '\0';
-    g_mock_bridge_token = 0;
-    g_mock_cleanup_action = 0;
-    g_mock_cleanup_reentered = 0;
-    g_mock_dlclose_calls = 0;
-    pthread_mutex_lock(&g_cleanup_reentry_mu);
-    g_cleanup_reentry_entered = 0;
-    g_cleanup_reentry_allow = 0;
-    g_cleanup_reentry_done = 0;
-    g_cleanup_reentry_nested_nonnull = -1;
-    pthread_mutex_unlock(&g_cleanup_reentry_mu);
-    g_mock_hook_reenter = 0;
-    g_mock_hook_reenter_done = 0;
-    g_mock_hook_reenter_rc = -999;
-    g_mock_hook_ctx = NULL;
     pthread_mutex_unlock(&g_mock_mu);
-    mock_block_reset();
-}
-
-static void mock_snapshot_cfg_locked(const weft_engine_config *cfg)
-{
-    if (!cfg) {
-        g_last_cfg_valid = 0;
-        g_last_lib_was_null = 1;
-        g_last_log_was_null = 1;
-        return;
-    }
-    g_last_cfg = *cfg;
-    g_last_cfg_valid = 1;
-    g_last_lib_was_null = (cfg->library_paths == NULL);
-    g_last_log_was_null = (cfg->log_path == NULL);
-    if (cfg->library_paths)
-        snprintf(g_last_library_paths, sizeof(g_last_library_paths), "%s",
-                 cfg->library_paths);
-    else
-        g_last_library_paths[0] = '\0';
-    if (cfg->log_path)
-        snprintf(g_last_log_path, sizeof(g_last_log_path), "%s",
-                 cfg->log_path);
-    else
-        g_last_log_path[0] = '\0';
-}
-
-int weft_engine_init(const weft_engine_config *cfg, weft_engine **out)
-{
-    int status;
-
-    pthread_mutex_lock(&g_mock_mu);
-    g_init_calls++;
-    mock_snapshot_cfg_locked(cfg);
-    status = g_mock_init_status;
-    if (out)
-        *out = NULL;
-    if (status != WEFT_OK) {
-        if (out && g_mock_init_fail_with_out)
-            *out = (weft_engine *)(void *)&g_mock_token;
-        pthread_mutex_unlock(&g_mock_mu);
-        return status;
-    }
-    if (g_mock_init_out_null) {
-        pthread_mutex_unlock(&g_mock_mu);
-        return WEFT_OK;
-    }
-    if (!out) {
-        pthread_mutex_unlock(&g_mock_mu);
-        return WEFT_ERR_INVALID;
-    }
-    g_live_engines++;
-    *out = (weft_engine *)(void *)&g_mock_token;
-    pthread_mutex_unlock(&g_mock_mu);
-    return WEFT_OK;
-}
-
-void weft_engine_cleanup(weft_engine *e)
-{
-    int action;
-
-    pthread_mutex_lock(&g_mock_mu);
-    g_cleanup_calls++;
-    g_last_cleanup_engine = e;
-    if (!e) {
-        g_last_cleanup_was_null = 1;
-    } else if (e == (weft_engine *)(void *)&g_mock_token) {
-        if (g_live_engines > 0)
-            g_live_engines--;
-    }
-    action = g_mock_cleanup_action;
-    if (action)
-        g_mock_cleanup_action = 0;
-    pthread_mutex_unlock(&g_mock_mu);
-
-    if (action == 1) {
-        const char *err;
-        weft_ctx *nested;
-        g_mock_cleanup_reentered = 1;
-        /* fini/cleanup reentry: both calls must not deadlock. */
-        err = weft_dlerror(NULL);
-        (void)err;
-        nested = weft_load(NULL);
-        if (nested != NULL) {
-            /* Do not tear down recursively from inside cleanup; child exits
-             * immediately after the outer unload completes. */
-        }
-    }
-    if (action == 2) {
-        weft_ctx *nested;
-        pthread_mutex_lock(&g_cleanup_reentry_mu);
-        g_cleanup_reentry_entered = 1;
-        pthread_cond_broadcast(&g_cleanup_reentry_cv);
-        while (!g_cleanup_reentry_allow)
-            pthread_cond_wait(&g_cleanup_reentry_cv, &g_cleanup_reentry_mu);
-        pthread_mutex_unlock(&g_cleanup_reentry_mu);
-        nested = weft_load(NULL);
-        pthread_mutex_lock(&g_cleanup_reentry_mu);
-        g_cleanup_reentry_done = 1;
-        g_cleanup_reentry_nested_nonnull = nested != NULL;
-        pthread_cond_broadcast(&g_cleanup_reentry_cv);
-        pthread_mutex_unlock(&g_cleanup_reentry_mu);
-    }
-}
-
-const char *weft_engine_dlerror(weft_engine *e)
-{
-    (void)e;
-    return g_mock_error_text ? g_mock_error_text : "mock engine error";
-}
-
-/* Remaining 10 engine entry points so the centralized full-table bridge
- * resolves entirely from strong mock symbols in this unit-test binary. */
-static int s_mock_token;
-void *weft_engine_dlopen(weft_engine *e, const char *path, int mode)
-{
-    (void)e; (void)path; (void)mode;
-    mock_block_maybe(MOCK_BLOCK_DLOPEN);
-    return (void *)&s_mock_token;
-}
-void *weft_engine_dlsym(weft_engine *e, void *handle, const char *name)
-{
-    (void)e; (void)handle; (void)name;
-    mock_block_maybe(MOCK_BLOCK_DLSYM);
-    return (void *)&s_mock_token;
-}
-int weft_engine_dlclose(weft_engine *e, void *handle)
-{
-    (void)e; (void)handle;
-    pthread_mutex_lock(&g_mock_mu);
-    g_mock_dlclose_calls++;
-    pthread_mutex_unlock(&g_mock_mu);
-    mock_block_maybe(MOCK_BLOCK_DLCLOSE);
-    return WEFT_OK;
-}
-int weft_engine_dlinfo(weft_engine *e, void *handle, int req, void *arg)
-{
-    (void)e; (void)handle; (void)req; (void)arg;
-    return WEFT_OK;
-}
-int weft_engine_call(weft_engine *e, void *entry, weft_guest_regs *regs)
-{
-    (void)e; (void)entry;
-    mock_block_maybe(MOCK_BLOCK_CALL);
-    if (regs) regs->rax = 42;
-    return WEFT_OK;
-}
-void *weft_engine_make_callback_bridge(weft_engine *e, const void *host_entry,
-                                       const char *signature, uint32_t token)
-{
-    (void)e;
-    pthread_mutex_lock(&g_mock_mu);
-    g_mock_bridge_entry = host_entry;
-    if (signature)
-        snprintf(g_mock_bridge_sig, sizeof(g_mock_bridge_sig), "%s",
-                 signature);
-    else
-        g_mock_bridge_sig[0] = '\0';
-    g_mock_bridge_token = token;
-    pthread_mutex_unlock(&g_mock_mu);
-    return (void *)&s_mock_token;
-}
-int weft_engine_set_symbol_resolver(weft_engine *e, void *fn, void *user)
-{
-    (void)e; (void)fn; (void)user;
-    if (g_mock_hook_reenter && !g_mock_hook_reenter_done &&
-        g_mock_hook_ctx != NULL) {
-        g_mock_hook_reenter_done = 1;
-        /* Re-enter a callback API that normally takes g_cb_lock. If the
-         * module calls this hook while holding g_cb_lock, this self-deadlocks
-         * (must be invoked outside internal locks per D3). */
-        g_mock_hook_reenter_rc = weft_register_hostdata(
-            g_mock_hook_ctx, &g_mock_hook_data, "hook_reentry_data");
-    }
-    return WEFT_OK;
-}
-int weft_engine_handle_signal(weft_engine *e, int sig, siginfo_t *info,
-                              ucontext_t *uc)
-{
-    (void)e; (void)sig; (void)info; (void)uc;
-    mock_block_maybe(MOCK_BLOCK_SIGNAL);
-    return WEFT_SIGNAL_HANDLED;
-}
-int weft_engine_set_callback_dispatcher(
-    weft_engine *e, weft_engine_callback_dispatch_fn fn, void *user)
-{
-    (void)e;
-    pthread_mutex_lock(&g_mock_mu);
-    g_mock_dispatch_fn = fn;
-    g_mock_dispatch_user = user;
-    pthread_mutex_unlock(&g_mock_mu);
-    return WEFT_OK;
-}
-int weft_engine_invalidate_callback_bridge(weft_engine *e,
-                                           const void *host_entry,
-                                           const char *signature)
-{
-    (void)e; (void)host_entry; (void)signature;
-    return WEFT_OK;
 }
 
 static int mock_get_init_calls(void)
@@ -501,15 +405,6 @@ static int mock_get_live_engines(void)
     int v;
     pthread_mutex_lock(&g_mock_mu);
     v = g_live_engines;
-    pthread_mutex_unlock(&g_mock_mu);
-    return v;
-}
-
-static int mock_get_dlclose_calls(void)
-{
-    int v;
-    pthread_mutex_lock(&g_mock_mu);
-    v = g_mock_dlclose_calls;
     pthread_mutex_unlock(&g_mock_mu);
     return v;
 }
@@ -842,6 +737,61 @@ static void test_invalid_configs(void)
     }
 }
 
+static void test_config_abi_handshake_rejects(void)
+{
+    weft_config bad;
+    weft_ctx *active;
+    const char *err;
+    int init_before;
+    int i;
+
+    mock_reset();
+    active = weft_load(NULL);
+    CHECK(active != NULL);
+    if (!active)
+        return;
+    init_before = mock_get_init_calls();
+    CHECK(init_before == 1);
+
+    for (i = 0; i < 5; i++) {
+        memset(&bad, 0, sizeof(bad));
+        bad.struct_size = sizeof(bad);
+        bad.abi_version = WEFT_ABI_VERSION;
+        bad.dynarec = -1;
+        bad.exit_policy = WEFT_EXIT_LINUX;
+        switch (i) {
+        case 0:
+            bad.struct_size = 0;
+            break;
+        case 1:
+            bad.struct_size = sizeof(bad) - 1;
+            break;
+        case 2:
+            bad.struct_size = sizeof(bad) + 16;
+            break;
+        case 3:
+            bad.abi_version = WEFT_ABI_VERSION + 1u;
+            break;
+        default:
+            bad.abi_version = 0;
+            break;
+        }
+        CHECK(weft_load(&bad) == NULL);
+        err = weft_dlerror(NULL);
+        CHECK(err != NULL && err[0] != '\0');
+        if (err)
+            CHECK_STR_CONTAINS(err, "ABI handshake");
+        /* Rejected before engine init and without disturbing active context. */
+        CHECK(mock_get_init_calls() == init_before);
+        CHECK(weft_ctx_is_live(active) == 1);
+    }
+    CHECK(weft_error_set(active, "active-still-usable") == WEFT_OK);
+    CHECK_STR_CONTAINS(weft_error_get(active), "active-still-usable");
+    CHECK(weft_unload(active) == WEFT_OK);
+    CHECK(mock_get_cleanup_calls() == 1);
+    mock_reset();
+}
+
 static void test_reference_counting_and_stale_handles(void)
 {
     weft_ctx *w1;
@@ -887,23 +837,13 @@ static void test_reference_counting_and_stale_handles(void)
     CHECK(weft_ctx_is_live(w1) == 0);
     CHECK(weft_ctx_is_live(w2) == 0);
 
-    /* Reusing the retired handle before reload fails safely. */
-    CHECK(weft_unload(w2) != WEFT_OK);
-    CHECK_STR_CONTAINS(weft_dlerror(w2), "unknown or already unloaded");
-    CHECK(weft_dlerror(w2) == NULL);
-    CHECK(mock_get_cleanup_calls() == 1);
-    CHECK(mock_get_live_engines() == 0);
-
     /* NULL unload returns WEFT_ERR_INVALID and is observable via dlerror. */
     CHECK(weft_unload(NULL) == WEFT_ERR_INVALID);
     CHECK(weft_dlerror(NULL) != NULL);
     CHECK(weft_dlerror(NULL) == NULL);
 
-    /* Cleanup(NULL) is safe for the engine contract. */
-    weft_engine_cleanup(NULL);
-    CHECK(mock_get_cleanup_calls() == 2);
-    /* The runtime never calls cleanup(NULL) itself. */
-    CHECK(g_last_cleanup_was_null == 1);
+    /* The runtime never calls cleanup(NULL). */
+    CHECK(g_last_cleanup_was_null == 0);
     mock_reset();
 
     /* Repeated load/unload cycles remain stable. */
@@ -1637,15 +1577,12 @@ static void test_d1_reload_clears_stale_error(void)
     CHECK(w != NULL);
     if (!w)
         return;
+    /* Pending error keyed by the persistent singleton handle address must be
+     * cleared by a successful reload so it does not leak into the new
+     * instance. */
+    CHECK(weft_error_set(w, "stale-before-unload") == WEFT_OK);
     CHECK(weft_unload(w) == WEFT_OK);
 
-    /* Stale operation after final unload leaves an unconsumed TLS error keyed
-     * by the persistent handle address. */
-    CHECK(weft_unload(w) != WEFT_OK);
-    CHECK(weft_error_peek(w) != NULL);
-
-    /* Successful reload of the same singleton handle address must clear that
-     * stale error slot so it does not leak into the new instance. */
     w2 = weft_load(NULL);
     CHECK(w2 != NULL);
     if (w2) {
@@ -1809,757 +1746,7 @@ static void test_d1_singleton_long_cycles(void)
 }
 
 /* ------------------------------------------------------------------------- */
-/* Task 2.5 red contract (design D3): active pins / BUSY / lock order / fini  */
-/* ------------------------------------------------------------------------- */
-
-static void d3_run_forked(const char *label, int (*fn)(void *), void *arg)
-{
-    pid_t pid;
-    int status = 0;
-
-    fflush(NULL);
-    pid = fork();
-    if (pid < 0) {
-        fprintf(stderr, "runtime_context D3 RED: fork failed for %s\n", label);
-        CHECK(0);
-        return;
-    }
-    if (pid == 0) {
-        alarm(2);
-        _exit(fn(arg));
-    }
-    if (waitpid(pid, &status, 0) != pid) {
-        fprintf(stderr, "runtime_context D3 RED: waitpid failed for %s\n",
-                label);
-        CHECK(0);
-        return;
-    }
-    if (!(WIFEXITED(status) && WEXITSTATUS(status) == 0)) {
-        fprintf(stderr,
-                "runtime_context D3 RED: %s failed/hung "
-                "(exit=%d signal=%d)\n",
-                label,
-                WIFEXITED(status) ? WEXITSTATUS(status) : -1,
-                WIFSIGNALED(status) ? WTERMSIG(status) : 0);
-        g_checks++;
-        g_failures++;
-        return;
-    }
-    CHECK(1);
-}
-
-struct d3_op_thread {
-    int op;
-    weft_ctx *w;
-    void *handle;
-    void *stub;
-    void *result_ptr;
-    int rc;
-    int int_result;
-};
-
-static void *d3_op_thread_main(void *arg)
-{
-    struct d3_op_thread *t = (struct d3_op_thread *)arg;
-
-    switch (t->op) {
-    case MOCK_BLOCK_DLOPEN:
-        t->result_ptr = weft_dlopen(t->w, "mocklib.so", RTLD_NOW);
-        break;
-    case MOCK_BLOCK_DLSYM:
-        t->result_ptr = weft_dlsym(t->w, t->handle, "mock_symbol");
-        break;
-    case MOCK_BLOCK_DLCLOSE:
-        t->rc = weft_dlclose(t->w, t->handle);
-        break;
-    case MOCK_BLOCK_CALL: {
-        int (*fn)(int, int) = (int (*)(int, int))t->stub;
-        t->int_result = fn(3, 4);
-        break;
-    }
-    case MOCK_BLOCK_SIGNAL: {
-        siginfo_t si;
-        ucontext_t uc;
-        memset(&si, 0, sizeof(si));
-        memset(&uc, 0, sizeof(uc));
-        si.si_signo = SIGSEGV;
-        t->rc = weft_handle_signal(t->w, SIGSEGV, &si, &uc);
-        break;
-    }
-    default:
-        break;
-    }
-    return NULL;
-}
-
-struct d3_op_case {
-    int op;
-    const char *label;
-};
-
-static int d3_active_pin_child(void *arg)
-{
-    struct d3_op_case *c = (struct d3_op_case *)arg;
-    struct d3_op_thread th;
-    pthread_t tid;
-    weft_ctx *w;
-    int unload_rc;
-    int cleanup_after_unload;
-    int bad = 0;
-    int expected_op_ok = 1;
-
-    memset(&th, 0, sizeof(th));
-    mock_reset();
-    w = weft_load(NULL);
-    if (w == NULL)
-        return 2;
-    th.w = w;
-    th.op = c->op;
-
-    if (c->op == MOCK_BLOCK_DLSYM || c->op == MOCK_BLOCK_DLCLOSE ||
-        c->op == MOCK_BLOCK_CALL) {
-        th.handle = weft_dlopen(w, "mocklib.so", RTLD_NOW);
-        if (th.handle == NULL)
-            return 3;
-        if (c->op == MOCK_BLOCK_CALL) {
-            th.stub = weft_dlsym_with_signature(w, th.handle, "mock_fn",
-                                                "iFii");
-            if (th.stub == NULL)
-                return 4;
-        }
-    }
-
-    mock_block_set(c->op);
-    if (pthread_create(&tid, NULL, d3_op_thread_main, &th) != 0)
-        return 5;
-    mock_block_wait_entered();
-
-    /* Last-reference unload while the engine API operation is in flight must
-     * report BUSY and leave engine state intact. */
-    unload_rc = weft_unload(w);
-    cleanup_after_unload = mock_get_cleanup_calls();
-    if (unload_rc != WEFT_ERR_BUSY) {
-        fprintf(stderr,
-                "runtime_context D3 RED: in-flight %s unload returned %d "
-                "(expected WEFT_ERR_BUSY), cleanup_calls=%d\n",
-                c->label, unload_rc, cleanup_after_unload);
-        bad = 1;
-    }
-    if (cleanup_after_unload != 0) {
-        fprintf(stderr,
-                "runtime_context D3 RED: in-flight %s unload destroyed "
-                "engine (cleanup_calls=%d)\n",
-                c->label, cleanup_after_unload);
-        bad = 1;
-    }
-
-    mock_block_release();
-    pthread_join(tid, NULL);
-
-    /* The in-flight operation must have completed successfully. */
-    switch (c->op) {
-    case MOCK_BLOCK_DLOPEN:
-    case MOCK_BLOCK_DLSYM:
-        expected_op_ok = th.result_ptr != NULL;
-        break;
-    case MOCK_BLOCK_DLCLOSE:
-        expected_op_ok = (th.rc == WEFT_OK);
-        break;
-    case MOCK_BLOCK_CALL:
-        expected_op_ok = (th.int_result == 42);
-        break;
-    case MOCK_BLOCK_SIGNAL:
-        expected_op_ok = (th.rc == WEFT_SIGNAL_HANDLED);
-        break;
-    default:
-        expected_op_ok = 0;
-        break;
-    }
-    if (!expected_op_ok) {
-        fprintf(stderr,
-                "runtime_context D3 RED: in-flight %s operation failed after "
-                "concurrent unload (ptr=%p rc=%d int=%d)\n",
-                c->label, th.result_ptr, th.rc, th.int_result);
-        bad = 1;
-    }
-
-    /* After the operation returns, the final unload should succeed. */
-    unload_rc = weft_unload(w);
-    if (unload_rc != WEFT_OK) {
-        fprintf(stderr,
-                "runtime_context D3 RED: post-operation unload for %s "
-                "returned %d (expected WEFT_OK)\n",
-                c->label, unload_rc);
-        bad = 1;
-    }
-    if (mock_get_cleanup_calls() != 1) {
-        fprintf(stderr,
-                "runtime_context D3 RED: post-operation %s cleanup_calls=%d "
-                "(expected 1)\n",
-                c->label, mock_get_cleanup_calls());
-        bad = 1;
-    }
-    return bad ? 20 : 0;
-}
-
-static void test_d3_active_operation_pins(void)
-{
-    static const struct d3_op_case cases[] = {
-        { MOCK_BLOCK_DLOPEN, "loader dlopen" },
-        { MOCK_BLOCK_DLSYM, "loader dlsym" },
-        { MOCK_BLOCK_DLCLOSE, "loader dlclose" },
-        { MOCK_BLOCK_CALL, "guest call" },
-        { MOCK_BLOCK_SIGNAL, "signal forward" }
-    };
-    size_t i;
-
-    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
-        d3_run_forked(cases[i].label, d3_active_pin_child,
-                      (void *)&cases[i]);
-}
-
-/* Captured callback dispatcher call helper. */
-struct d3_cb_capture {
-    weft_engine_callback_dispatch_fn fn;
-    void *user;
-    const void *entry;
-    char sig[64];
-    uint32_t token;
-};
-
-static int d3_cb_register_and_capture(weft_ctx *w, int (*host)(int),
-                                      const char *name,
-                                      struct d3_cb_capture *cap)
-{
-    const void *entry = (const void *)(uintptr_t)host;
-
-    mock_block_set(MOCK_BLOCK_NONE);
-    if (weft_register_hostfunc(w, entry, name, "iFi") != WEFT_OK)
-        return -1;
-    memset(cap, 0, sizeof(*cap));
-    pthread_mutex_lock(&g_mock_mu);
-    cap->fn = g_mock_dispatch_fn;
-    cap->user = g_mock_dispatch_user;
-    cap->entry = g_mock_bridge_entry;
-    snprintf(cap->sig, sizeof(cap->sig), "%s", g_mock_bridge_sig);
-    cap->token = g_mock_bridge_token;
-    pthread_mutex_unlock(&g_mock_mu);
-    if (cap->fn == NULL || cap->entry == NULL || cap->token == 0)
-        return -2;
-    return 0;
-}
-
-static int d3_cb_call(const struct d3_cb_capture *cap, int arg)
-{
-    weft_guest_regs in_regs;
-    weft_guest_regs out_regs;
-    unsigned char x87_ret[16];
-    uint32_t flags = 0;
-    char errbuf[256];
-    int rc;
-
-    memset(&in_regs, 0, sizeof(in_regs));
-    memset(&out_regs, 0, sizeof(out_regs));
-    memset(x87_ret, 0, sizeof(x87_ret));
-    errbuf[0] = '\0';
-    in_regs.rdi = (uint64_t)(int64_t)arg;
-    rc = cap->fn(cap->user, cap->entry, cap->sig, cap->token, &in_regs,
-                 &out_regs, x87_ret, &flags, errbuf, sizeof(errbuf));
-    if (rc != WEFT_OK)
-        fprintf(stderr,
-                "runtime_context D3 note: callback dispatch rc=%d err=%s\n",
-                rc, errbuf[0] ? errbuf : "(no error)");
-    return rc;
-}
-
-static weft_ctx *g_d3_cb_ctx = NULL;
-static int g_d3_cb_reenter_rc = -999;
-static int g_d3_cb_reenter_done = 0;
-
-static int d3_host_callback_block(int x)
-{
-    (void)x;
-    mock_block_maybe(MOCK_BLOCK_CALLBACK);
-    return 0;
-}
-
-static int d3_host_callback_reenter_unload(int x)
-{
-    (void)x;
-    if (!g_d3_cb_reenter_done) {
-        g_d3_cb_reenter_done = 1;
-        g_d3_cb_reenter_rc = weft_unload(g_d3_cb_ctx);
-    }
-    return 0;
-}
-
-static int d3_cb_reenter_child(void *unused)
-{
-    weft_ctx *w;
-    struct d3_cb_capture cap;
-    int rc;
-    int bad = 0;
-
-    (void)unused;
-    mock_reset();
-    w = weft_load(NULL);
-    if (w == NULL)
-        return 2;
-    g_d3_cb_ctx = w;
-    g_d3_cb_reenter_done = 0;
-    g_d3_cb_reenter_rc = -999;
-    if (d3_cb_register_and_capture(w, d3_host_callback_reenter_unload,
-                                   "d3_reenter_cb", &cap) != 0)
-        return 3;
-    rc = d3_cb_call(&cap, 7);
-    if (rc != WEFT_OK) {
-        fprintf(stderr,
-                "runtime_context D3 RED: callback dispatch returned %d\n", rc);
-        bad = 1;
-    }
-    if (!g_d3_cb_reenter_done || g_d3_cb_reenter_rc != WEFT_ERR_BUSY) {
-        fprintf(stderr,
-                "runtime_context D3 RED: callback reentrant weft_unload "
-                "returned %d (done=%d; expected WEFT_ERR_BUSY)\n",
-                g_d3_cb_reenter_rc, g_d3_cb_reenter_done);
-        bad = 1;
-    }
-    if (weft_unload(w) != WEFT_OK) {
-        fprintf(stderr,
-                "runtime_context D3 RED: post-callback unload failed\n");
-        bad = 1;
-    }
-    return bad ? 20 : 0;
-}
-
-struct d3_cb_thread_arg {
-    const struct d3_cb_capture *cap;
-    int rc;
-};
-
-static void *d3_cb_dispatch_thread(void *arg)
-{
-    struct d3_cb_thread_arg *a = (struct d3_cb_thread_arg *)arg;
-    a->rc = d3_cb_call(a->cap, 9);
-    return NULL;
-}
-
-static int d3_cb_active_pin_child(void *unused)
-{
-    weft_ctx *w;
-    struct d3_cb_capture cap;
-    struct d3_cb_thread_arg ta;
-    pthread_t tid;
-    int unload_rc;
-    int cleanup_after;
-    int bad = 0;
-
-    (void)unused;
-    mock_reset();
-    w = weft_load(NULL);
-    if (w == NULL)
-        return 2;
-    if (d3_cb_register_and_capture(w, d3_host_callback_block,
-                                   "d3_active_cb", &cap) != 0)
-        return 3;
-    mock_block_set(MOCK_BLOCK_CALLBACK);
-    ta.cap = &cap;
-    ta.rc = -999;
-    if (pthread_create(&tid, NULL, d3_cb_dispatch_thread, &ta) != 0)
-        return 4;
-    mock_block_wait_entered();
-    unload_rc = weft_unload(w);
-    cleanup_after = mock_get_cleanup_calls();
-    if (unload_rc != WEFT_ERR_BUSY) {
-        fprintf(stderr,
-                "runtime_context D3 RED: in-flight callback unload returned "
-                "%d (expected WEFT_ERR_BUSY)\n", unload_rc);
-        bad = 1;
-    }
-    if (cleanup_after != 0) {
-        fprintf(stderr,
-                "runtime_context D3 RED: in-flight callback unload destroyed "
-                "engine (cleanup_calls=%d)\n", cleanup_after);
-        bad = 1;
-    }
-    mock_block_release();
-    pthread_join(tid, NULL);
-    if (ta.rc != WEFT_OK) {
-        fprintf(stderr,
-                "runtime_context D3 RED: in-flight callback dispatch failed "
-                "after unload (rc=%d)\n", ta.rc);
-        bad = 1;
-    }
-    if (weft_unload(w) != WEFT_OK || mock_get_cleanup_calls() != 1) {
-        fprintf(stderr,
-                "runtime_context D3 RED: post-callback unload/cleanup wrong "
-                "(cleanup_calls=%d)\n", mock_get_cleanup_calls());
-        bad = 1;
-    }
-    return bad ? 20 : 0;
-}
-
-static int d3_fini_reenter_child(void *unused)
-{
-    weft_ctx *w;
-    int rc;
-
-    (void)unused;
-    mock_reset();
-    g_mock_cleanup_action = 1;
-    w = weft_load(NULL);
-    if (w == NULL)
-        return 2;
-    rc = weft_unload(w);
-    if (rc != WEFT_OK) {
-        fprintf(stderr,
-                "runtime_context D3 RED: unload with reentrant cleanup "
-                "returned %d\n", rc);
-        return 3;
-    }
-    if (!g_mock_cleanup_reentered) {
-        fprintf(stderr,
-                "runtime_context D3 RED: cleanup reentry hook did not run\n");
-        return 4;
-    }
-    return 0;
-}
-
-static int d3_hook_reenter_child(void *unused)
-{
-    weft_ctx *w;
-    int rc;
-
-    (void)unused;
-    mock_reset();
-    g_mock_hook_reenter = 1;
-    g_mock_hook_reenter_done = 0;
-    g_mock_hook_reenter_rc = -999;
-    w = weft_load(NULL);
-    if (w == NULL)
-        return 2;
-    g_mock_hook_ctx = w;
-    rc = weft_register_hostfunc(w, &d3_host_callback_block,
-                                "hook_reentry_fn", "iFi");
-    if (rc != WEFT_OK) {
-        fprintf(stderr,
-                "runtime_context D3 RED: register_hostfunc with reentrant "
-                "engine hook returned %d\n", rc);
-        return 3;
-    }
-    if (!g_mock_hook_reenter_done ||
-        g_mock_hook_reenter_rc != WEFT_OK) {
-        fprintf(stderr,
-                "runtime_context D3 RED: engine hook called while holding "
-                "callback lock (nested register_hostdata rc=%d done=%d)\n",
-                g_mock_hook_reenter_rc, g_mock_hook_reenter_done);
-        return 20;
-    }
-    if (weft_unload(w) != WEFT_OK) {
-        fprintf(stderr,
-                "runtime_context D3 RED: post-hook unload failed\n");
-        return 4;
-    }
-    return 0;
-}
-
-struct d3_unload_arg {
-    weft_ctx *w;
-    int rc;
-};
-
-static void *d3_unload_thread_main(void *arg)
-{
-    struct d3_unload_arg *a = (struct d3_unload_arg *)arg;
-    a->rc = weft_unload(a->w);
-    return NULL;
-}
-
-struct d3_load_arg {
-    weft_ctx *w;
-};
-
-static void *d3_load_thread_main(void *arg)
-{
-    struct d3_load_arg *a = (struct d3_load_arg *)arg;
-    a->w = weft_load(NULL);
-    return NULL;
-}
-
-static int d3_cleanup_wait_load_child(void *unused)
-{
-    weft_ctx *w;
-    weft_ctx *new_w;
-    struct d3_unload_arg ua;
-    struct d3_load_arg la;
-    pthread_t unload_tid;
-    pthread_t load_tid;
-    int done;
-    int nested_nonnull;
-    int bad = 0;
-
-    (void)unused;
-    mock_reset();
-    g_mock_cleanup_action = 2;
-    w = weft_load(NULL);
-    if (w == NULL)
-        return 2;
-
-    ua.w = w;
-    ua.rc = -999;
-    if (pthread_create(&unload_tid, NULL, d3_unload_thread_main, &ua) != 0)
-        return 3;
-
-    pthread_mutex_lock(&g_cleanup_reentry_mu);
-    while (!g_cleanup_reentry_entered)
-        pthread_cond_wait(&g_cleanup_reentry_cv, &g_cleanup_reentry_mu);
-    pthread_mutex_unlock(&g_cleanup_reentry_mu);
-
-    la.w = NULL;
-    if (pthread_create(&load_tid, NULL, d3_load_thread_main, &la) != 0)
-        return 4;
-
-    /* Give the concurrent weft_load time to observe closing and wait before
-     * the unload thread re-enters weft_load from engine cleanup. */
-    usleep(100000);
-    pthread_mutex_lock(&g_cleanup_reentry_mu);
-    g_cleanup_reentry_allow = 1;
-    pthread_cond_broadcast(&g_cleanup_reentry_cv);
-    pthread_mutex_unlock(&g_cleanup_reentry_mu);
-
-    pthread_join(unload_tid, NULL);
-    pthread_join(load_tid, NULL);
-    new_w = la.w;
-
-    pthread_mutex_lock(&g_cleanup_reentry_mu);
-    done = g_cleanup_reentry_done;
-    nested_nonnull = g_cleanup_reentry_nested_nonnull;
-    pthread_mutex_unlock(&g_cleanup_reentry_mu);
-
-    if (ua.rc != WEFT_OK) {
-        fprintf(stderr,
-                "runtime_context D3 RED: cleanup-unload returned %d\n",
-                ua.rc);
-        bad = 1;
-    }
-    if (!done || nested_nonnull != 0) {
-        fprintf(stderr,
-                "runtime_context D3 RED: cleanup reentry load done=%d "
-                "nonnull=%d\n",
-                done, nested_nonnull);
-        bad = 1;
-    }
-    if (new_w == NULL) {
-        fprintf(stderr,
-                "runtime_context D3 RED: concurrent load waiter returned "
-                "NULL\n");
-        bad = 1;
-    } else if (weft_unload(new_w) != WEFT_OK ||
-               mock_get_cleanup_calls() != 2 ||
-               mock_get_live_engines() != 0) {
-        fprintf(stderr,
-                "runtime_context D3 RED: post-wait unload/cleanup wrong "
-                "(cleanup=%d live=%d)\n",
-                mock_get_cleanup_calls(), mock_get_live_engines());
-        bad = 1;
-    }
-    return bad ? 20 : 0;
-}
-
-static int d3_busy_closing_reject_child(void *unused)
-{
-    struct d3_op_thread th;
-    pthread_t tid;
-    weft_ctx *w;
-    int unload_rc;
-    int reg_rc;
-    void *new_handle;
-    const char *err;
-    int bad = 0;
-
-    (void)unused;
-    mock_reset();
-    w = weft_load(NULL);
-    if (w == NULL)
-        return 2;
-
-    memset(&th, 0, sizeof(th));
-    th.w = w;
-    th.op = MOCK_BLOCK_DLOPEN;
-    mock_block_set(MOCK_BLOCK_DLOPEN);
-    if (pthread_create(&tid, NULL, d3_op_thread_main, &th) != 0)
-        return 3;
-    mock_block_wait_entered();
-
-    unload_rc = weft_unload(w);
-    if (unload_rc != WEFT_ERR_BUSY) {
-        fprintf(stderr,
-                "runtime_context D3 RED: busy unload returned %d\n",
-                unload_rc);
-        bad = 1;
-    }
-
-    /* A BUSY close sets CLOSING; new API calls must be rejected with BUSY
-     * until active operations drain and a retry unload completes. */
-    reg_rc = weft_register_hostdata(w, &g_mock_hook_data, "after_busy");
-    if (reg_rc != WEFT_ERR_BUSY) {
-        fprintf(stderr,
-                "runtime_context D3 RED: register_hostdata during busy "
-                "closing returned %d (expected WEFT_ERR_BUSY)\n",
-                reg_rc);
-        bad = 1;
-    }
-    new_handle = weft_dlopen(w, "mocklib.so", RTLD_NOW);
-    err = weft_error_peek(w);
-    if (new_handle != NULL || err == NULL ||
-        (strstr(err, "closing") == NULL && strstr(err, "busy") == NULL)) {
-        fprintf(stderr,
-                "runtime_context D3 RED: dlopen during busy closing "
-                "handle=%p err=%s\n",
-                new_handle, err ? err : "(null)");
-        bad = 1;
-    }
-
-    mock_block_release();
-    pthread_join(tid, NULL);
-    (void)weft_dlerror(w);
-    if (th.result_ptr == NULL) {
-        fprintf(stderr,
-                "runtime_context D3 RED: in-flight dlopen failed after busy "
-                "unload\n");
-        bad = 1;
-    }
-    if (weft_unload(w) != WEFT_OK || mock_get_cleanup_calls() != 1) {
-        fprintf(stderr,
-                "runtime_context D3 RED: retry unload after active drain "
-                "cleanup=%d\n",
-                mock_get_cleanup_calls());
-        bad = 1;
-    }
-    return bad ? 20 : 0;
-}
-
-static int d3_loader_claim_child(void *unused)
-{
-    struct d3_op_thread th;
-    pthread_t tid;
-    weft_ctx *w;
-    void *handle;
-    int rc;
-    int bad = 0;
-
-    (void)unused;
-    mock_reset();
-    w = weft_load(NULL);
-    if (w == NULL)
-        return 2;
-    handle = weft_dlopen(w, "mocklib.so", RTLD_NOW);
-    if (handle == NULL)
-        return 3;
-
-    /* In-flight dlsym owns a claim: dlclose must fail busy and must not
-     * invoke the engine dlclose concurrently. */
-    memset(&th, 0, sizeof(th));
-    th.w = w;
-    th.handle = handle;
-    th.op = MOCK_BLOCK_DLSYM;
-    mock_block_set(MOCK_BLOCK_DLSYM);
-    if (pthread_create(&tid, NULL, d3_op_thread_main, &th) != 0)
-        return 4;
-    mock_block_wait_entered();
-    rc = weft_dlclose(w, handle);
-    if (rc != WEFT_ERR_BUSY || mock_get_dlclose_calls() != 0) {
-        fprintf(stderr,
-                "runtime_context D3 RED: dlclose during in-flight dlsym "
-                "returned %d dlclose_calls=%d\n",
-                rc, mock_get_dlclose_calls());
-        bad = 1;
-    }
-    mock_block_release();
-    pthread_join(tid, NULL);
-    if (th.result_ptr == NULL) {
-        fprintf(stderr,
-                "runtime_context D3 RED: in-flight dlsym failed\n");
-        bad = 1;
-    }
-
-    /* In-flight dlclose owns the closing claim: concurrent dlclose/dlsym must
-     * fail safely and the engine dlclose must be issued exactly once. */
-    memset(&th, 0, sizeof(th));
-    th.w = w;
-    th.handle = handle;
-    th.op = MOCK_BLOCK_DLCLOSE;
-    th.rc = -999;
-    mock_block_set(MOCK_BLOCK_DLCLOSE);
-    if (pthread_create(&tid, NULL, d3_op_thread_main, &th) != 0)
-        return 5;
-    mock_block_wait_entered();
-    rc = weft_dlclose(w, handle);
-    if (rc != WEFT_ERR_NOT_FOUND) {
-        fprintf(stderr,
-                "runtime_context D3 RED: duplicate concurrent dlclose "
-                "returned %d\n",
-                rc);
-        bad = 1;
-    }
-    if (weft_dlsym(w, handle, "mock_symbol") != NULL) {
-        fprintf(stderr,
-                "runtime_context D3 RED: dlsym during closing handle "
-                "succeeded\n");
-        bad = 1;
-    }
-    if (mock_get_dlclose_calls() != 1) {
-        fprintf(stderr,
-                "runtime_context D3 RED: concurrent duplicate engine dlclose "
-                "calls=%d\n",
-                mock_get_dlclose_calls());
-        bad = 1;
-    }
-    mock_block_release();
-    pthread_join(tid, NULL);
-    if (th.rc != WEFT_OK) {
-        fprintf(stderr,
-                "runtime_context D3 RED: in-flight dlclose returned %d\n",
-                th.rc);
-        bad = 1;
-    }
-    if (weft_dlsym(w, handle, "mock_symbol") != NULL ||
-        weft_dlclose(w, handle) == WEFT_OK) {
-        fprintf(stderr,
-                "runtime_context D3 RED: closed handle remained usable\n");
-        bad = 1;
-    }
-    if (weft_unload(w) != WEFT_OK || mock_get_cleanup_calls() != 1) {
-        fprintf(stderr,
-                "runtime_context D3 RED: loader claim test unload cleanup=%d\n",
-                mock_get_cleanup_calls());
-        bad = 1;
-    }
-    return bad ? 20 : 0;
-}
-
-static void test_d3_state_machine_and_loader_claims(void)
-{
-    d3_run_forked("cleanup reentry + concurrent load",
-                  d3_cleanup_wait_load_child, NULL);
-    d3_run_forked("busy closing rejects new API",
-                  d3_busy_closing_reject_child, NULL);
-    d3_run_forked("loader handle concurrent claims",
-                  d3_loader_claim_child, NULL);
-}
-
-static void test_d3_busy_unload_and_lock_order(void)
-{
-    d3_run_forked("callback reentrant unload", d3_cb_reenter_child, NULL);
-    d3_run_forked("callback active pin", d3_cb_active_pin_child, NULL);
-    d3_run_forked("fini/cleanup weft_load reentry", d3_fini_reenter_child,
-                  NULL);
-    d3_run_forked("engine hook called under callback lock",
-                  d3_hook_reenter_child, NULL);
-}
-
-/* ------------------------------------------------------------------------- */
-/* Task 2.1 red contract (design D2): ABI version / struct_size handshake     */
+/* ABI handshake probe (engine side; deterministic mock engine)              */
 /* ------------------------------------------------------------------------- */
 
 static const char *d2_repo_root(void)
@@ -2584,164 +1771,55 @@ static const char *d2_repo_root(void)
     return root;
 }
 
-static int d2_find_build_file(const char *name, char *out, size_t outcap)
-{
-    const char *env = getenv("WEFT_BUILD_DIR");
-    const char *root = d2_repo_root();
-    char candidates[5][1024];
-    int i;
-
-    if (env && env[0])
-        snprintf(candidates[0], sizeof(candidates[0]), "%s/%s", env, name);
-    else
-        candidates[0][0] = '\0';
-    snprintf(candidates[1], sizeof(candidates[1]), "./%s", name);
-    snprintf(candidates[2], sizeof(candidates[2]), "build/%s", name);
-    snprintf(candidates[3], sizeof(candidates[3]), "%s/build/%s", root, name);
-    snprintf(candidates[4], sizeof(candidates[4]), "%s/build-clean/%s", root,
-             name);
-    for (i = 0; i < 5; i++) {
-        if (candidates[i][0] && access(candidates[i], R_OK) == 0) {
-            snprintf(out, outcap, "%s", candidates[i]);
-            return 1;
-        }
-    }
-    return 0;
-}
-
 static void test_d2_abi_version_handshake_contract(void)
 {
     char tmpdir[512];
     char probe_src[1200];
-    char engine_probe_src[1200];
     char probe_bin[1024];
-    char engine_probe_bin[1024];
-    char core_lib[1024];
     char engine_lib[1024];
     char cmd[4096];
     const char *root = d2_repo_root();
-    const char *engine_env = getenv("WEFT_ENGINE_PATH");
     int rc;
 
     if (!make_test_tmpdir(tmpdir, sizeof(tmpdir), "weft_ctx_abi_d2")) {
-        fprintf(stderr,
-                "runtime_context FAIL(D2): cannot create temp dir under "
-                "TMPDIR=%s\n",
-                getenv("TMPDIR") ? getenv("TMPDIR") : "(unset)");
         g_failures++;
         return;
     }
-    snprintf(probe_bin, sizeof(probe_bin), "%s/config_abi_probe", tmpdir);
-    snprintf(engine_probe_bin, sizeof(engine_probe_bin),
-             "%s/engine_config_probe", tmpdir);
-
-    if (!d2_find_build_file("libweft_core.a", core_lib, sizeof(core_lib))) {
-        fprintf(stderr,
-                "runtime_context FAIL(D2): libweft_core.a not found for ABI "
-                "handshake probe\n");
-        g_failures++;
-        return;
-    }
+    snprintf(probe_bin, sizeof(probe_bin), "%s/engine_config_probe", tmpdir);
     snprintf(probe_src, sizeof(probe_src),
-             "%s/tests/fixtures/mock_engine/config_abi_probe.c", root);
-    snprintf(engine_probe_src, sizeof(engine_probe_src),
              "%s/tests/fixtures/mock_engine/engine_config_probe.c", root);
-
-    /* Red evidence for D2: before task 2.2 adds struct_size/abi_version to
-     * weft_config/weft_engine_config, compiling this probe fails. */
+    snprintf(engine_lib, sizeof(engine_lib), "%s/libweft-engine.so",
+             g_context_dir);
     snprintf(cmd, sizeof(cmd),
              "cc -std=gnu11 -O0 -g -I'%s/include' -I'%s/src' "
-             "'%s' '%s' -lffi -lpthread -ldl -lm -o '%s'",
-             root, root, probe_src, core_lib, probe_bin);
+             "'%s' -ldl -o '%s'",
+             root, root, probe_src, probe_bin);
     rc = system(cmd);
-    if (rc != 0) {
-        fprintf(stderr,
-                "runtime_context D2 RED: config ABI probe failed to compile "
-                "(weft_config/weft_engine_config lack struct_size/abi_version "
-                "handshake fields)\n");
-    }
     CHECK(rc == 0);
-    {
-        char capture_path[1200];
-        char valid_size[64] = "";
-        char valid_abi[64] = "";
-        int have_capture = 0;
-        snprintf(capture_path, sizeof(capture_path), "%s/engine_cfg_default.txt",
-                 tmpdir);
-        if (rc == 0) {
-            snprintf(cmd, sizeof(cmd), "'%s' '%s'", probe_bin, capture_path);
-            rc = system(cmd);
-            if (rc != 0)
-                fprintf(stderr,
-                        "runtime_context D2 RED: libweft ABI "
-                        "version/struct_size validation contract failed "
-                        "(probe rc=%d)\n", rc);
-            CHECK(rc == 0);
-            if (rc == 0) {
-                FILE *fp = fopen(capture_path, "r");
-                if (fp != NULL) {
-                    if (fscanf(fp, "%63s %63s", valid_size, valid_abi) == 2)
-                        have_capture = 1;
-                    fclose(fp);
-                }
-                if (!have_capture) {
-                    fprintf(stderr,
-                            "runtime_context FAIL(D2): config probe did not "
-                            "export default engine config\n");
-                    g_failures++;
-                }
-            }
-        }
-
-        if (engine_env && engine_env[0] &&
-            access(engine_env, R_OK) == 0) {
-            snprintf(engine_lib, sizeof(engine_lib), "%s", engine_env);
-        } else if (!d2_find_build_file("libweft-engine.so", engine_lib,
-                                       sizeof(engine_lib))) {
-            fprintf(stderr,
-                    "runtime_context FAIL(D2): libweft-engine.so not found for "
-                    "engine-side ABI handshake probe\n");
-            g_failures++;
-            return;
-        }
-
-        snprintf(cmd, sizeof(cmd),
-                 "cc -std=gnu11 -O0 -g -I'%s/include' -I'%s/src' "
-                 "'%s' -ldl -o '%s'",
-                 root, root, engine_probe_src, engine_probe_bin);
+    if (rc == 0) {
+        snprintf(cmd, sizeof(cmd), "'%s' '%s' '%zu' '%u'", probe_bin,
+                 engine_lib, sizeof(weft_engine_config),
+                 (unsigned)WEFT_ABI_VERSION);
         rc = system(cmd);
-        if (rc != 0) {
-            fprintf(stderr,
-                    "runtime_context D2 RED: engine ABI probe failed to "
-                    "compile (weft_engine_config lacks struct_size/abi_version "
-                    "fields)\n");
-        }
         CHECK(rc == 0);
-        if (rc == 0) {
-            if (have_capture) {
-                snprintf(cmd, sizeof(cmd), "'%s' '%s' '%s' '%s'",
-                         engine_probe_bin, engine_lib, valid_size,
-                         valid_abi);
-            } else {
-                snprintf(cmd, sizeof(cmd), "'%s' '%s'", engine_probe_bin,
-                         engine_lib);
-            }
-            rc = system(cmd);
-            if (rc != 0)
-                fprintf(stderr,
-                        "runtime_context D2 RED: libweft-engine did not "
-                        "reject missing/mismatched struct_size/abi_version or "
-                        "accept valid config (probe rc=%d)\n",
-                        rc);
-            CHECK(rc == 0);
-        }
     }
+    mock_remove_tree(tmpdir);
 }
 
 int main(void)
 {
+    const char *ctxdir = getenv("WEFT_CONTEXT_DIR");
+
+    if (!ctxdir || !ctxdir[0])
+        return bootstrap_context_harness();
+    if (!bind_mock_engine_controls()) {
+        fprintf(stderr, "runtime_context: cannot bind mock engine controls\n");
+        return 2;
+    }
+
     test_default_config_and_forwarding();
     test_invalid_configs();
+    test_config_abi_handshake_rejects();
     test_reference_counting_and_stale_handles();
     test_engine_init_failures();
     test_error_module();
@@ -2752,9 +1830,6 @@ int main(void)
     test_d1_singleton_config_conflict();
     test_d1_reload_clears_stale_error();
     test_d1_singleton_long_cycles();
-    test_d3_active_operation_pins();
-    test_d3_busy_unload_and_lock_order();
-    test_d3_state_machine_and_loader_claims();
     test_d2_abi_version_handshake_contract();
 
     if (g_failures != 0) {

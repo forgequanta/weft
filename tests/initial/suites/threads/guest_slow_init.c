@@ -1,6 +1,6 @@
 /*
- * Unrelated DSO whose constructor calls a blocking host callback. Used to
- * verify final dlclose reservation gates unrelated root dlopen constructors.
+ * Guest fixture whose constructor calls a host callback; used to verify
+ * constructor host-callback execution while the context is valid.
  */
 extern int slow_init_host_cb(int);
 

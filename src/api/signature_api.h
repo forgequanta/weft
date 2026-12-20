@@ -56,25 +56,25 @@ int weft_api_signature_set_ops(weft_ctx *w, const weft_api_signature_ops *ops);
 /* Clear hooks for ctx (equivalent to set_ops(w, NULL)). */
 int weft_api_signature_clear_ops(weft_ctx *w);
 
-/* Invalidate and remove all cached stubs and state for ctx. Must be called
- * from weft_unload/context teardown. Old stub function pointers remain
- * permanently safe to call: each stub has a permanent thunk in a fixed-size
- * pool whose slot is tombstoned (slot->rec=NULL), so calls return safe default
- * zero values without touching the engine or freed state. Idempotent. */
+/* Invalidate and remove all cached stubs and state for ctx, releasing each
+ * stub's libffi closure, parsed signature and record. Must be called from
+ * weft_unload/context teardown after callers have quiesced; old stub function
+ * pointers are invalid caller UB. Idempotent. */
 void weft_api_signature_ctx_destroy(weft_ctx *w);
 
 /* Invalidate all currently cached stubs for ctx without discarding its ops
- * or context state. Old stub pointers remain permanently safe to call and
- * fail without touching the engine. */
+ * or context state, freeing their closures and records. Old stub pointers
+ * become invalid caller UB. */
 void weft_api_signature_invalidate_stubs(weft_ctx *w);
 
 /* Internal loader hook: precisely invalidate only stubs owned by one dlopen
- * handle (called when the handle's final reference is closed). */
+ * handle (called when the handle's final reference is closed), freeing their
+ * closures and records. */
 void weft_api_signature_invalidate_handle(weft_ctx *w, void *handle);
 
 /* Precise global-stub invalidation by actually unloaded ELF address ranges.
  * Only RTLD_DEFAULT/global stubs whose entry lies in one of the ranges are
- * tombstoned; explicit handle stubs follow handle-close invalidation. */
+ * released; explicit handle stubs follow handle-close invalidation. */
 void weft_api_signature_invalidate_entries(weft_ctx *w,
                                            const void *const *starts,
                                            const size_t *sizes, size_t count);

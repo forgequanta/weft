@@ -198,8 +198,8 @@ static int case_basic_and_symbols(void)
     const char *err;
     char *s;
     struct Pair p;
-    int r;
-    int before;
+    void *req_h;
+    int (*req_call)(int);
 
     n = nbl_load(1, NULL, false);
     CHECK(n != NULL, "nbl_load failed: %s", last_err());
@@ -285,14 +285,13 @@ static int case_basic_and_symbols(void)
     err = n->dlerror();
     CHECK(err != NULL, "variadic stub rejection did not set dlerror");
 
-    before = g_host_symbol_calls;
     CHECK(n->unregister_hostfunc((const void *)&host_symbol,
                                  "shim_host_symbol"),
           "unregister host_symbol failed: %s", last_err());
-    r = call_symbol(5);
-    CHECK(g_host_symbol_calls == before && r != 11,
-          "unregistered old bridge still called host: r=%d calls=%d/%d", r,
-          g_host_symbol_calls, before);
+    /* Old bridge pointers are caller UB after unregister and are not called. */
+    CHECK(g_host_symbol_calls == 1,
+          "unregister unexpectedly invoked host_symbol: calls=%d",
+          g_host_symbol_calls);
     CHECK(!n->unregister_hostfunc((const void *)&host_symbol,
                                   "shim_host_symbol"),
           "second unregister should fail");
@@ -304,6 +303,21 @@ static int case_basic_and_symbols(void)
     err = n->dlerror();
     CHECK(err != NULL && strstr(err, "shim_host_symbol") != NULL,
           "missing hostfunc error text: '%s'", err ? err : "(null)");
+
+    /* Re-registering restores name resolution for newly loaded guests. */
+    CHECK(n->register_hostfunc((const void *)&host_symbol, "shim_host_symbol",
+                               "iFi"),
+          "re-register host_symbol failed: %s", last_err());
+    req_h = n->dlopen(guest_path("guest_req_hostsym.so"), RTLD_NOW);
+    CHECK(req_h != NULL, "guest requiring re-registered symbol failed: %s",
+          last_err());
+    req_call = (int (*)(int))n->dlsym_with_signature(req_h, "req_call",
+                                                     "iFi");
+    CHECK(req_call != NULL && req_call(4) == 9 && g_host_symbol_calls == 2,
+          "re-registered hostfunc call failed: r/calls=%d/%d err=%s",
+          req_call ? req_call(4) : -1, g_host_symbol_calls, last_err());
+    CHECK(n->dlclose(req_h) == 0, "dlclose req_h failed: %s", last_err());
+    (void)call_symbol;
 
     CHECK(n->dlclose(h) == 0, "dlclose failed: %s", last_err());
     nbl_unload(n);

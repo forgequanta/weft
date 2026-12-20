@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Negative/positive acceptance fixture for packaging/verify_package.sh
-# --check-artifacts: verifies exact 16/13 export whitelists, allowed engine
-# local glue, rejection of my_*/my32_* and unauthorized LOCAL symbols, and
-# rejection of forbidden DT_NEEDED/ldd dependencies.
+# --check-artifacts: verifies the exact 16 public libweft exports, the explicit
+# internal engine export allowlist (membership + missing-symbol checks, not a
+# hardcoded count), allowed engine local glue, rejection of my_*/my32_* and
+# unauthorized LOCAL/global symbols, and rejection of forbidden DT_NEEDED/ldd
+# dependencies.
 #
 # All fake libraries are compiled under a mktemp directory cleaned on exit.
 
@@ -98,6 +100,13 @@ if [ "$(nm -D --defined-only --format=posix "$TMP_DIR/map_exact.so" | grep -c .)
 fi
 pass "weft.map exports exactly the 16 public weft_* symbols (extra weft_extra_leak hidden)"
 
+# The engine export policy must be an explicit allowlist (no wildcard). The
+# exact membership is checked by the positive/negative artifact fixtures below.
+if grep -qE '^ENGINE_(REQUIRED|ALLOWED)_EXPORTS=.*\*' "$VERIFY"; then
+    fail "engine export allowlist contains a wildcard"
+fi
+pass "engine export allowlist is explicit (no wildcard entries)"
+
 expect_pass() {
     local name="$1" weft="$2" engine="$3"
     local out
@@ -160,7 +169,7 @@ expect_fail() {
 # ---------------------------------------------------------------------------
 # Real nm against fake shared objects.
 # ---------------------------------------------------------------------------
-expect_pass "positive fake artifacts (13 engine exports, no local glue)" \
+expect_pass "positive fake artifacts (explicit engine allowlist, no local glue)" \
     "$TMP_DIR/pos/libweft.so" "$TMP_DIR/pos/libweft-engine.so"
 grep -q 'weft_engine_set_callback_dispatcher' "$TMP_DIR/last_pass.log" \
     || fail "positive proof omitted weft_engine_set_callback_dispatcher"

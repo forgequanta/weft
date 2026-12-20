@@ -14,7 +14,9 @@
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <dlfcn.h>
+#include <elf.h>
 #include <errno.h>
+#include <link.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
@@ -855,10 +857,10 @@ static int child_check_host_advice_region(const char *region,
                     "child FAIL: guest madvise(%s) over host %s unexpectedly "
                     "succeeded\n", advices[i].label, region);
             failures++;
-        } else if (rc != EPERM && rc != EINVAL) {
+        } else if (rc != EPERM) {
             fprintf(stderr,
                     "child FAIL: guest madvise(%s) over host %s returned %d "
-                    "(expected EPERM/EINVAL)\n",
+                    "(expected EPERM)\n",
                     advices[i].label, region, rc);
             failures++;
         }
@@ -880,10 +882,10 @@ static int child_check_host_advice_region(const char *region,
                     "unexpectedly succeeded\n",
                     posix_advices[i].label, region);
             failures++;
-        } else if (rc != EPERM && rc != EINVAL) {
+        } else if (rc != EPERM) {
             fprintf(stderr,
                     "child FAIL: guest posix_madvise(%s) over host %s returned "
-                    "%d (expected EPERM/EINVAL)\n",
+                    "%d (expected EPERM)\n",
                     posix_advices[i].label, region, rc);
             failures++;
         }
@@ -925,10 +927,10 @@ static int child_check_host_posix_extra(const char *region,
                     "child FAIL: guest posix_madvise(%s) over host %s "
                     "unexpectedly succeeded\n", advices[i].label, region);
             failures++;
-        } else if (rc != EPERM && rc != EINVAL) {
+        } else if (rc != EPERM) {
             fprintf(stderr,
                     "child FAIL: guest posix_madvise(%s) over host %s returned "
-                    "%d (expected EPERM/EINVAL)\n",
+                    "%d (expected EPERM)\n",
                     advices[i].label, region, rc);
             failures++;
         }
@@ -940,6 +942,193 @@ static int child_check_host_posix_extra(const char *region,
         }
     }
     return failures;
+}
+
+/* Controlled 4 KiB page-size coverage: after loading engine/guest and all
+ * guest mappings with the real host page size, temporarily switch the
+ * engine's internal box64_pagesize global only around individual guest
+ * madvise calls, restoring the original value immediately afterwards. */
+struct engine_map_search {
+    uintptr_t base;
+    char path[1024];
+    int found;
+};
+
+static int engine_map_cb(struct dl_phdr_info *info, size_t size, void *data)
+{
+    struct engine_map_search *out = (struct engine_map_search *)data;
+    (void)size;
+    if (info->dlpi_name && strstr(info->dlpi_name, "libweft-engine.so")) {
+        out->base = (uintptr_t)info->dlpi_addr;
+        snprintf(out->path, sizeof(out->path), "%s", info->dlpi_name);
+        out->found = 1;
+        return 1;
+    }
+    return 0;
+}
+
+/* Returns 1 found, 0 missing .symtab/symbol (stripped with sections),
+ * -1 malformed file. An ELF with e_shnum == 0 (fully stripped/no section
+ * table) is treated as malformed diagnostic failure rather than a silent
+ * skip; stripped builds that keep section headers but omit SHT_SYMTAB take
+ * the controlled SKIP path. */
+static int find_engine_symbol(const char *path, const char *want,
+                              uintptr_t *value)
+{
+    FILE *f = fopen(path, "rb");
+    struct stat st;
+    Elf64_Ehdr eh;
+    Elf64_Shdr *sh = NULL;
+    int result = 0;
+    int saw_symtab = 0;
+    size_t file_size;
+    size_t sh_size;
+    int i;
+
+    if (f == NULL)
+        return -1;
+    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size <= (off_t)sizeof(eh)) {
+        fclose(f);
+        return -1;
+    }
+    file_size = (size_t)st.st_size;
+    if (fread(&eh, sizeof(eh), 1, f) != 1 ||
+        memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 ||
+        eh.e_ident[EI_CLASS] != ELFCLASS64 ||
+        eh.e_ident[EI_DATA] != ELFDATA2LSB ||
+        eh.e_shentsize != sizeof(Elf64_Shdr) ||
+        eh.e_shoff == 0 || eh.e_shnum == 0 ||
+        (size_t)eh.e_shoff > file_size) {
+        fclose(f);
+        return -1;
+    }
+    if ((size_t)eh.e_shnum >
+        (file_size - (size_t)eh.e_shoff) / sizeof(Elf64_Shdr)) {
+        fclose(f);
+        return -1;
+    }
+    sh_size = (size_t)eh.e_shnum * sizeof(Elf64_Shdr);
+    sh = (Elf64_Shdr *)malloc(sh_size);
+    if (sh == NULL ||
+        fseek(f, (long)eh.e_shoff, SEEK_SET) != 0 ||
+        fread(sh, sh_size, 1, f) != 1) {
+        free(sh);
+        fclose(f);
+        return -1;
+    }
+    for (i = 0; i < eh.e_shnum && result == 0; i++) {
+        Elf64_Shdr *symtab = &sh[i];
+        Elf64_Shdr *strtab;
+        Elf64_Sym *syms = NULL;
+        char *strs = NULL;
+        size_t sym_count;
+        size_t j;
+
+        if (symtab->sh_type != SHT_SYMTAB)
+            continue;
+        saw_symtab = 1;
+        if (symtab->sh_link >= eh.e_shnum ||
+            symtab->sh_entsize != sizeof(Elf64_Sym) ||
+            symtab->sh_size == 0 ||
+            symtab->sh_size % sizeof(Elf64_Sym) != 0 ||
+            (size_t)symtab->sh_offset > file_size ||
+            (size_t)symtab->sh_size >
+                file_size - (size_t)symtab->sh_offset) {
+            result = -1;
+            break;
+        }
+        strtab = &sh[symtab->sh_link];
+        if (strtab->sh_type != SHT_STRTAB || strtab->sh_size == 0 ||
+            (size_t)strtab->sh_offset > file_size ||
+            (size_t)strtab->sh_size >
+                file_size - (size_t)strtab->sh_offset) {
+            result = -1;
+            break;
+        }
+        syms = (Elf64_Sym *)malloc((size_t)symtab->sh_size);
+        strs = (char *)malloc((size_t)strtab->sh_size);
+        if (syms == NULL || strs == NULL ||
+            fseek(f, (long)symtab->sh_offset, SEEK_SET) != 0 ||
+            fread(syms, (size_t)symtab->sh_size, 1, f) != 1 ||
+            fseek(f, (long)strtab->sh_offset, SEEK_SET) != 0 ||
+            fread(strs, (size_t)strtab->sh_size, 1, f) != 1 ||
+            strs[strtab->sh_size - 1] != '\0') {
+            free(syms);
+            free(strs);
+            result = -1;
+            break;
+        }
+        sym_count = (size_t)symtab->sh_size / sizeof(Elf64_Sym);
+        for (j = 0; j < sym_count; j++) {
+            size_t name_off = (size_t)syms[j].st_name;
+            if (name_off >= (size_t)strtab->sh_size) {
+                result = -1;
+                break;
+            }
+            if (memchr(strs + name_off, '\0',
+                       (size_t)strtab->sh_size - name_off) == NULL) {
+                result = -1;
+                break;
+            }
+            if (strcmp(strs + name_off, want) == 0) {
+                *value = (uintptr_t)syms[j].st_value;
+                result = 1;
+                break;
+            }
+        }
+        free(syms);
+        free(strs);
+    }
+    free(sh);
+    fclose(f);
+    if (result == 0 && !saw_symtab)
+        return 0;
+    return result;
+}
+
+/* Returns 1 found, 0 stripped/missing symtab or symbol, -1 malformed. */
+static int find_engine_pagesize_addr(uintptr_t *addr)
+{
+    struct engine_map_search search;
+    uintptr_t offset = 0;
+    int res;
+
+    memset(&search, 0, sizeof(search));
+    dl_iterate_phdr(engine_map_cb, &search);
+    if (!search.found)
+        return -1;
+    res = find_engine_symbol(search.path, "box64_pagesize", &offset);
+    if (res == 1)
+        *addr = search.base + offset;
+    return res;
+}
+
+static uintptr_t engine_pagesize_read(uintptr_t addr)
+{
+    return *(volatile uintptr_t *)addr;
+}
+
+static void engine_pagesize_write(uintptr_t addr, uintptr_t value)
+{
+    *(volatile uintptr_t *)addr = value;
+}
+
+/* Run one guest madvise call with a temporarily forced box64_pagesize and
+ * restore the original value immediately after the call returns. */
+static int guest_madvise_with_forced_pagesize(uintptr_t ps_addr,
+                                              uintptr_t forced,
+                                              child_madv_fn madv,
+                                              uint64_t addr, uint64_t len,
+                                              int advice)
+{
+    uintptr_t original = engine_pagesize_read(ps_addr);
+    int rc;
+
+    engine_pagesize_write(ps_addr, forced);
+    rc = madv(addr, len, advice);
+    engine_pagesize_write(ps_addr, original);
+    return rc;
 }
 
 static int child_madvise_host(void *arg)
@@ -968,6 +1157,9 @@ static int child_madvise_host(void *arg)
     w = g_api.load(&cfg);
     CHILD_REQUIRE(w != NULL, "weft_load");
     h = g_api.dlopen_fn(w, a->guest, RTLD_NOW);
+    if (h == NULL)
+        fprintf(stderr, "child FAIL: dlopen guest: %s\n",
+                g_api.dlerror_fn ? g_api.dlerror_fn(w) : "(no dlerror)");
     CHILD_REQUIRE(h != NULL, "dlopen guest");
     stub = g_api.dlsym_sig_fn(w, h, "mem_madvise", "iFLLi");
     CHILD_REQUIRE(stub != NULL, "dlsym mem_madvise");
@@ -1099,6 +1291,12 @@ static int child_madvise_guest_edges(void *arg)
          "partial DONTNEED_LOCKED"},
         {"mem_madvise_shared_dontneed", "iFv", "shared DONTNEED"},
         {"mem_madvise_elf_reject", "iFv", "ELF DONTNEED reject"},
+        {"mem_madvise_subpage_ro_reject", "iFv",
+         "4K subpage read-only DONTNEED reject"},
+        {"mem_madvise_elf_nondontneed_reject", "iFv",
+         "ELF non-DONTNEED reject"},
+        {"mem_madvise_ro_nondontneed_reject", "iFv",
+         "read-only non-DONTNEED reject"},
     };
     size_t i;
     int (*mixed)(int);
@@ -1130,6 +1328,20 @@ static int child_madvise_guest_edges(void *arg)
         }
     }
     {
+        void *stub = g_api.dlsym_sig_fn(w, h, "mem_madvise_unaligned_nondontneed",
+                                        "iFi");
+        int (*fn)(int);
+        int rc;
+        CHILD_REQUIRE(stub != NULL, "mem_madvise_unaligned_nondontneed");
+        memcpy(&fn, &stub, sizeof(fn));
+        rc = fn(sysconf(_SC_PAGESIZE) > 4096 ? 1 : 0);
+        if (rc != 0) {
+            fprintf(stderr,
+                    "child FAIL: unaligned non-DONTNEED reject rc=%d\n", rc);
+            failures++;
+        }
+    }
+    {
         void *stub = g_api.dlsym_sig_fn(w, h, "mem_madvise_mixed_file",
                                         "iFi");
         int rc;
@@ -1141,10 +1353,421 @@ static int child_madvise_guest_edges(void *arg)
             failures++;
         }
     }
+    {
+        void *stub = g_api.dlsym_sig_fn(w, h,
+                                        "mem_madvise_file_nondontneed_reject",
+                                        "iFi");
+        int (*fn)(int);
+        int rc;
+        CHILD_REQUIRE(stub != NULL, "mem_madvise_file_nondontneed_reject");
+        memcpy(&fn, &stub, sizeof(fn));
+        rc = fn(fd);
+        if (rc != 0) {
+            fprintf(stderr,
+                    "child FAIL: file non-DONTNEED reject rc=%d\n", rc);
+            failures++;
+        }
+    }
     g_api.dlclose_fn(w, h);
     CHILD_REQUIRE(g_api.unload(w) == WEFT_OK, "unload");
     close(fd);
     return failures == 0 ? 0 : 1;
+}
+
+/* Controlled 4 KiB host-page branch coverage. The child loads the engine and
+ * guest with the real host page size, prepares all guest mappings, then
+ * temporarily forces box64_pagesize only around individual a madvise calls
+ * and restores it immediately afterwards. */
+static int child_madvise_4k_branch(void *arg)
+{
+    struct integ_args *a = (struct integ_args *)arg;
+    weft_config cfg;
+    weft_ctx *w;
+    void *h, *stub;
+    child_madv_fn madv;
+    child_madv_fn pmadv;
+    uint64_t (*map_anon)(uint64_t, int);
+    int (*mprotect_fn)(uint64_t, uint64_t, int);
+    int (*munmap_fn)(uint64_t, uint64_t);
+    int (*fill_fn)(uint64_t, uint64_t, int);
+    int (*all_eq_fn)(uint64_t, uint64_t, int);
+    uint64_t (*elf_page_fn)(void);
+    uint64_t (*map_file_fn)(int, uint64_t, uint64_t);
+    uintptr_t ps_addr = 0;
+    uintptr_t orig_ps;
+    int symres;
+    int failures = 0;
+    const size_t page = 4096;
+    const size_t len64k = 64 * 1024;
+    uint64_t region = 0, shared_region = 0, file_region = 0;
+    uint64_t elf_page = 0;
+    unsigned char *host_map = NULL;
+    char tmpl[512];
+    const char *tmpbase = getenv("TMPDIR");
+    int fd = -1;
+    int rc;
+
+    default_cfg(&cfg);
+    cfg.log_path = a->log_path;
+    w = g_api.load(&cfg);
+    CHILD_REQUIRE(w != NULL, "weft_load");
+    h = g_api.dlopen_fn(w, a->guest, RTLD_NOW);
+    if (h == NULL) {
+        fprintf(stderr, "child FAIL: dlopen guest: %s\n",
+                g_api.dlerror_fn ? g_api.dlerror_fn(w) : "(no dlerror)");
+    }
+    CHILD_REQUIRE(h != NULL, "dlopen guest");
+
+#define WEFT_GET_4K_FN(var, sym, sig)                                       \
+    do {                                                                    \
+        stub = g_api.dlsym_sig_fn(w, h, (sym), (sig));                      \
+        CHILD_REQUIRE(stub != NULL, "dlsym " sym);                          \
+        memcpy(&(var), &stub, sizeof(var));                                 \
+    } while (0)
+    WEFT_GET_4K_FN(madv, "mem_madvise", "iFLLi");
+    WEFT_GET_4K_FN(pmadv, "mem_posix_madvise", "iFLLi");
+    WEFT_GET_4K_FN(map_anon, "mem_guest_map_anon", "LFLi");
+    WEFT_GET_4K_FN(mprotect_fn, "mem_guest_mprotect", "iFLLi");
+    WEFT_GET_4K_FN(munmap_fn, "mem_guest_munmap", "iFLL");
+    WEFT_GET_4K_FN(fill_fn, "mem_guest_fill", "iFLLi");
+    WEFT_GET_4K_FN(all_eq_fn, "mem_guest_all_eq", "iFLLi");
+    WEFT_GET_4K_FN(elf_page_fn, "mem_guest_elf_page", "LFv");
+    WEFT_GET_4K_FN(map_file_fn, "mem_guest_map_file", "LFiLL");
+#undef WEFT_GET_4K_FN
+
+    symres = find_engine_pagesize_addr(&ps_addr);
+    if (symres < 0) {
+        fprintf(stderr,
+                "child FAIL: malformed engine ELF while locating "
+                "box64_pagesize\n");
+        g_api.dlclose_fn(w, h);
+        g_api.unload(w);
+        return 1;
+    }
+    if (symres == 0) {
+        g_api.dlclose_fn(w, h);
+        g_api.unload(w);
+        return WEFT_TEST_SKIP_RETURN_CODE;
+    }
+    orig_ps = engine_pagesize_read(ps_addr);
+    if (orig_ps != (uintptr_t)sysconf(_SC_PAGESIZE)) {
+        fprintf(stderr,
+                "child FAIL: engine box64_pagesize %lu != host page size %ld\n",
+                (unsigned long)orig_ps, sysconf(_SC_PAGESIZE));
+        failures++;
+    }
+
+    /* All guest mappings and mprotects happen before any forced pagesize. */
+    region = map_anon(len64k, 0);
+    CHILD_REQUIRE(region != 0, "guest map_anon");
+    CHILD_REQUIRE(fill_fn(region, len64k, 0x5a) == 0, "guest fill");
+    CHILD_REQUIRE(mprotect_fn(region + 4 * page, 4 * page, PROT_READ) == 0,
+                  "guest mprotect partial read-only");
+
+    /* Two-phase per-guest-page validation: a later read-only 16 KiB block
+     * (four guest 4 KiB pages) rejects the whole range before any writable
+     * earlier page is cleared. True single-4 KiB-subpage isolation is covered
+     * by the normal 16 KiB path test mem_madvise_subpage_ro_reject (unit and
+     * memory suite), not by this forced-pagesize block test. */
+    rc = guest_madvise_with_forced_pagesize(ps_addr, 4096, madv, region,
+                                            len64k, MADV_DONTNEED);
+    if (rc != EPERM) {
+        fprintf(stderr,
+                "child FAIL: 4k partial-protection DONTNEED rc=%d "
+                "(expected EPERM)\n", rc);
+        failures++;
+    }
+    if (!all_eq_fn(region, len64k, 0x5a)) {
+        fprintf(stderr,
+                "child FAIL: 4k partial-protection DONTNEED cleared pages\n");
+        failures++;
+    }
+    CHILD_REQUIRE(mprotect_fn(region + 4 * page, 4 * page,
+                              PROT_READ | PROT_WRITE) == 0,
+                  "guest mprotect restore rw");
+
+    /* Legal private anonymous guest mapping clears to zero. */
+    CHILD_REQUIRE(fill_fn(region, len64k, 0x5a) == 0, "guest refill");
+    rc = guest_madvise_with_forced_pagesize(ps_addr, 4096, madv, region,
+                                            len64k, MADV_DONTNEED);
+    if (rc != 0) {
+        fprintf(stderr, "child FAIL: 4k legal guest DONTNEED rc=%d\n", rc);
+        failures++;
+    }
+    if (!all_eq_fn(region, len64k, 0)) {
+        fprintf(stderr,
+                "child FAIL: 4k legal guest DONTNEED did not zero pages\n");
+        failures++;
+    }
+
+    /* Host private mapping must be rejected without content changes for
+     * both madvise and posix_madvise, including non-DONTNEED advice. */
+    host_map = (unsigned char *)mmap(NULL, len64k, PROT_READ | PROT_WRITE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHILD_REQUIRE(host_map != MAP_FAILED, "host private mmap");
+    fill_pattern(host_map, len64k, 0x77);
+    rc = guest_madvise_with_forced_pagesize(
+        ps_addr, 4096, madv, (uint64_t)(uintptr_t)host_map, len64k,
+        MADV_DONTNEED);
+    if (rc != EPERM) {
+        fprintf(stderr,
+                "child FAIL: 4k host DONTNEED rc=%d (expected EPERM)\n", rc);
+        failures++;
+    }
+    rc = guest_madvise_with_forced_pagesize(
+        ps_addr, 4096, madv, (uint64_t)(uintptr_t)host_map, len64k,
+        MADV_WILLNEED);
+    if (rc != EPERM) {
+        fprintf(stderr,
+                "child FAIL: 4k host WILLNEED rc=%d (expected EPERM)\n", rc);
+        failures++;
+    }
+    rc = guest_madvise_with_forced_pagesize(
+        ps_addr, 4096, pmadv, (uint64_t)(uintptr_t)host_map, len64k,
+        POSIX_MADV_DONTNEED);
+    if (rc != EPERM) {
+        fprintf(stderr,
+                "child FAIL: 4k host posix_madvise rc=%d (expected EPERM)\n",
+                rc);
+        failures++;
+    }
+    if (check_pattern(host_map, len64k, 0x77) != 0) {
+        fprintf(stderr, "child FAIL: 4k host mapping content changed\n");
+        failures++;
+    }
+
+    /* Shared guest mapping keeps contents on DONTNEED. */
+    shared_region = map_anon(len64k, 1);
+    CHILD_REQUIRE(shared_region != 0, "guest shared map_anon");
+    CHILD_REQUIRE(fill_fn(shared_region, len64k, 0xa5) == 0,
+                  "guest shared fill");
+    rc = guest_madvise_with_forced_pagesize(ps_addr, 4096, madv,
+                                            shared_region, len64k,
+                                            MADV_DONTNEED);
+    if (rc != 0) {
+        fprintf(stderr, "child FAIL: 4k guest shared DONTNEED rc=%d\n", rc);
+        failures++;
+    }
+    if (!all_eq_fn(shared_region, len64k, 0xa5)) {
+        fprintf(stderr,
+                "child FAIL: 4k guest shared DONTNEED changed contents\n");
+        failures++;
+    }
+
+    /* ELF mapping rejects with the validation error code. */
+    elf_page = elf_page_fn();
+    CHILD_REQUIRE(elf_page != 0, "guest elf page");
+    rc = guest_madvise_with_forced_pagesize(ps_addr, 4096, madv, elf_page,
+                                            page, MADV_DONTNEED);
+    if (rc != EPERM) {
+        fprintf(stderr,
+                "child FAIL: 4k guest ELF DONTNEED rc=%d (expected EPERM)\n",
+                rc);
+        failures++;
+    }
+
+    /* Mixed anonymous/file mapping rejects and leaves both regions intact. */
+    if (tmpbase == NULL || tmpbase[0] == '\0')
+        tmpbase = "/tmp";
+    snprintf(tmpl, sizeof(tmpl), "%s/weft-mem-4k-XXXXXX", tmpbase);
+    fd = mkstemp(tmpl);
+    CHILD_REQUIRE(fd >= 0, "mkstemp");
+    unlink(tmpl);
+    CHILD_REQUIRE(ftruncate(fd, 64 * 1024) == 0, "ftruncate");
+    file_region = map_anon(128 * 1024, 0);
+    CHILD_REQUIRE(file_region != 0, "guest file region map_anon");
+    CHILD_REQUIRE(fill_fn(file_region, 128 * 1024, 0x5a) == 0,
+                  "guest file region fill");
+    CHILD_REQUIRE(map_file_fn(fd, file_region + 0x4000, 0x4000) ==
+                      file_region + 0x4000,
+                  "guest map file fixed");
+    CHILD_REQUIRE(fill_fn(file_region + 0x4000, 0x4000, 0xaa) == 0,
+                  "guest file fixed fill");
+    rc = guest_madvise_with_forced_pagesize(ps_addr, 4096, madv,
+                                            file_region + 0x1000, 0x10000,
+                                            MADV_DONTNEED);
+    if (rc != EPERM) {
+        fprintf(stderr,
+                "child FAIL: 4k mixed file DONTNEED rc=%d (expected EPERM)\n",
+                rc);
+        failures++;
+    }
+    if (!all_eq_fn(file_region + 0x1000, 0x3000, 0x5a) ||
+        !all_eq_fn(file_region + 0x4000, 0x4000, 0xaa)) {
+        fprintf(stderr,
+                "child FAIL: 4k mixed file DONTNEED changed contents\n");
+        failures++;
+    }
+
+    /* Unsupported page sizes (including non-power-of-two 4K multiples) fail
+     * closed explicitly (EINVAL) for DONTNEED and non-DONTNEED advice. */
+    {
+        static const uintptr_t bad_pagesizes[] = { 0, 2048, 6000, 12288,
+                                                   20480 };
+        static const int bad_advices[] = { MADV_DONTNEED, MADV_NORMAL,
+                                           MADV_WILLNEED };
+        size_t i;
+        size_t a;
+        for (i = 0; i < sizeof(bad_pagesizes) / sizeof(bad_pagesizes[0]);
+             i++) {
+            for (a = 0; a < sizeof(bad_advices) / sizeof(bad_advices[0]);
+                 a++) {
+                CHILD_REQUIRE(fill_fn(region, len64k, 0x3c) == 0,
+                              "guest fail-closed fill");
+                rc = guest_madvise_with_forced_pagesize(
+                    ps_addr, bad_pagesizes[i], madv, region, len64k,
+                    bad_advices[a]);
+                if (rc != EINVAL) {
+                    fprintf(stderr,
+                            "child FAIL: pagesize %lu advice %d rc=%d "
+                            "(expected EINVAL)\n",
+                            (unsigned long)bad_pagesizes[i], bad_advices[a],
+                            rc);
+                    failures++;
+                }
+                if (!all_eq_fn(region, len64k, 0x3c)) {
+                    fprintf(stderr,
+                            "child FAIL: pagesize %lu advice %d changed "
+                            "guest pages\n",
+                            (unsigned long)bad_pagesizes[i], bad_advices[a]);
+                    failures++;
+                }
+            }
+        }
+    }
+
+    /* On a real 16 KiB host page, a guest range not aligned to a host page
+     * must fail closed for non-DONTNEED advice without touching contents. */
+    if (orig_ps > 4096) {
+        static const int unaligned_advices[] = { MADV_NORMAL, MADV_WILLNEED };
+        size_t a;
+        for (a = 0; a < sizeof(unaligned_advices) /
+                            sizeof(unaligned_advices[0]);
+             a++) {
+            CHILD_REQUIRE(fill_fn(region, len64k, 0x11) == 0,
+                          "guest unaligned fill");
+            rc = madv(region + page, page, unaligned_advices[a]);
+            if (rc != EINVAL) {
+                fprintf(stderr,
+                        "child FAIL: unaligned host-page advice %d rc=%d "
+                        "(expected EINVAL)\n",
+                        unaligned_advices[a], rc);
+                failures++;
+            }
+            if (!all_eq_fn(region, len64k, 0x11)) {
+                fprintf(stderr,
+                        "child FAIL: unaligned host-page advice %d changed "
+                        "contents\n", unaligned_advices[a]);
+                failures++;
+            }
+        }
+    }
+
+    /* Legal aligned non-DONTNEED guest advice still succeeds and does not
+     * alter contents. */
+    CHILD_REQUIRE(fill_fn(region, len64k, 0x11) == 0, "guest advice fill");
+    rc = guest_madvise_with_forced_pagesize(ps_addr, 4096, madv, region,
+                                            len64k, MADV_NORMAL);
+    if (rc != 0) {
+        fprintf(stderr, "child FAIL: 4k guest MADV_NORMAL rc=%d\n", rc);
+        failures++;
+    }
+    rc = guest_madvise_with_forced_pagesize(ps_addr, 4096, pmadv, region,
+                                            len64k, POSIX_MADV_WILLNEED);
+    if (rc != 0) {
+        fprintf(stderr,
+                "child FAIL: 4k guest POSIX_MADV_WILLNEED rc=%d\n", rc);
+        failures++;
+    }
+    if (!all_eq_fn(region, len64k, 0x11)) {
+        fprintf(stderr,
+                "child FAIL: 4k non-DONTNEED changed guest contents\n");
+        failures++;
+    }
+
+    if (engine_pagesize_read(ps_addr) != orig_ps) {
+        fprintf(stderr,
+                "child FAIL: box64_pagesize not restored after madvise\n");
+        failures++;
+    }
+
+    munmap(host_map, len64k);
+    if (fd >= 0)
+        close(fd);
+    (void)munmap_fn(region, len64k);
+    (void)munmap_fn(shared_region, len64k);
+    (void)munmap_fn(file_region, 128 * 1024);
+    g_api.dlclose_fn(w, h);
+    CHILD_REQUIRE(g_api.unload(w) == WEFT_OK, "unload");
+    return failures == 0 ? 0 : 1;
+}
+
+static int run_madvise_4k_child_mode(void)
+{
+    const char *guest = getenv("WEFT_MEMORY_4K_GUEST");
+    const char *log_path = getenv("WEFT_MEMORY_4K_LOG");
+    struct integ_args args;
+
+    if (!guest || !guest[0] || !log_path || !log_path[0]) {
+        fprintf(stderr, "FAIL runtime.memory: missing 4k child environment\n");
+        return 1;
+    }
+    if (!load_api()) {
+        fprintf(stderr, "FAIL runtime.memory: cannot load API in 4k child\n");
+        return 1;
+    }
+    args.guest = guest;
+    args.log_path = log_path;
+    return child_madvise_4k_branch(&args);
+}
+
+static void test_madvise_4k_branch(const char *guest_so,
+                                   const char *log_path)
+{
+    char self[1024];
+    ssize_t self_len;
+    pid_t pid;
+    int status = 0;
+
+    (void)log_path;
+    self_len = readlink("/proc/self/exe", self, sizeof(self) - 1);
+    if (self_len <= 0 || (size_t)self_len >= sizeof(self) - 1) {
+        fprintf(stderr, "FAIL runtime.memory: cannot resolve test executable\n");
+        g_fail++;
+        return;
+    }
+    self[self_len] = '\0';
+    fflush(stdout);
+    fflush(stderr);
+    pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "FAIL runtime.memory: fork for 4k branch failed\n");
+        g_fail++;
+        return;
+    }
+    if (pid == 0) {
+        setenv("WEFT_MEMORY_4K_CHILD", "1", 1);
+        setenv("WEFT_MEMORY_4K_GUEST", guest_so, 1);
+        setenv("WEFT_MEMORY_4K_LOG", log_path, 1);
+        execl(self, self, (char *)NULL);
+        _exit(127);
+    }
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            status = -1;
+            break;
+        }
+    }
+    if (status != -1 && WIFEXITED(status) &&
+        WEXITSTATUS(status) == WEFT_TEST_SKIP_RETURN_CODE) {
+        printf("[SKIP] runtime.memory.4k_branch: engine has no .symtab "
+               "(stripped build)\n");
+        g_skipped++;
+        return;
+    }
+    CHECK(status != -1);
+    CHECK(WIFEXITED(status) == 1);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
 static int child_brk_fixed_remap(void *arg)
@@ -1356,6 +1979,11 @@ static int run_child(int (*fn)(void *), void *arg, int expected_signal)
 
 int main(void)
 {
+    const char *child_4k = getenv("WEFT_MEMORY_4K_CHILD");
+    if (child_4k != NULL && child_4k[0] != '\0' &&
+        strcmp(child_4k, "0") != 0)
+        return run_madvise_4k_child_mode();
+
     test_ranges_and_alignment();
     test_parse_maps_and_classify();
     test_mmap_fixed_decisions();
@@ -1586,7 +2214,7 @@ int main(void)
                   "    errno = 0;\n"
                   "    if (madvise(p + 0x1000, 0x10000, MADV_DONTNEED) == 0) { munmap(p, len); return -6; }\n"
                   "    e = errno;\n"
-                  "    if (e != EPERM && e != EINVAL && e != ENOMEM) { munmap(p, len); return -7; }\n"
+                  "    if (e != EPERM) { munmap(p, len); return -7; }\n"
                   "    if (p[0x1000] != 0x5a) { munmap(p, len); return -8; }\n"
                   "    if (p[0x4000] != 0xaa || p[0x4fff] != 0xaa) { munmap(p, len); return -9; }\n"
                   "    munmap(p, len);\n"
@@ -1597,9 +2225,129 @@ int main(void)
                   "    uintptr_t page = (uintptr_t)&mem_elf_probe_target & ~(uintptr_t)(4096 - 1);\n"
                   "    errno = 0;\n"
                   "    if (madvise((void*)page, 4096, MADV_DONTNEED) == 0) return -1;\n"
-                  "    if (errno != EPERM && errno != EINVAL && errno != ENOMEM) return -2;\n"
+                  "    if (errno != EPERM) return -2;\n"
                   "    if (mem_elf_probe_target() != 0x1234) return -3;\n"
                   "    return 0;\n"
+                  "}\n"
+                  "EXPORT int mem_madvise_subpage_ro_reject(void) {\n"
+                  "    const size_t len = 64 * 1024;\n"
+                  "    unsigned char *p = (unsigned char*)mmap(NULL, len,\n"
+                  "        PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);\n"
+                  "    size_t i;\n"
+                  "    if (p == MAP_FAILED) return -1;\n"
+                  "    for (i = 0; i < len; i++) p[i] = 0x5a;\n"
+                  "    if (mprotect(p + 4096, 4096, PROT_READ) != 0) {\n"
+                  "        int e = errno; munmap(p, len); return -(10+e);\n"
+                  "    }\n"
+                  "    errno = 0;\n"
+                  "    if (madvise(p, len, MADV_DONTNEED) == 0) { munmap(p, len); return -2; }\n"
+                  "    if (errno != EPERM) { munmap(p, len); return -3; }\n"
+                  "    for (i = 0; i < len; i++) if (p[i] != 0x5a) { munmap(p, len); return -4; }\n"
+                  "    munmap(p, len);\n"
+                  "    return 0;\n"
+                  "}\n"
+                  "EXPORT int mem_madvise_unaligned_nondontneed(int require_einval) {\n"
+                  "    const size_t len = 64 * 1024;\n"
+                  "    unsigned char *p = (unsigned char*)mmap(NULL, len,\n"
+                  "        PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);\n"
+                  "    const int advs[2] = { MADV_NORMAL, MADV_WILLNEED };\n"
+                  "    int a;\n"
+                  "    size_t i;\n"
+                  "    if (p == MAP_FAILED) return -1;\n"
+                  "    for (i = 0; i < len; i++) p[i] = 0x5a;\n"
+                  "    if (require_einval) {\n"
+                  "        for (a = 0; a < 2; a++) {\n"
+                  "            errno = 0;\n"
+                  "            if (madvise(p + 4096, 4096, advs[a]) == 0) { munmap(p, len); return -2; }\n"
+                  "            if (errno != EINVAL) { munmap(p, len); return -3; }\n"
+                  "            for (i = 0; i < len; i++) if (p[i] != 0x5a) { munmap(p, len); return -4; }\n"
+                  "        }\n"
+                  "    }\n"
+                  "    munmap(p, len);\n"
+                  "    return 0;\n"
+                  "}\n"
+                  "EXPORT int mem_madvise_elf_nondontneed_reject(void) {\n"
+                  "    uintptr_t page = (uintptr_t)&mem_elf_probe_target & ~(uintptr_t)(4096 - 1);\n"
+                  "    const int advs[2] = { MADV_NORMAL, MADV_WILLNEED };\n"
+                  "    int a;\n"
+                  "    for (a = 0; a < 2; a++) {\n"
+                  "        errno = 0;\n"
+                  "        if (madvise((void*)page, 4096, advs[a]) == 0) return -1;\n"
+                  "        if (errno != EPERM) return -2;\n"
+                  "        if (mem_elf_probe_target() != 0x1234) return -3;\n"
+                  "    }\n"
+                  "    return 0;\n"
+                  "}\n"
+                  "EXPORT int mem_madvise_ro_nondontneed_reject(void) {\n"
+                  "    const size_t len = 64 * 1024;\n"
+                  "    unsigned char *p = (unsigned char*)mmap(NULL, len,\n"
+                  "        PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);\n"
+                  "    const int advs[2] = { MADV_NORMAL, MADV_WILLNEED };\n"
+                  "    int a;\n"
+                  "    size_t i;\n"
+                  "    if (p == MAP_FAILED) return -1;\n"
+                  "    for (i = 0; i < len; i++) p[i] = 0x5a;\n"
+                  "    if (mprotect(p, 4096, PROT_READ) != 0) { int e = errno; munmap(p, len); return -(10+e); }\n"
+                  "    for (a = 0; a < 2; a++) {\n"
+                  "        errno = 0;\n"
+                  "        if (madvise(p, len, advs[a]) == 0) { munmap(p, len); return -2; }\n"
+                  "        if (errno != EPERM) { munmap(p, len); return -3; }\n"
+                  "        for (i = 0; i < len; i++) if (p[i] != 0x5a) { munmap(p, len); return -4; }\n"
+                  "    }\n"
+                  "    munmap(p, len);\n"
+                  "    return 0;\n"
+                  "}\n"
+                  "EXPORT int mem_madvise_file_nondontneed_reject(int fd) {\n"
+                  "    const size_t len = 128 * 1024;\n"
+                  "    unsigned char *p = (unsigned char*)mmap(NULL, len,\n"
+                  "        PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);\n"
+                  "    const int advs[2] = { MADV_NORMAL, MADV_WILLNEED };\n"
+                  "    void *q;\n"
+                  "    int a;\n"
+                  "    if (p == MAP_FAILED) return -1;\n"
+                  "    q = mmap(p + 0x4000, 0x4000, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_FIXED, fd, 0);\n"
+                  "    if (q == MAP_FAILED) { int e = errno; munmap(p, len); return -(20+e); }\n"
+                  "    if (q != p + 0x4000) { munmap(p, len); return -5; }\n"
+                  "    memset(q, 0xaa, 0x4000);\n"
+                  "    for (a = 0; a < 2; a++) {\n"
+                  "        errno = 0;\n"
+                  "        if (madvise(p + 0x4000, 0x4000, advs[a]) == 0) { munmap(p, len); return -2; }\n"
+                  "        if (errno != EPERM) { munmap(p, len); return -3; }\n"
+                  "        if (p[0x4000] != 0xaa || p[0x7fff] != 0xaa) { munmap(p, len); return -4; }\n"
+                  "    }\n"
+                  "    munmap(p, len);\n"
+                  "    return 0;\n"
+                  "}\n"
+                  "EXPORT uint64_t mem_guest_map_anon(uint64_t len, int shared) {\n"
+                  "    int flags = (shared ? MAP_SHARED : MAP_PRIVATE) | MAP_ANONYMOUS;\n"
+                  "    void *p = mmap(NULL, (size_t)len, PROT_READ|PROT_WRITE, flags, -1, 0);\n"
+                  "    if (p == MAP_FAILED) return 0;\n"
+                  "    return (uint64_t)(uintptr_t)p;\n"
+                  "}\n"
+                  "EXPORT int mem_guest_mprotect(uint64_t addr, uint64_t len, int prot) {\n"
+                  "    return mprotect((void*)(uintptr_t)addr, (size_t)len, prot);\n"
+                  "}\n"
+                  "EXPORT int mem_guest_munmap(uint64_t addr, uint64_t len) {\n"
+                  "    return munmap((void*)(uintptr_t)addr, (size_t)len);\n"
+                  "}\n"
+                  "EXPORT int mem_guest_fill(uint64_t addr, uint64_t len, int value) {\n"
+                  "    memset((void*)(uintptr_t)addr, value, (size_t)len);\n"
+                  "    return 0;\n"
+                  "}\n"
+                  "EXPORT int mem_guest_all_eq(uint64_t addr, uint64_t len, int value) {\n"
+                  "    const unsigned char *p = (const unsigned char*)(uintptr_t)addr;\n"
+                  "    for (size_t i = 0; i < (size_t)len; i++)\n"
+                  "        if (p[i] != (unsigned char)value) return 0;\n"
+                  "    return 1;\n"
+                  "}\n"
+                  "EXPORT uint64_t mem_guest_elf_page(void) {\n"
+                  "    return (uint64_t)((uintptr_t)&mem_elf_probe_target & ~(uintptr_t)(4096 - 1));\n"
+                  "}\n"
+                  "EXPORT uint64_t mem_guest_map_file(int fd, uint64_t addr, uint64_t len) {\n"
+                  "    void *q = mmap((void*)(uintptr_t)addr, (size_t)len, PROT_READ|PROT_WRITE,\n"
+                  "                   MAP_PRIVATE|MAP_FIXED, fd, 0);\n"
+                  "    if (q == MAP_FAILED) return 0;\n"
+                  "    return (uint64_t)(uintptr_t)q;\n"
                   "}\n"
                   "EXPORT int mem_brk_probe(int write_flag, uint64_t offset, uintptr_t marker) {\n"
                   "    uintptr_t cur = (uintptr_t)sbrk(0);\n"
@@ -1666,6 +2414,7 @@ int main(void)
             CHECK(run_child(child_madvise_host_shared, &args, 0) == 1);
             CHECK(run_child(child_posix_madvise_non_dontneed, &args, 0) == 1);
             CHECK(run_child(child_madvise_guest_edges, &args, 0) == 1);
+            test_madvise_4k_branch(guest_so, log_path);
             CHECK(run_child(child_brk_grow_legal, &args, 0) == 1);
             CHECK(run_child(child_brk_fixed_remap, &args, 0) == 1);
             {

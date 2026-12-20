@@ -438,7 +438,7 @@ EXPORT int mem_madvise_mixed_file(int fd)
         return -6;
     }
     err = errno;
-    if (err != EPERM && err != EINVAL && err != ENOMEM) {
+    if (err != EPERM) {
         munmap(p, len);
         return -7;
     }
@@ -466,10 +466,190 @@ EXPORT int mem_madvise_elf_reject(void)
     errno = 0;
     if (madvise((void *)page, 4096, MADV_DONTNEED) == 0)
         return -1;
-    if (errno != EPERM && errno != EINVAL && errno != ENOMEM)
+    if (errno != EPERM)
         return -2;
     if (mem_elf_probe_target() != 0x1234)
         return -3;
+    return 0;
+}
+
+/* A single read-only guest 4 KiB subpage inside a larger mapping must reject
+ * the whole MADV_DONTNEED range during the per-guest-page validation pass
+ * before any writable page is cleared. */
+EXPORT int mem_madvise_subpage_ro_reject(void)
+{
+    const size_t len = 64 * 1024;
+    unsigned char *p = (unsigned char *)mmap(
+        NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    size_t i;
+
+    if (p == MAP_FAILED)
+        return -1;
+    for (i = 0; i < len; i++)
+        p[i] = 0x5a;
+    if (mprotect(p + 4096, 4096, PROT_READ) != 0) {
+        int e = errno;
+        munmap(p, len);
+        return -(10 + e);
+    }
+    errno = 0;
+    if (madvise(p, len, MADV_DONTNEED) == 0) {
+        munmap(p, len);
+        return -2;
+    }
+    if (errno != EPERM) {
+        munmap(p, len);
+        return -3;
+    }
+    for (i = 0; i < len; i++) {
+        if (p[i] != 0x5a) {
+            munmap(p, len);
+            return -4;
+        }
+    }
+    munmap(p, len);
+    return 0;
+}
+
+/* Non-DONTNEED advice on a guest range not aligned to the 16 KiB host page
+ * must fail closed without changing contents. */
+EXPORT int mem_madvise_unaligned_nondontneed(int require_einval)
+{
+    const size_t len = 64 * 1024;
+    unsigned char *p = (unsigned char *)mmap(
+        NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    const int advs[2] = { MADV_NORMAL, MADV_WILLNEED };
+    int a;
+    size_t i;
+
+    if (p == MAP_FAILED)
+        return -1;
+    for (i = 0; i < len; i++)
+        p[i] = 0x5a;
+    if (require_einval) {
+        for (a = 0; a < 2; a++) {
+            errno = 0;
+            if (madvise(p + 4096, 4096, advs[a]) == 0) {
+                munmap(p, len);
+                return -2;
+            }
+            if (errno != EINVAL) {
+                munmap(p, len);
+                return -3;
+            }
+            for (i = 0; i < len; i++) {
+                if (p[i] != 0x5a) {
+                    munmap(p, len);
+                    return -4;
+                }
+            }
+        }
+    }
+    munmap(p, len);
+    return 0;
+}
+
+/* ELF mappings must reject non-DONTNEED advice via the unified phase-1
+ * guest/file validation with EPERM. */
+EXPORT int mem_madvise_elf_nondontneed_reject(void)
+{
+    uintptr_t page = (uintptr_t)&mem_elf_probe_target &
+                     ~(uintptr_t)(4096 - 1);
+    const int advs[2] = { MADV_NORMAL, MADV_WILLNEED };
+    int a;
+
+    for (a = 0; a < 2; a++) {
+        errno = 0;
+        if (madvise((void *)page, 4096, advs[a]) == 0)
+            return -1;
+        if (errno != EPERM)
+            return -2;
+        if (mem_elf_probe_target() != 0x1234)
+            return -3;
+    }
+    return 0;
+}
+
+/* A read-only guest 4 KiB subpage rejects non-DONTNEED advice with EPERM. */
+EXPORT int mem_madvise_ro_nondontneed_reject(void)
+{
+    const size_t len = 64 * 1024;
+    unsigned char *p = (unsigned char *)mmap(
+        NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    const int advs[2] = { MADV_NORMAL, MADV_WILLNEED };
+    int a;
+    size_t i;
+
+    if (p == MAP_FAILED)
+        return -1;
+    for (i = 0; i < len; i++)
+        p[i] = 0x5a;
+    if (mprotect(p, 4096, PROT_READ) != 0) {
+        int e = errno;
+        munmap(p, len);
+        return -(10 + e);
+    }
+    for (a = 0; a < 2; a++) {
+        errno = 0;
+        if (madvise(p, len, advs[a]) == 0) {
+            munmap(p, len);
+            return -2;
+        }
+        if (errno != EPERM) {
+            munmap(p, len);
+            return -3;
+        }
+        for (i = 0; i < len; i++) {
+            if (p[i] != 0x5a) {
+                munmap(p, len);
+                return -4;
+            }
+        }
+    }
+    munmap(p, len);
+    return 0;
+}
+
+/* File-backed guest mapping rejects non-DONTNEED advice with EPERM. */
+EXPORT int mem_madvise_file_nondontneed_reject(int fd)
+{
+    const size_t len = 128 * 1024;
+    unsigned char *p = (unsigned char *)mmap(
+        NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    const int advs[2] = { MADV_NORMAL, MADV_WILLNEED };
+    void *q;
+    int a;
+
+    if (p == MAP_FAILED)
+        return -1;
+    q = mmap(p + 0x4000, 0x4000, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_FIXED, fd, 0);
+    if (q == MAP_FAILED) {
+        int e = errno;
+        munmap(p, len);
+        return -(20 + e);
+    }
+    if (q != p + 0x4000) {
+        munmap(p, len);
+        return -5;
+    }
+    memset(q, 0xaa, 0x4000);
+    for (a = 0; a < 2; a++) {
+        errno = 0;
+        if (madvise(p + 0x4000, 0x4000, advs[a]) == 0) {
+            munmap(p, len);
+            return -2;
+        }
+        if (errno != EPERM) {
+            munmap(p, len);
+            return -3;
+        }
+        if (p[0x4000] != 0xaa || p[0x7fff] != 0xaa) {
+            munmap(p, len);
+            return -4;
+        }
+    }
+    munmap(p, len);
     return 0;
 }
 

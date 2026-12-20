@@ -32,6 +32,13 @@ static int host_cb(int a, int b)
     return a * 10 + b;
 }
 
+static int g_cb2_calls;
+static int host_cb2(int a, int b)
+{
+    g_cb2_calls++;
+    return a * 10 + b;
+}
+
 static int case_generated_wrapper(void)
 {
     int expected_add = getenv("WEFT_COMPAT_TAMPER") ? 6 : 7;
@@ -87,11 +94,10 @@ static int case_runtime_errors(void)
     return 0;
 }
 
-static int case_callback_unregister_safe(void)
+static int case_callback_unregister_contract(void)
 {
     int (*call_cb)(int (*)(int, int), int, int);
     int r;
-    int before;
 
     CHECK(nbl_rt_ensure(), "nbl_rt_ensure failed");
     call_cb = (int (*)(int (*)(int, int), int, int))nbl_rt_resolve(
@@ -99,6 +105,7 @@ static int case_callback_unregister_safe(void)
     CHECK(call_cb != NULL, "resolve shim_call_cb failed");
 
     g_cb_calls = 0;
+    g_cb2_calls = 0;
     CHECK(nbl_rt_register_cb((void *)&host_cb, 0x1234u, "iFii") == 0,
           "register_cb failed");
     CHECK(nbl_rt_register_cb((void *)&host_cb, 0x1234u, "iFii") == 0,
@@ -111,13 +118,34 @@ static int case_callback_unregister_safe(void)
           "callback call expected 34/1 got %d/%d", r, g_cb_calls);
 
     CHECK(nbl_rt_unregister_cb((void *)&host_cb) == 0, "unregister_cb failed");
-    before = g_cb_calls;
-    r = call_cb(host_cb, 3, 4);
-    CHECK(g_cb_calls == before && r != 34,
-          "old callback bridge still invoked host: r=%d calls=%d/%d", r,
-          g_cb_calls, before);
+    /* Old bridge pointers are caller UB after unregister and are not called.
+     * Observable checks cover host not being invoked, duplicate unregister
+     * failure, re-registration, and an unrelated callback still working. */
+    CHECK(g_cb_calls == 1,
+          "unregister unexpectedly invoked host callback: calls=%d",
+          g_cb_calls);
     CHECK(nbl_rt_unregister_cb((void *)&host_cb) < 0,
-          "second unregister_cb should fail safely");
+          "second unregister_cb should fail");
+
+    CHECK(nbl_rt_register_cb((void *)&host_cb, 0x1234u, "iFii") == 0,
+          "re-register after unregister should succeed");
+    CHECK(nbl_rt_unregister_cb((void *)&host_cb) == 0,
+          "second-cycle unregister_cb failed");
+    CHECK(nbl_rt_unregister_cb((void *)&host_cb) < 0,
+          "duplicate unregister after re-register should fail");
+
+    CHECK(nbl_rt_register_cb((void *)&host_cb2, 0x2234u, "iFii") == 0,
+          "register_cb(host_cb2) failed");
+    r = call_cb(host_cb2, 5, 6);
+    CHECK(r == 56 && g_cb2_calls == 1,
+          "new callback call expected 56/1 got %d/%d", r, g_cb2_calls);
+    CHECK(g_cb_calls == 1,
+          "new callback invocation leaked into unregistered host_cb: %d",
+          g_cb_calls);
+    CHECK(nbl_rt_unregister_cb((void *)&host_cb2) == 0,
+          "unregister_cb(host_cb2) failed");
+    CHECK(nbl_rt_unregister_cb((void *)&host_cb2) < 0,
+          "duplicate unregister_cb(host_cb2) should fail");
     return 0;
 }
 
@@ -152,8 +180,8 @@ int main(int argc, char **argv)
                              case_generated_wrapper, no_fork);
     fails += compat_run_case("shim.runtime_errors", case_runtime_errors,
                              no_fork);
-    fails += compat_run_case("shim.callback_unregister_safe",
-                             case_callback_unregister_safe, no_fork);
+    fails += compat_run_case("shim.callback_unregister_contract",
+                             case_callback_unregister_contract, no_fork);
     fails += compat_run_case("shim.shutdown_reload", case_shutdown_reload,
                              no_fork);
     return fails == 0 ? 0 : 1;

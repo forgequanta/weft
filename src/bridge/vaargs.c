@@ -732,10 +732,6 @@ int weft_bridge_vaargs_call_direct(const void *entry,
                   "vaargs: NULL entry/signature/frame");
         return WEFT_ERR_INVALID;
     }
-    if (meta != NULL && !weft_registry_entry_is_valid(meta)) {
-        set_error(errbuf, errlen, "vaargs: hostfunc entry is tombstoned");
-        return WEFT_ERR_NOT_FOUND;
-    }
     local_in = *in;
     has_a_tail = !fixed_sig->is_variadic && fixed_sig->arg_count > 0 &&
                  fixed_sig->args[fixed_sig->arg_count - 1].kind ==
@@ -775,12 +771,6 @@ int weft_bridge_vaargs_call_entry(const weft_reg_entry *entry,
     if (entry == NULL || in == NULL || out == NULL) {
         set_error(errbuf, errlen, "vaargs: NULL entry or frame");
         return WEFT_ERR_INVALID;
-    }
-    if (!weft_registry_entry_is_valid(entry)) {
-        set_error(errbuf, errlen,
-                  "vaargs: hostfunc entry '%s' is tombstoned/unregistered",
-                  entry->name != NULL ? entry->name : "(unknown)");
-        return WEFT_ERR_NOT_FOUND;
     }
     if (entry->kind != WEFT_REG_KIND_FUNC) {
         set_error(errbuf, errlen,

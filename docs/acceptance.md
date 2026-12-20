@@ -1,342 +1,347 @@
-# Weft 最终集成验收报告（任务 7.5）
+# Weft 最终集成验收报告（`weft-runtime-simplification`）
 
-日期：2026-12-20
-宿主机：LoongArch64（Loongson-3A6000，8 vCPU/8 线程），Loongnix GNU/Linux 25，
-内核 `6.6.52-loong64`，gcc `14.2.0-19.lnd.1+b1`，glibc 2.43，GNU ld 2.44，
-CMake 3.31.6，zig 0.17.1，openspec 2.4.1，宿主页 `16 KiB`（16384 bytes）；
-`/usr/bin/Xvfb` 可用。
+- 日期：2026-12-20
+- 宿主机：LoongArch64（Loongson-3A6000，8 vCPU/8 线程），Loongnix GNU/Linux 25，
+  内核 `6.6.52-loong64`，GCC `14.2.0-19.lnd.1+b1`，glibc 2.43，GNU ld 2.44，
+  CMake 3.31.6，zig 0.17.1，宿主页 `16 KiB`（16384 bytes），`/usr/bin/Xvfb` 可用。
+- 代码状态：仓库根包含 `weft-runtime-simplification` 的未提交实现与文档改动；
+  `third_party/box64` 工作树包含本 change 的未提交补丁（基线 fork HEAD 为
+  `f30ab73a36acf200900a676b50aa9ab640cf48ef`）。验收期间**未修改生产源码**；初始
+  clean build 后发现两处旧契约测试问题（`unit_api_method_stub` 未迁移内建强 mock；
+  `compat` 保留旧“注销后调用回调”断言），由第 2 组修复测试后对 clean build 做增量
+  重建并重跑（root/engine 产物时间戳与 SHA-256 未变），最终 `g8b` CTest 22/22 与
+  `run_all` extras 4/1/0 才全绿；最终结果与证据见第 2/3 节。
+- 证据日志均保留在 `/tmp/opencode/`；干净构建目录为
+  `/tmp/opencode/weft-build-final-clean`。最终测试矩阵、覆盖说明与 x87 性能观察同步
+  记录在 `docs/testing.md`；公开契约与已知边界见 `docs/api.md`、`docs/exit.md`、
+  `docs/architecture.md`、`docs/review-findings.md`。
 
-最终代码状态：
-- 仓库根 `/home/wgq/workspace/weft` 未 commit，包含 1.x–7.4 累积改动；7.5 仅更新本报告。
-- `third_party/box64` 子模块 HEAD：`f30ab73a36acf200900a676b50aa9ab640cf48ef`
-  （`weft-loader: emulate incomplete libxcb-render wrappers`；相对基线
-  `f9d704df57af33b0c4409cb00e9ef4cb46a2e648` 共 52 个线性提交），工作树干净。
-- 7.5 执行期间 7.4 只读复核并行；观察到 `docs/review-findings.md`、
-  `docs/architecture.md`、`docs/api.md` 等文档在 2026-12-20 00:16–00:17 更新，
-  最终 `openspec validate --strict/--all` 与 `git diff --check` 在更新后的文档快照上
-  执行通过。本报告只归档本次验收快照，不修改 7.4 文档或 `tasks.md` 勾选状态。
-- 最终验收未重建/覆盖 legacy 基线：`build/box64/libbox64.so` 保持原有
-  `2026-12-17 01:38:52 +0800`、107,107,904 bytes、sha256
-  `a6721cc844887b1d589cfe7401d34b1ad57ac66805e1048db150f2e1cd925bc1`
-  （验收前后一致）。
+## 1. 干净构建（Clean Build）
 
-## 1. 干净构建（`build-clean`）
-
-执行命令（日志 `/tmp/opencode/r75_clean_build.log`）：
+标准默认 CMake 配置（完整 box64 `weft-engine` ExternalProject 构建）：
 
 ```bash
-cd /home/wgq/workspace/weft
-rm -rf build-clean
-cmake -S . -B build-clean -DCMAKE_BUILD_TYPE=RelWithDebInfo
-cmake --build build-clean -j"$(nproc)"
+rm -rf /tmp/opencode/weft-build-final-clean
+cmake -S . -B /tmp/opencode/weft-build-final-clean -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build /tmp/opencode/weft-build-final-clean -j"$(nproc)"
 ```
 
-结果：
+结果（日志 `/tmp/opencode/g8-clean-configure.log`、`/tmp/opencode/g8-clean-build.log`）：
 
-- `R75_CONFIGURE_RC=0`，`R75_BUILD_RC=0`，命令返回码 0。
-- 起止：`2026-12-20 00:10:47 +0800` → `2026-12-20 00:26:44 +0800`，
-  总耗时 **957s**（约 16 分钟；含 box64 `weft-engine` ExternalProject 编译与
-  LTO 链接）。
-- 产物：
-  - `build-clean/libweft.so`：1,213,128 bytes，sha256
-    `8f685421befa2d81da7944a28f006c08bbb0e9d73f6a88df28e186086c5d8454`
-  - `build-clean/libweft-engine.so`：106,750,240 bytes，sha256
-    `8899f04e6b973aa026de4e31c72a9a8af691ebd73eaab27b3f792b702af37a4b`
-- 根构建烟雾测试（日志 `/tmp/opencode/r75_root_smoke.log`）：
+- 配置与构建返回码均为 0（`CLEAN_BUILD_RC=0`）；`weft-engine` ExternalProject
+  完整配置/编译并输出同目录引擎。
+- 产物与 sha256：
+  - `/tmp/opencode/weft-build-final-clean/libweft.so`（1,208,664 bytes）：
+    `50406a88d22cb293bc6dd3c35c8feb20ef16d308598651dbcf512a53ca98986a`
+  - `/tmp/opencode/weft-build-final-clean/libweft-engine.so`（106,638,264 bytes）：
+    `a20abf020f7cf545794e84b1a5d2e3a08cf5f27011e6f9c8cf36fbd8b23003f4`
+- 同目录 `libweft.so` + `libweft-engine.so` 满足确定性 `$ORIGIN` 加载、同版本私有协议
+  v2 成对部署；打包验证另行确认公开 16 导出、内部引擎显式允许列表（当前 13 项接口 +
+  4 个允许 LOCAL glue）、无禁用依赖/RPATH。
+- clean build root smoke 补充运行（日志 `/tmp/opencode/g8b-root-smoke.log`，rc=0）：
 
 ```bash
-tests/spikes/run_root_build_smoke.sh build-clean
-# RC=0（约 1s）
-[PASS] exports: libweft.so=16 libweft-engine.so=13
-[PASS] weft_load(NULL) loaded libweft-engine.so from $ORIGIN
-[PASS] weft_unload() succeeded
-run_root_build_smoke: PASS
+TMPDIR=/tmp/opencode bash tests/spikes/run_root_build_smoke.sh \
+  /tmp/opencode/weft-build-final-clean
 ```
 
-- 干净构建的 `build-clean/box64/` 仅生成本次 `weft-engine` 子构建，不重新编译
-  legacy `libbox64.so`。为让 `run_all.sh --all` 的 legacy exit 红证复用不可变基线，
-  现场创建符号链接（不修改源码/不重建 box64）：
-  `build-clean/box64/libbox64.so -> ../../build/box64/libbox64.so`；
-  `sha256sum` 仍为上述 `a6721c...`。7.5 未修改 `tests/initial/run_all.sh`。
+输出 `[PASS] exports: libweft.so=16 libweft-engine.so=13 (explicit allowlist)`、
+`$ORIGIN` 加载/卸载与缺少同目录引擎时拒绝从 `LD_LIBRARY_PATH` 加载；root smoke
+自身只校验 13 个 GLOBAL/WEAK 引擎导出，4 个允许 LOCAL glue
+（`calloc`/`dlopen`/`dlsym`/`free`）由第 5 节 `packaging/verify_package.sh`
+（13 checks PASS）校验。
+- 验收过程说明：首次 `g8-ctest.log` / `g8-run-all.log` 暴露上述两处测试侧旧契约问题；
+  测试修复后执行增量重建（`g8b-incremental-build.log`，主要重建 `unit_api_method_stub`
+  与相关测试目标；`libweft.so`/`libweft-engine.so` 保持初始 15:31 构建时间戳，SHA-256
+  仍与上面一致），随后重跑得到 `g8b-ctest.log` 22/22 与 `g8b-run-all.log`
+  suites 14/14、extras 4/1/0 的最终全绿结果。
 
-## 2. CTest（`build-clean`）
-
-命令与日志：
+## 2. CTest（干净构建）
 
 ```bash
-ctest --test-dir build-clean --output-on-failure
-# 日志：/tmp/opencode/r75_ctest.log；RC=0；外层耗时 28s（CTest 27.35s）
+ctest --test-dir /tmp/opencode/weft-build-final-clean --output-on-failure
+# 日志：/tmp/opencode/g8b-ctest.log；CTEST_RC=0；总耗时 7.30s
 ```
 
-结果：**100% tests passed, 0 tests failed out of 20**。
+结果：**100% tests passed, 0 tests failed out of 22**，**0 CTest SKIP**。
 
 | # | 测试 | 结果 | 用时 |
 | --- | --- | --- | --- |
 | 1 | `unit_abi_classify` | Passed | 0.00s |
 | 2 | `unit_abi_layout` | Passed | 0.00s |
 | 3 | `unit_abi_vaargs` | Passed | 0.00s |
-| 4 | `unit_api_method_stub` | Passed | 0.21s |
-| 5 | `unit_bridge_callback` | Passed | 0.61s |
-| 6 | `unit_bridge_callback_abi_consistency_43` | Passed | 0.00s |
-| 7 | `unit_bridge_callback_lifecycle` | Passed | 4.39s |
-| 8 | `unit_bridge_vaargs_policy` | Passed | 0.00s |
-| 9 | `unit_loader_deadcode` | Passed | 0.00s |
-| 10 | `unit_loader_dl_api` | Passed | 0.15s |
-| 11 | `unit_loader_dlclose` | Passed | 0.49s |
-| 12 | `unit_loader_policy` | Passed | 0.00s |
-| 13 | `unit_registry_registry` | Passed | 0.29s |
-| 14 | `unit_runtime_context` | Passed | 0.32s |
-| 15 | `unit_runtime_fork` | Passed | 0.49s |
-| 16 | `unit_runtime_memory` | Passed | 0.35s |
-| 17 | `unit_runtime_thread` | Passed | 19.69s |
-| 18 | `unit_sig_sig` | Passed | 0.00s |
-| 19 | `unit_signal_forward` | Passed | 0.35s |
-| 20 | `unit_stub_ffi_stub` | Passed | 0.01s |
+| 4 | `unit_api_engine_loading` | Passed | 0.14s |
+| 5 | `unit_api_engine_protocol` | Passed | 0.00s |
+| 6 | `unit_api_method_stub` | Passed | 0.28s |
+| 7 | `unit_bridge_callback` | Passed | 0.38s |
+| 8 | `unit_bridge_callback_abi_consistency_43` | Passed | 0.00s |
+| 9 | `unit_bridge_callback_lifecycle` | Passed | 0.08s |
+| 10 | `unit_bridge_vaargs_policy` | Passed | 0.00s |
+| 11 | `unit_loader_deadcode` | Passed | 0.00s |
+| 12 | `unit_loader_dl_api` | Passed | 0.17s |
+| 13 | `unit_loader_dlclose` | Passed | 0.57s |
+| 14 | `unit_loader_policy` | Passed | 0.00s |
+| 15 | `unit_registry_registry` | Passed | 0.03s |
+| 16 | `unit_runtime_context` | Passed | 0.18s |
+| 17 | `unit_runtime_fork` | Passed | 0.55s |
+| 18 | `unit_runtime_memory` | Passed | 0.51s |
+| 19 | `unit_runtime_thread` | Passed | 3.93s |
+| 20 | `unit_sig_sig` | Passed | 0.00s |
+| 21 | `unit_signal_forward` | Passed | 0.44s |
+| 22 | `unit_stub_ffi_stub` | Passed | 0.01s |
 
-## 3. 端到端 suites 与 extras（`run_all.sh --all`，指向 `build-clean`）
+说明：`unit_api_method_stub` 自身汇总为 2267 passed / 0 failed / 1 skipped，内部打印
+1 条可审计 `[SKIP]` 子项：存在配对引擎时为 `[SKIP] real engine integration not
+exercised in 3.7 unit test (mock engine ops used); libweft-engine.so present,
+end-to-end real-engine wiring covered by 3.8/6.6`，缺失时为 `[SKIP]
+libweft-engine.so not present; mock engine ops used`（mock engine ops 覆盖 stubs，
+真实引擎接线由 E2E 套件覆盖）；该内部子项不是 CTest `SKIP_RETURN_CODE` 的 skipped
+测试，本干净构建 CTest 层 0 skipped、该测试判定 Passed。
 
-命令（日志 `/tmp/opencode/r75_run_all_all.log`；RC=0；耗时 **87s**）：
+## 3. 端到端 suites 与 extras（干净构建）
 
 ```bash
-WEFT_BUILD_DIR="$PWD/build-clean" \
-WEFT_EXIT_LEGACY_OUT="$PWD/build-clean/exit_legacy" \
-tests/initial/run_all.sh --all
+WEFT_BUILD_DIR=/tmp/opencode/weft-build-final-clean tests/initial/run_all.sh --all
+# 日志：/tmp/opencode/g8b-run-all.log；RUN_ALL_RC=0
 ```
 
-结果：**Summary: 14/14 suites passed, 0 failed**；
-**Extras summary: 5 passed, 0 skipped, 0 failed (total 5)**。
-日志共 349 个 `[PASS]`、3 个 `[SKIP]`、0 个 `[FAIL]`。
+结果：
+
+- **Summary: 14/14 suites passed, 0 failed**
+- **Extras summary: 4 passed, 1 skipped, 0 failed (total 5)**
 
 ### 3.1 suites 明细
 
-| Suite | 结果 | PASS/SKIP/FAIL | 说明 |
+| Suite | 结果 | PASS/SKIP/FAIL | 关键说明 |
 | --- | --- | --- | --- |
-| `abi` | PASS | 41/0/0 | 含 x87 精度、`large_stack_frame_160k`、`seccomp_large_frame_8m` |
-| `basic` | PASS | 7/0/0 | load/unload 与基础调用 |
-| `callbacks` | PASS | 13/0/0 | `callbacks.vaargs`、`callbacks.concurrent_registry` 等真实 E2E |
-| `deps_check` | PASS | 7/0/0 | 依赖/符号负向与正向 |
+| `abi` | PASS | 41/0/0 | 含 `abi.x87_precision_cw`、`abi.long_double`、`abi.large_stack_frame_160k`、`abi.seccomp_large_frame_8m`、`abi.va_list_a_rejected` |
+| `basic` | PASS | 7/0/0 | load/unload、基础调用、重复 dlopen/dlclose、unload 清理句柄 |
+| `callbacks` | PASS | 13/0/0 | bridge 透明性标量/浮点/结构体/inout/重入、多线程、`callbacks.concurrent_registry`、`callbacks.unregister`、`callbacks.vaargs` |
+| `deps_check` | PASS | 7/0/0 | 依赖/符号正负向与 JSON 输出 |
 | `dummy` | PASS | 2/0/0 | harness 正/负向基础 |
-| `exit` | PASS | 21/0/0 | exit/atexit 生命周期与退出策略 |
-| `fork` | PASS | 13/0/0 | atfork/child 恢复与限制边界 |
-| `isa` | PASS | 23/1/0 | SKIP：`isa.tls_local_exec` |
-| `loader` | PASS | 53/2/0 | SKIP：`loader.compile.tls_local_exec`、`loader.tls.local_exec` |
-| `memory` | PASS | 19/0/0 | host/guest 内存边界与 `madvise`/`brk` |
-| `negative` | PASS | 6/0/0 | 非法参数/配置负向 |
-| `registry` | PASS | 31/0/0 | 含 `hard_resolver_error.{interp,dynarec}`、并发/真实解析 |
-| `signals` | PASS | 15/0/0 | 宿主同步/异步信号共存、恢复与 `host_dispatch` |
-| `threads` | PASS | 34/0/0 | 卸载/重载、TLS 清理、并发 owner 竞争与拒绝窗口 |
+| `exit` | PASS | 21/0/0 | 退出策略、并发 cleanup、`cxa_finalize` 竞争、TLS 析构/fini |
+| `fork` | PASS | 14/0/0 | atfork/child 恢复、`fork.atfork_concurrent_register_unload_fork` 300 次注册+并发 fork+卸载、single registration、vfork/clone |
+| `isa` | PASS | 23/1/0 | `isa.x87_longdouble`；SKIP：`isa.tls_local_exec`（见 3.3） |
+| `loader` | PASS | 46/2/0 | 共享 75 项策略表/搜索隔离、IFUNC/ELF/sstrip、dlclose 依赖/关闭失败/路径别名/wrapped 资源、atfork；SKIP：2 个 toolchain local-exec TLS（见 3.3） |
+| `memory` | PASS | 19/0/0 | `map_fixed_*`、`madvise_host_*`/`guest_allowed`/`edges`、brk 保护与故障、premap ASLR |
+| `negative` | PASS | 6/0/0 | 非法参数/配置/句柄/签名负向 |
+| `registry` | PASS | 33/0/0 | interp+dynarec 两模式、`unregister_resolution`、`hard_resolver_error`、`hostdata_not_callable`、并发 `threaded`、`public_api` |
+| `signals` | PASS | 15/0/0 | 宿主 handler 共存/条件恢复、`host_dispatch`、`SA_SIGINFO`/ucontext、链式转发、crash 诊断 |
+| `threads` | PASS | 32/0/0 | 合法并发、pool reload、TLS/worker 清理、active call 停止后卸载、slow worker 静默后卸载、global owner race、unload many threads、未加载卸载隔离 |
 
-必要 SKIP（均不计为 PASS，原因明确）：
-
-- `isa.tls_local_exec`：工具链在 x86_64 DSO 中拒绝
-  `R_X86_64_TPOFF32` local-exec TLS relocation；
-- `loader.compile.tls_local_exec`：同上，链接阶段拒绝 local-exec TLS；
-- `loader.tls.local_exec`：工具链无法在 DSO 中生成 local-exec TLS。
-
-### 3.2 extras 明细（全部使用 `build-clean` 产物）
+### 3.2 extras 明细
 
 | Extra | 结果 | 关键证据 |
 | --- | --- | --- |
-| `compat` | PASS | `tests/compat/test_nbl_shim_swap.sh`：shim wrapper、运行时错误、callback 安全注销、shutdown/reload、basic/vaargs/bad sign、errors no abort、repeat load/unload 全部 PASS |
-| `real.smoke` | PASS | 日志显示 `real: build=/home/wgq/workspace/weft/build-clean/libweft.so (+libweft-engine.so)`；dynarec=0/1 version/free_loop/global_init 回调全 PASS |
-| `perf` | PASS | 使用 `build-clean`；dynarec=0/1 `add+hello`/startup/RSS/100 次 load-unload stability 全 PASS；输出 `build-clean/acceptance/perf/` |
-| `packaging.verify` | PASS | 使用 `build-clean`；两次构建哈希一致、payload 仅允许 11 文件、16/13 导出与依赖检查、SDK/deb 洁净 smoke 全 PASS |
-| `legacy.exit_red` | PASS | 复用 `build-clean/box64/libbox64.so` 符号链接（sha256 不变）；attempt 1 复现 `rc=42 kind=hidden-crash`（含 `Sigfault/Segbus while quitting, exiting silently` 标记）；红证样本保存在 `build-clean/exit_legacy/repro_sample.log` |
+| `compat` | PASS | `tests/compat/test_nbl_shim_swap.sh`：shim wrapper、运行时错误、`shim.callback_unregister_contract`、shutdown/reload、basic/vaargs/bad runtime signature/errors no abort/repeat load-unload 全 PASS |
+| `real.smoke` | PASS | 真实 `libbrowserengine-x86_64.so`；dynarec=0/1 `version`/`free_loop`/`global_init_callback` 全 PASS；`real.browser_engine_smoke` PASS |
+| `perf` | PASS | `tests/perf/bench_calls.sh`：dynarec=0/1 `add+hello`、startup、RSS、100 次 load/unload stability 全 PASS；摘要 `pass_markers=10 fail_markers=0 skip_markers=0` |
+| `packaging.verify` | PASS | 内嵌于 `--all` 执行，13 checks PASS（与第 5 节独立执行一致） |
+| `legacy.exit_red` | SKIP | clean build 无 `build/box64/libbox64.so`，脚本不重建 box64（见 3.3；非 FAIL，不计 PASS） |
 
-`real.smoke` 在 `run_all --all` 中 Dynarec=0/1 均通过（version=`1.3.7.42`、
-status=`47`、1000 次 `get_param_by_id`+`free` RSS 增量 0 KiB、
-`event_cb_calls=1` type=58）；`--with-soak` 未在 `--all` 中请求，已按任务要求
-另行直接运行 30s soak（见第 4 节）。
+### 3.3 SKIP 汇总（不计 PASS）
 
-## 4. 真实 `libbrowserengine-x86_64.so` smoke 与 30s soak（clean build）
+本验收所有 SKIP 单列如下，均有明确原因/替代证据：
 
-两条命令均显式使用 `WEFT_BUILD_DIR=$PWD/build-clean`：
+| 位置 | SKIP 项 | 原因 | 处理/替代 |
+| --- | --- | --- | --- |
+| suites | `isa.tls_local_exec` | 工具链/链接器拒绝 x86_64 DSO 中 `R_X86_64_TPOFF32` local-exec TLS relocation | 工具链限制，保留普通 TLS 模型测试（`isa.tls_models` PASS） |
+| suites | `loader.compile.tls_local_exec` | 同一工具链链接阶段拒绝 local-exec TLS | 工具链限制 |
+| suites | `loader.tls.local_exec` | 工具链无法在 DSO 生成 local-exec TLS | 工具链限制；其它 TLS 模型 PASS |
+| extras | `run_all.extra.legacy.exit_red` | 默认干净 CMake 构建不生成 `box64/libbox64.so`，脚本不重建 box64 | 保留 legacy exit 红证脚本；在具备不可变基线 `libbox64.so` 的环境可单独复现 |
+| sanitizer TSan | `stress_abi_engine_reentrant` | 未插桩 box64 engine/JIT/信号 runtime 与 TSan 冲突 | ASan+UBSan/plain PASS + 纯 Weft TSan ABI/栈压力替代 |
+| sanitizer TSan | `stress_exit_cleanup` | 未插桩 box64 guest signal/exit 路径与 TSan 冲突 | ASan+UBSan/plain PASS + `stress_exit_fork_atexit_core` TSan PASS |
+| sanitizer TSan | `stress_loader_engine_unload` | 依赖未插桩 box64 engine 信号/JIT | ASan+UBSan/plain PASS + `stress_loader_mock_lifecycle` TSan PASS |
+| sanitizer TSan | `stress_loader_old_stub` | 依赖未插桩 box64 engine/JIT | ASan+UBSan/plain PASS + `stress_loader_mock_lifecycle` TSan PASS |
+
+无其它 SKIP；CTest 层 0 SKIP。
+
+## 4. 真实 `libbrowserengine-x86_64.so` smoke 与 30s soak
+
+smoke 在 `run_all --all` 的 `real.smoke` 中使用干净构建产物执行，日志
+`/tmp/opencode/g8b-run-all.log`；单独 soak 命令：
 
 ```bash
-WEFT_BUILD_DIR="$PWD/build-clean" tests/real/run_browser_engine.sh --smoke
-# RC=0；耗时约 4s；日志 /tmp/opencode/r75_real_smoke.log
-
-WEFT_BUILD_DIR="$PWD/build-clean" tests/real/run_browser_engine.sh --soak --duration 30
-# RC=0；耗时约 65s（dynarec=0/1 各 30s）；日志 /tmp/opencode/r75_real_soak30.log
+WEFT_BUILD_DIR=/tmp/opencode/weft-build-final-clean \
+  tests/real/run_browser_engine.sh --soak --duration 30
+# 日志：/tmp/opencode/g8-real-soak30.log；REAL_SOAK_RC=0
 ```
 
-smoke 结果（dynarec=0 与 dynarec=1）：
+smoke 结果（dynarec=0/1 均 PASS）：
 
-- 真实引擎：`/opt/baidunetdisk/libbrowserengine-x86_64.so`（x86-64 ELF）；
-  被加载构建为 `/home/wgq/workspace/weft/build-clean/libweft.so (+libweft-engine.so)`。
-- `browser_engine_get_version()` = `1.3.7.42`；`get_param_by_id(0)` 返回非空临时
-  HOME 配置路径、status=47；1000 次 `get_param_by_id` + `browser_engine_free`
-  全成功，RSS 增量 0 KiB（dyn0 68624→68624 KiB，dyn1 104672→104672 KiB）。
-- `browser_engine_global_init` / `global_uninit` 返回 0；真实触发
-  `event_cb_calls=1`、type=58、payload=`{"status":"0","text":"百度网盘"}`；
-  `log_cb_calls=0` 为无隔离 HOME 可选日志配置时的预期分支，非伪造。
-- 无超时/信号；`netdisk_service` 的 guest x86 execve 按嵌入式 Weft 设计输出明确
-  诊断并退出，由 runner 清理直接子进程。
+- `browser_engine_get_version()` = `1.3.7.42`；`get_param_by_id(0)` 返回隔离临时 HOME 下
+  非空路径、status=56（环境相关库状态值，测试只断言字符串非空与 free 行为）。
+- 1000 次 `get_param_by_id` + `browser_engine_free` 全成功，RSS 增量 0 KiB
+  （dyn0 67952→67952 KiB，dyn1 104352→104352 KiB；引用最终日志
+  `/tmp/opencode/g8b-run-all.log`）。
+- `browser_engine_global_init`/`global_uninit` 返回 0，真实触发 common-event callback
+  `event_cb_calls=1`、`event_type=58`、payload 非空；`log_cb_calls=0` 为无隔离 HOME 可选
+  日志配置的预期分支。
+- 无超时/信号；guest 内部 `netdisk_service` x86 execve 限制按嵌入式 Weft 设计输出诊断
+  并由 runner 清理子进程。
 
-soak 结果：
+soak 结果（30s，dynarec=0/1 均 PASS）：
 
 ```text
-[INFO] real.soak: dynarec=0 duration=30s display=:97 home=/tmp/weft-real.PsOLwi/run-dyn0/home
+[INFO] real.soak: dynarec=0 duration=30s display=:97 home=/tmp/opencode/weft-real.tTzz7z/run-dyn0/home
 [PASS] real.soak.dyn0: ran 30s version=1.3.7.42 no-crash no-be-server no-socket
-[INFO] real.soak: dynarec=1 duration=30s display=:97 home=/tmp/weft-real.PsOLwi/run-dyn1/home
+[INFO] real.soak: dynarec=1 duration=30s display=:97 home=/tmp/opencode/weft-real.tTzz7z/run-dyn1/home
 [PASS] real.soak.dyn1: ran 30s version=1.3.7.42 no-crash no-be-server no-socket
 [PASS] real.browser_engine_soak
 ```
 
-两种模式均观察到 `browser engine version: 1.3.7.42`，30s 内无
-`SIGSEGV`/`SIGABRT`/core 标记，无 `be-server` 进程，XDG runtime 无遗留 socket，
-脚本清理应用与 Xvfb，无遗留临时目录/进程。真实库限制与根因详见
-`docs/real-browserengine.md`：默认 wrapped 表需将不完整的
-`libxcb-render.so`/`libxcb-render-util.so` 改归 emulated（box64
-`f30ab73a3` + 根 `src/loader/policy.c`）；soak 使用临时空 HOME，未覆盖自动登录
-业务路径，`netdisk_service` x86 CLI re-exec 限制保留。
+两种模式均观察到 `version=1.3.7.42`，30s 内无 `SIGSEGV`/`SIGABRT`/core 标记，无
+`be-server` 进程/socket，脚本清理应用与 Xvfb，无遗留临时目录/进程。真实库已知边界：
 
-## 5. 打包验证（独立执行，`build-clean`）
+- soak 使用临时空 HOME，未覆盖自动登录账号业务长时路径；
+- 嵌入式 Weft 无 x86 可执行 CLI 入口，`netdisk_service` helper 由 runner 诊断退出并清理；
+- 不宣称覆盖未隔离 HOME 下所有真实业务分支。
+
+## 5. 打包验证（独立执行，干净构建）
 
 ```bash
-WEFT_BUILD_DIR="$PWD/build-clean" packaging/verify_package.sh
-# RC=0；耗时约 38s；日志 /tmp/opencode/r75_packaging.log
+WEFT_BUILD_DIR=/tmp/opencode/weft-build-final-clean packaging/verify_package.sh
+# 日志：/tmp/opencode/g8-packaging.log；PACKAGING_RC=0
 ```
 
 结果：**PASS: weft packaging verification complete (13 checks)**。
 
 - 两次 clean package 构建哈希完全一致；
-- 产物：`build-clean/packaging/weft-sdk-0.1.0-loongarch64.tar.gz`
-  （25,017,677 bytes，sha256
-  `931a81abf639368164325eca1c32d01813b7cef08e52d9fc9d6223a4d6f76f45`）、
-  `build-clean/packaging/weft_0.1.0_loong64.deb`
-  （14,159,512 bytes，sha256
-  `10b3fdd4007f85e3cb0c5662fbeecfc8724edbb6ad33a702ca8151aea08f68c2`）；
 - SDK/deb 仅含允许的 11 个 payload 文件（+ SDK manifest）；二进制与
-  `build-clean/libweft*.so` 逐字节一致；仅预期 ELF 共享库；deb control 仅
-  control/postinst/postrm；
-- 许可证/NBL 审计完整（NOTICES、box64 MIT LICENSE、Weft NOTICE 与仓库原件一致），
-  无 NBL/box64 二进制输入；
-- 精确符号/依赖：`libweft.so` 16 个公开导出、`libweft-engine.so` 13 个
-  `weft_engine_*` 全局导出 + 允许的 4 个 LOCAL glue（`calloc/dlopen/dlsym/free`），
-  `DT_NEEDED`/`ldd` 无 `libbox64`/`libnbl`/`libpython3`；RPATH 仅 `$ORIGIN`；
+  `weft-build-final-clean/libweft*.so` 逐字节一致；仅预期 ELF 共享对象；deb control
+  仅 control/postinst/postrm；
+- 许可证/NBL 审计完整（`THIRD-PARTY-NOTICES.txt`、box64 MIT `LICENSE`、
+  `packaging/Weft-NOTICE.txt`），无 NBL/box64 二进制输入；
+- 精确符号/依赖：
+  - `libweft.so` 恰好 16 个公开 `weft_*` 导出（逐项白名单）；
+  - `libweft-engine.so` 为内部实现库，导出全部属于显式允许列表（当前 13 个
+    `weft_engine_*` 接口 + 4 个允许 LOCAL glue `calloc`/`dlopen`/`dlsym`/`free`），
+    不按固定接口数量拒绝合法演进；
+  - `DT_NEEDED`/`ldd` 无 `libbox64.so`/`libbox64-shared.so`/`libnbl.so`/`libpython3.so`；
+    RPATH/RUNPATH 仅 `$ORIGIN` 或不存在；
 - SDK 与 deb 洁净 staged smoke 均通过（guest `add(3,4)=7`，`$ORIGIN` 引擎加载与
   unload 成功）。
 
-许可证文件 sha256：`THIRD-PARTY-NOTICES.txt`
-`9f1e57f82cf65bfcab130598863e877b57a0d45dc9fb27c701588231e06c6d6b`、
-`third_party/box64/LICENSE`
-`18731c3637a3dfc5859be67db7d315d438c531396a4ed15a9c88421b520e7883`、
-`packaging/Weft-NOTICE.txt`
-`138015971eb56bd97f74f8a2bd5769fb8efd016c3e746e49ee8571327aae3490`。
+## 6. 消毒器矩阵（8.2 修正后最终结果）
 
-## 6. OpenSpec 与版本/差异检查
+构建/运行入口 `tests/sanitizer/run_sanitizers.sh`，日志：
 
-```bash
-openspec validate weft-runtime-hardening --strict
-# RC=0：Change 'weft-runtime-hardening' is valid
-# 日志：/tmp/opencode/r75_openspec_strict.log
+- plain stress：`/tmp/opencode/g8c-final-plain.log`（RC=0）
+- ASan+UBSan stress：`/tmp/opencode/g8c-final-asan.log`（RC=0）
+- TSan stress：`/tmp/opencode/g8c-final-tsan.log`（RC=0）
+- sanitizer smoke：`/tmp/opencode/g8-san-smoke-san.log`、`g8-san-smoke-plain.log`
 
-openspec validate --all
-# RC=0：5 passed, 0 failed (5 items)
-# 日志：/tmp/opencode/r75_openspec_all.log
-```
-
-- `git diff --check`（根仓库）：RC=0；
-- `git -C third_party/box64 diff --check`：RC=0；
-- box64 HEAD `f30ab73a36acf200900a676b50aa9ab640cf48ef`，子模块工作树干净；
-- 7.4 状态核对：`docs/review-findings.md` 共 74 个 Finding 标题、74 个最终状态、
-  0 个 `待讨论`；`docs/testing.md` 已记录 7.2/7.3/7.4 结果与本轮 20/20、14/14、
-  extras 5/5 基线。
-
-## 7. 消毒器最终证据（7.2 收尾复核）
-
-7.2 最终构建目录保留在 `/tmp/opencode/r72-final/`（独立于 `build/` 与
-`build-clean/`）。核对当前生产/测试源文件与 7.2 最终日志时间戳：`src/**`、
-`include/**`、`tests/sanitizer/**`、`tests/stress/**`、
-`third_party/box64/libweft/**` 均无晚于 `/tmp/opencode/r72_final_asan.log`
-的修改（后续 7.3/7.4/7.5 仅涉及 `src/loader/policy.c` 在 7.2 重建前已包含、
-`tests/real/**`、`docs/**`、`tests/initial/suites/loader/loader_runner.c` 等）。
-为确认最终代码快照一致，在现有独立 sanitizer build root 上增量复跑完整压力矩阵：
-
-| 矩阵 | 最终复跑日志 | 结果 |
+| 矩阵 | 结果 | 说明 |
 | --- | --- | --- |
-| ASan+UBSan `--stress asan-ubsan` | `/tmp/opencode/r75_asan_rerun.log`（RC=0，约 6s） | **passed=15 skipped=0 failed=0**；无 heap-use-after-free/buffer-overflow/UBSan 报告 |
-| TSan `--stress tsan` | `/tmp/opencode/r75_tsan_rerun.log`（RC=0，约 4s） | **passed=11 skipped=4 failed=0**；无 TSan race report |
-| Plain `--stress --plain` | `/tmp/opencode/r75_plain_rerun.log`（RC=0，约 5s） | **passed=15 skipped=0 failed=0** |
+| ASan+UBSan + TSan smoke | **2 passed / 0 skipped / 0 failed** | 最小并发/生命周期 smoke 在两种消毒器下 PASS |
+| Plain smoke | **1 passed / 0 skipped / 0 failed** | 普通构建 smoke PASS |
+| ASan+UBSan `--stress`（16 目标） | **16 passed / 0 skipped / 0 failed** | 无 heap-use-after-free/buffer-overflow/UBSan 报告 |
+| TSan `--stress`（16 目标） | **12 passed / 4 skipped / 0 failed** | 4 个未插桩 box64 引擎/JIT/信号 SKIP 单列（3.3），不计 PASS；无 TSan race report |
+| Plain `--stress`（16 目标） | **16 passed / 0 skipped / 0 failed** | 未插桩对照；`stress_signal_signal_fastpath` 完整 interposer 计数通过 |
 
-TSan 4 个平台 SKIP（不计 PASS，均有替代验证）：
+矩阵说明：
 
-1. `stress_abi_engine_reentrant`：TSan 运行时不能与未插桩 box64 引擎/JIT 信号路径
-   共存；替代为 ASan+UBSan/plain PASS + 纯 Weft TSan 压力；
-2. `stress_exit_cleanup`：TSan 与 box64 guest signal/exit 路径冲突；替代为
-   ASan+UBSan/plain PASS + `stress_exit_fork_atexit_core` TSan PASS；
-3. `stress_loader_engine_unload`：依赖未插桩 box64 引擎信号/JIT；替代为
-   ASan+UBSan/plain PASS + 纯 Weft snapshots TSan 压力；
-4. `stress_loader_old_stub`：依赖未插桩 box64 引擎/JIT；替代为 ASan+UBSan/plain
-   PASS + 纯 Weft stale-hook/resolver TSan 压力。
+- 当前压力矩阵为 **16 个目标**（含新增 `stress_loader_mock_lifecycle`）。该夹具
+  使用纯 Weft loader + `loader_mock_engine.c` 强 mock 引擎，在 ASan+UBSan/TSan/plain
+  下均 PASS，覆盖：合法 load/dlopen/dlsym/call/dlclose/unload 循环与资源清理、最终
+  `dlclose` 失败时保留 handle/解析可见性与显式+全局调用桩并重试成功、无关/非最终关闭
+  保持有效桩、eager IFUNC `RTLD_DI_LINKMAP` 与 resolver-call 失败回滚、并发不同库的
+  合法 open/resolve/call/close。
+- 旧矩阵中围绕已删除卸载状态机与旧指针安全返回的描述已删除；
+  `stress_loader_old_stub` 现在只验证 8 轮合法 reload/stub 与 5 轮 IFUNC rollback；
+  `stress_loader_engine_unload` 只验证 12 个合法引擎 load/unload 循环；
+  `stress_signal_signal_unload_race` 使用 signal mock engine 验证合法上下文内并发
+  handler 在静默卸载前完成、20 轮 load/handler/unload（4000 次调用），不把卸载与信号
+  重叠作为安全契约测试。
+- TSan 4 个 SKIP 替代证据：ASan+UBSan/plain 对应目标全 PASS；纯 Weft/mock TSan 覆盖
+  包括 `stress_loader_mock_lifecycle`、`stress_exit_fork_atexit_core`、
+  `stress_callback_*`/`stress_bridge_registry_lifecycle`、`stress_signal_*`（mock
+  engine）、`stress_runtime_threadpool_reload`（runtime mock）、`stress_abi_large_stack_args`、
+  `stress_stack_engine_stack_bounds`。SKIP 始终单列，不计 PASS。
+- sanitizer 构建下 `stress_signal_signal_fastpath` 关闭与运行时冲突的 malloc/format
+  interposer；plain 构建保留并验证无锁/无分配/无 `dlopen`/无格式化。
+- 测试 mock 布局：callback `tests/stress/callback/hostfunc_mock_engine.h` +
+  `mock_callback_engine.c`，runtime `runtime_mock_engine.c` +
+  `runtime_mock_harness.h`，signal `signal_mock_engine.c` + `signal_mock_harness.h`，
+  loader `loader_mock_engine.c` + `stress_mock_lifecycle.c`，通用
+  `tests/fixtures/mock_engine/mock_engine.c`。
 
-已修复数据竞争：`src/runtime/context.c` 的 `singleton_ctx_reset` 曾整结构体
-`memset` 写 `_Atomic state` 与并发 `weft_ctx_is_live` 原子读竞争；当前已分离
-原子状态与普通字段，`stress_signal_signal_unload_race` 在 TSan 下通过
-（本轮 200 cycles/5226 handler attempts 无违规）。7.2 原始最终日志仍保留：
-`/tmp/opencode/r72_final_smoke.log`（2/2）、`r72_final_asan.log`（15/15）、
-`r72_final_tsan.log`（11/4 SKIP）、`r72_final_plain.log`（15/15）。
+## 7. x87 回退解释器性能观察（非门禁）
 
-## 8. 红 → 绿证据索引
+LA64 dynarec 对 x87 指令回退解释器以保持 80-bit 精度，正确性由
+`abi.x87_precision_cw`、`abi.long_double`、`isa.x87_longdouble` 验证（干净构建
+`abi` 41/41、`isa` 23 PASS +1 local-exec TLS SKIP）。临时 500k 迭代 guest
+microbenchmark、5 次试验中位数日志 `/tmp/opencode/g8-x87-bench.log`：
 
-| 主题/任务 | 红态/历史证据 | 转绿实现/提交 | 最终验证证据 |
+| workload | `dynarec=0` median | `dynarec=1` median | 观察 |
 | --- | --- | --- | --- |
-| 1.x 根构建/导出/打包/测试卫生 | `docs/review-findings.md` TST-01–08、1.5 假产物负向自检、历史无 `libweft-engine.so`/17→20 ctest 缺口 | 根 CMake `WeftEngine.cmake`、`packaging/verify_package.sh`、`tests/sanitizer/run_sanitizers.sh` | 本报告第 1、2、5、6 节；`/tmp/opencode/r75_clean_build.log`、`r75_root_smoke.log`、`r75_packaging.log` |
-| 2.x ABI 握手/单例 context/TLS/atfork | 2.1–2.9 红态用例与 `docs/review-findings.md` ARC-01/02/03/LIF-08/09/11/LIF-21 | box64 `e3cc4886d`、`c3cafdb90`、`98f1d02c4`、`bffc8613a` 等；Weft context/error/thread/fork 实现 | `ctest` 20/20（`unit_runtime_context/fork/memory/thread/signal_forward`）；`/tmp/opencode/r75_ctest.log` |
-| 3.x callback/registry 生命周期、ABBA、旧 stub | 历史 ASan `heap-use-after-free`（LIF-02）、TSan race（LIF-02）、`docs/testing.md` 第 7/8 章 | box64 `91a9a9744`、`503b4f6c5`、`61dfc1d69`、`ff67364f9` 等 | `callbacks` 13/13、`registry` 31/31；ASan+UBSan/TSan `stress_bridge_registry_lifecycle`、`stress_callback_*` PASS（第 7 节） |
-| 4.x 签名/ABI/vaargs/x87/调用帧与返回值 | 4.1/4.3/4.5/4.7/4.9 红态与 review ARC-08/09/10/11、ABI-01–13 | box64 `5945805a2`、`3059ae766`、`a871d4730`、`bffc8613a`、`bf996b8d4` 等；Weft `abi/`、`stub/ffi`、`bridge/vaargs` | `abi` 41/0、`callbacks` 13/13、`unit_abi_*`/`unit_stub_ffi_stub`/`unit_bridge_*` Passed；`stress_abi_large_stack_args` ASan/TSan/plain PASS |
-| 5.x loader 搜索隔离/策略/IFUNC/resolver/dlclose | 5.1/5.4 红态与 review ARC-04/05/06、LDR-01–09/LIF-13/14/17 | box64 `d964faf7e`、`10e0be47b`、`6c528d8f1`、`f24529a2d`、`a20e6e9cb`、`1134852da`、`fb387b49b`、`f30ab73a3` 等 | `loader` 53 PASS/2 工具链 SKIP、`registry` 31、`stress_loader_*` ASan/plain PASS；TLS/策略/旧 stub 证据见第 3、7 节 |
-| 6.x 信号/内存/exit/线程/fork 生命周期 | 6.1/6.3/6.5/6.8 红态与 review LIF-03–07/15/16/18、LDR-01/02/09、ARC-07 | box64 `74ca49341`、`f23daddf5`、`550243fc0`、`325b01a25`、`550a0cdfc`、`196502684`、`fdb4525f1`、`550a...`/`6deea4333` 等 | `signals` 15/15、`memory` 19/19、`threads` 34/34、`fork` 13/13、`exit` 21/21；`stress_signal_*`/`stress_exit_*` ASan/TSan/plain 结果见第 7 节 |
-| 7.1 覆盖矩阵补齐 | 旧 `docs/testing.md` 覆盖缺口（TST-07）；`CR-`/旧 stub/vaargs 缺失 | 7.1 测试与 `ERROR_LEN=512` box64 `fb387b49b`、`docs/testing.md` 第 7/8 章 | 本轮 clean `callbacks`/`loader`/`registry` 全绿灯；`unit_api_method_stub` Passed |
-| 7.2 ASan+UBSan / TSan 压力与 context race | 历史 UAF/TSan race；`singleton_ctx_reset` 数据竞争 | context `_Atomic` 分离修复（实现代码）；保留 4 个 TSan 平台显式 SKIP + 替代验证 | 第 7 节：ASan 15/0/0、TSan 11/4/0、plain 15/0/0；日志 `r75_*_rerun.log` 与 `r72_final_*` |
-| 7.3 真实库 `xcb_render_*` 阻塞 → PASS | 基线 `/tmp/opencode/r73_baseline_smoke0.log`：emulated `libcairo.so.2` 缺 `xcb_render_composite_glyphs_32` 等；`docs/real-browserengine.md` 记录 | `src/loader/policy.c` 与 box64 `f30ab73a3` 将不完整 wrapped `libxcb-render.so`/`libxcb-render-util.so` 改 emulated；runner 补 `struct_size`/`abi_version` | 第 4 节 `r75_real_smoke.log`/`r75_real_soak30.log`；extras `real.smoke` PASS；`docs/real-browserengine.md` |
-| 7.4 Finding 闭环与文档一致性 | 旧 review 存在待讨论/未回写项、旧 128 截断/旧 wrapped 表/旧 ctest 计数 | `docs/review-findings.md` 74 项全部最终状态；同步 api/architecture/testing/exit/packaging/real 文档；box64 `fb387b49b`/`f30ab73a3` 记录 | 74 状态/74 标题/0 待讨论；`openspec validate --strict` valid、`--all` 5/0；`git diff --check` RC=0；最终快照 00:16–00:17 后验证 |
-| 真实 legacy exit 红证（2.5） | 旧 unmodified `libbox64.so` 多线程 guest `exit(42)` 崩溃/隐藏崩溃 | 保留基线红证，不重建 legacy；6.8/6.9 已在 Weft embedded 路径修复清理并发 | `tests/initial/run_all.sh --all` 中 `legacy.exit_red` PASS：attempt 1 `rc=42 hidden-crash`，`build-clean/exit_legacy/repro_sample.log`；基线 sha 前后不变 |
+| x87 `long double` loop | 697.1 ms | 726.4 ms | dynarec=1 约慢 4%；x87 走 fallback interpreter，无 JIT 加速 |
+| SSE `double` loop | 66.6 ms | 2.01 ms | dynarec=1 约快 33x |
+| x87 相对 SSE JIT | — | — | 该微基准中 x87 路径约比等价 SSE JIT 慢 360x |
+
+该数值仅作性能取舍记录，不是计时门禁，也不影响 sanitizer/功能验收结论；后续优化
+x87 热路径应作为独立性能任务并复用同一基准对比。
+
+## 8. 新契约与红→绿证据索引
+
+| 主题 | 覆盖/回归证据 | 最终结果 |
+| --- | --- | --- |
+| bridge 透明性与 ABI 等价 | `callbacks` 13/13、`abi` 41/41、`unit_bridge_callback`、`unit_bridge_callback_abi_consistency_43`、`stress_callback_bridge_contract` | 参数/返回值/浮点/结构体/inout/long double/重入/错误与直接宿主调用一致；ASan/TSan/plain PASS |
+| `weft_unregister_hostfunc` 立即可见性 | `registry.unregister_resolution.{interp,dynarec}`、`registry.public_api`、`callbacks.unregister`、`stress_callback_bridge_contract` | 注销后新解析失败、不回退旧入口；旧指针误用按 UB 不测试安全返回 |
+| 关闭失败保留 handle/可见性/调用桩 | `unit_loader_dlclose`（mock 故障）、`stress_loader_mock_lifecycle`（TSan/ASan/plain PASS）、`loader.dlclose_dependency`/`unload_stub_lifetime` | 最终关闭失败保留显式+全局桩并可重试；真正关闭成功释放桩并允许 reload；无关/非最终关闭不误清理 |
+| 合法生命周期/静默卸载/资源释放 | `basic`、`threads` 32/32、`loader.wrapped_resource_cycle`/`realloc_fini_reentry`、`unit_runtime_context`/`unit_runtime_thread`、`stress_runtime_threadpool_reload` | 无 active pin/BUSY 卸载协议；静默后直接清理并释放资源；旧句柄/旧桩失效属 UB |
+| 无永久安全失败与无魔数/生产测试开关 | `stress_loader_mock_lifecycle`/`stress_loader_old_stub` 只测合法 reload；`docs/api.md`/`architecture.md` 与源码检查；生产路径无 `WEFT_TEST_*` getenv 开关；私有协议 `weft_engine_protocol.h` v2 | 旧 UB 断言移除；私有请求类型化 header 校验；引擎允许列表非固定 13 数量 |
+| 4 KiB/16 KiB `madvise` 一致校验 | `memory` 19/19、`unit_runtime_memory` 受控 `box64_pagesize=4096` 分支与非法页大小 fail-closed | 逐 guest 页两阶段校验，宿主/ELF/file 拒绝、私有页清零、共享页保留，弱路径删除 |
+| fork/atfork 并发保护 | `fork` 14/14、`unit_runtime_fork`（预分配 atfork 无堆、并发注册、顺序/注销）、`stress_exit_fork_atexit_core` TSan/ASan/plain | atfork 快照无新堆分配；guest atfork 表锁/快照/卸载移除；旧表丢弃为文档化 child 边界 |
+| 共享 75 项默认策略表与搜索隔离 | `loader.direct_engine_policy`、`loader.explicit_paths_*`/`env_not_searched`/`default_env_not_searched`、`unit_loader_policy` | `include/weft_default_policy_table.h` 单一来源；无公开强制分类配置；宿主环境变量不污染搜索/分类 |
+| 信号宿主共存/条件恢复 | `signals` 15/15、`unit_signal_forward`、`stress_signal_*`（mock） | 宿主 handler 链/条件恢复/`SA_SIGINFO`/ucontext 正常；公开快路径无锁/无分配；不宣称内部全路径 async-signal-safe |
+| 打包/符号/可复现性 | 第 5 节 `packaging.verify` 13 checks | 16 公开导出、内部显式允许列表、无禁用依赖、可复现 SDK/deb、staged smoke PASS |
+| 真实库接入 | 第 4 节 `libbrowserengine` smoke/soak dynarec=0/1 | 无 crash/be-server/socket；RSS 稳定；回调触发一次 |
 
 ## 9. 已知限制与残余风险
 
-- **非安全沙箱**：Weft 与 guest 共享进程地址空间；内存/`madvise`/`brk` 检查只防
-  误伤宿主映射，不是恶意 guest 隔离边界，且存在多线程 TOCTOU 窗口；不可信代码
-  需宿主进程/容器隔离。
-- **ABI/回调明确不支持项**：公开 host→guest stub 不支持 `A`（va_list）参数与静态
-  `V` 变参（返回 `WEFT_ERR_UNSUPPORTED`）；结构化变参仅 hostfunc 注册/callback
-  方向支持；`_Complex` 不支持；`RTLD_NEXT` 在公开 `weft_dlsym*` 始终
-  `WEFT_ERR_UNSUPPORTED`；显式 handle `dlsym` 采用 box64 库+依赖递归语义。
-- **LIF-12 fork 延后部分**：非静默点 fork（其它线程正在执行任意 guest 操作或持
-  非 Weft 锁/半更新模块状态）不保证完整进程快照；需要一致快照时应在静默点 fork
-  或使用进程隔离。
-- **32 位边界**：`BOX32=ON` 线程栈/清理等路径目前仅编译级 + 代码路径校验，仓库
-  无 32 位 guest fixture/suite 运行时红转绿证据。
-- **平台 SKIP**：TSan 对 4 个依赖未插桩 box64 引擎/JIT/信号路径的 stress 夹具
-  显式 SKIP（不计 PASS），以 ASan+UBSan/plain 15/15 与纯 Weft TSan 夹具替代；
-  工具链限制导致 `isa.tls_local_exec` 1 个与 `loader` 2 个 local-exec TLS SKIP。
-- **真实库限制**：30s soak 使用临时空 HOME，未使用自动登录账号 HOME，不宣称
-  覆盖真实业务长时登录路径；嵌入式 Weft 无 x86-exe CLI re-exec，真实库内
-  `netdisk_service` helper 由 runner 诊断退出并清理；旧 NBL/box64 的两个自动登录
-  负载崩溃未在临时 HOME 30s soak 复现，保留 `dynarec=0` 回退建议。
-- **宿主页与 x87/loader 遗留**：主目标平台为 LoongArch64 16 KiB 页；4 KiB 宿主页
-  `MADV_DONTNEED` 分支未做与 16 KiB 分支等价的逐 guest 页二次校验；部分 x87
-  legacy raw 10 字节拷贝与调试 `PrintLD` 待统一清理；`ERROR_LEN=512` 诊断仍可能
-  截断超长路径；box64 与 root policy/默认搜索集仍是两份需同步的静态表（后续建议
-  生成共享表头消除漂移）。
-- **测试/构建卫生**：隐藏内部测试 hook 依赖未 strip `.symtab`；clean build 的
-  `weft-engine` LTO 链接耗时约 16 分钟；legacy `libbox64.so` 基线不在 clean
-  build 中重建，而是显式复用既有不可变产物。
-- **未 commit 风险**：根仓库全部改动仍在工作树（含 1.x–7.4 实现及本报告），
-  合并/归档前需由主控按发布流程审查并提交；7.4 只读复核若在最终归档前再修改
-  文档，应重跑 `openspec validate --strict`、`git diff --check` 及本报告相关文档
-  检查。
+- **非安全沙箱**：guest 与宿主共享进程地址空间；`mmap`/`mprotect`/`madvise`/`brk` 只
+  防误伤宿主映射，不是恶意 guest 隔离边界，存在多线程 TOCTOU 窗口；不可信代码需进程/
+  容器隔离。
+- **生命周期契约边界**：调用方必须保证最终 `weft_unload`/最终 `dlclose`/注销前无并发
+  guest 调用、回调或信号处理使用目标；与这些操作重叠、注销后使用旧指针/旧 bridge/旧桩
+  属于调用方 UB（可能崩溃），不承诺安全失败/零值/等待。旧 `WEFT_ERR_BUSY` 仅保留为同
+  handle/清理重入/嵌套深度等防御性拒绝，不是卸载协商协议。
+- **异步信号安全边界**：公开 `weft_handle_signal` 预解析快路径与固定 TLS 诊断无锁/无
+  分配/无 `dlopen`/无格式化；但 box64 内部信号分发 `thread_get_emu()` 锁、配置/清理
+  生命周期标志与日志/加载 API 不宣称完全 async-signal-safe，严格 TSan/seqlock 未在
+  box64 内部全路径证明。
+- **持久 handle/`addAlternate`**：单例 `weft_ctx` 地址 reload 复用、不提供永久 ABA
+  token；box64 `addAlternate` 无删除接口，注销后全局 alternate 表中旧映射可能残留，
+  重新注册同一宿主地址可能仍路由到旧 brick，旧路径调用 UB（实现层限制，不是旧桥可调用
+  保证）。
+- **x87 非目标/性能**：不追求完整 x87 指令语义/异常标志/transcendental/legacy raw
+  清理；LA64 dynarec 回退解释器性能取舍见第 7 节；`HAVE_LD80BITS` 数值转换会规范化
+  NaN payload/signaling 位。
+- **ABI/变参边界**：公开 host→guest 桩不支持 `A`（va_list）与静态 `V` 变参（显式
+  `WEFT_ERR_UNSUPPORTED`）；`_Complex` 不支持；`RTLD_NEXT` 始终 `WEFT_ERR_UNSUPPORTED`；
+  宿主 va_list 镜像仅 LoongArch64 8-byte 槽；含 `long double` 聚合体在 host stub/ffi/
+  va_list 路径显式不支持；32 位线程栈仅 `BOX32=ON` 编译级/代码路径，无 32 位 guest
+  运行时 fixture。
+- **fork/atfork 限制**：非静默点 fork 无法取得全部跨模块/guest 原生状态一致快照
+  （LIF-12 保留限制）；需在静默点 fork 或进程隔离。guest atfork 子进程直接丢弃继承旧表
+  指针（不检查不释放）为 child 生命周期残留边界。
+- **测试/SKIP 边界**：TSan 4 个未插桩引擎/JIT/信号夹具单列 SKIP（不计 PASS，替代
+  证据见 3.3/6）；工具链 local-exec TLS 3 个 SKIP；clean CMake 构建无 legacy
+  `libbox64.so` 导致 `legacy.exit_red` SKIP（不重建 box64）；`ERROR_LEN=512` 仍可能
+  截断极长诊断；隐藏内部测试 hook 依赖未 strip `.symtab`。
+- **真实库限制**：30s soak 使用临时空 HOME，未覆盖自动登录业务长时路径；`netdisk_service`
+  x86 CLI re-exec 由 runner 诊断退出并清理。
 
-## 10. 清理与主控交接
+## 10. 清理与交接
 
-- 最终检查无遗留 `be-server`、`Xvfb`、`baidunetdisk`、`runner_browser_engine`、
-  `bench_*`、`run_all.sh` 等测试进程；无遗留 `/tmp/weft-*` 临时目录；
-  legacy 红证产物仅保留在 `build-clean/exit_legacy/`；打包验证输出保留在
-  `build-clean/packaging/`；perf 输出保留在 `build-clean/acceptance/perf/`。
-- 7.5 未修改生产源码、box64、CMake、`packaging/*`、`docs/` 其它文件或
-  `openspec/changes/weft-runtime-hardening/tasks.md`；仅写入本报告。
-- 建议主控：在 7.4 复核最终确认无新增文档修改后，勾选 `tasks.md` 的 7.4/7.5，
-  按项目流程归档 `weft-runtime-hardening`；归档前如需提交根仓库，请包含根
-  `src/loader/policy.c`、`tests/real/runner_browser_engine.c` 及全部 1.x–7.4
-  累积改动，并保留 box64 子模块 HEAD `f30ab73a3`。
+- 最终验收后检查无遗留 `be-server`、`Xvfb`、`baidunetdisk`、`runner_browser_engine`、
+  `bench_*`、`run_all.sh`、`stress_*` 等测试进程；无遗留 `weft-real.*`/
+  `weft-compat.*`/`weft-run-all.*` 运行临时目录或 socket。
+- 保留的证据目录：`/tmp/opencode/weft-build-final-clean`（干净构建与打包/性能输出）及
+  `/tmp/opencode/g8*.log` 验收日志；`run_all --all` 的 legacy extra 在 clean build 中
+  按设计 SKIP，未重建/覆盖旧基线。
+- 本任务（7.3 文档更新）仅更新 `docs/testing.md` 与 `docs/acceptance.md`，未修改生产
+  源码、测试、构建/打包脚本或其它 ownership 文档，未执行 git commit；验收期间的两处
+  测试侧旧契约修正由第 2 组完成（见第 1 节验收过程说明）。主控后续按流程归档
+  `weft-runtime-simplification` 并提交仓库/子模块改动。

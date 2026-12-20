@@ -33,6 +33,7 @@
 #include <unistd.h>
 
 #include "weft.h"
+#include "runtime/weft_runtime.h"
 #include "signal/forward.h"
 #include "../../fixtures/mock_engine/mock_engine_test_helpers.h"
 
@@ -174,6 +175,8 @@ typedef struct weft_api {
     int (*dlclose_fn)(weft_ctx *, void *);
     void *(*dlsym_fn)(weft_ctx *, void *, const char *);
     void *(*dlsym_sig_fn)(weft_ctx *, void *, const char *, const char *);
+    int (*register_hostfunc_fn)(weft_ctx *, const void *, const char *,
+                                const char *);
     int (*handle_signal_fn)(weft_ctx *, int, siginfo_t *, ucontext_t *);
     const char *(*dlerror_fn)(weft_ctx *);
 } weft_api;
@@ -213,10 +216,14 @@ static int load_api(void)
     g_api.dlclose_fn = (int (*)(weft_ctx *, void *))dlsym(g_api.lib, "weft_dlclose");
     g_api.dlsym_fn = (void *(*)(weft_ctx *, void *, const char *))dlsym(g_api.lib, "weft_dlsym");
     g_api.dlsym_sig_fn = (void *(*)(weft_ctx *, void *, const char *, const char *))dlsym(g_api.lib, "weft_dlsym_with_signature");
+    g_api.register_hostfunc_fn = (int (*)(weft_ctx *, const void *,
+                                          const char *, const char *))dlsym(
+        g_api.lib, "weft_register_hostfunc");
     g_api.handle_signal_fn = (int (*)(weft_ctx *, int, siginfo_t *, ucontext_t *))dlsym(g_api.lib, "weft_handle_signal");
     g_api.dlerror_fn = (const char *(*)(weft_ctx *))dlsym(g_api.lib, "weft_dlerror");
     return g_api.load && g_api.unload && g_api.dlopen_fn && g_api.dlclose_fn &&
-           g_api.dlsym_fn && g_api.dlsym_sig_fn && g_api.handle_signal_fn &&
+           g_api.dlsym_fn && g_api.dlsym_sig_fn &&
+           g_api.register_hostfunc_fn && g_api.handle_signal_fn &&
            g_api.dlerror_fn;
 }
 
@@ -361,6 +368,7 @@ static void segv_host_fault_handler(int sig, siginfo_t *info, void *uc)
 
 struct case_args {
     const char *guest;
+    const char *guest_reenter;
     const char *log_path;
     const char *raw_path;
 };
@@ -847,6 +855,70 @@ static int child_crash_diagnostics(void *arg)
     return 0;
 }
 
+/* Final-unload teardown must reject new public load/resolve/register entries
+ * while still allowing an in-progress guest fini callback to run. */
+static weft_ctx *g_reenter_ctx;
+static int g_reenter_probe_calls;
+static int g_reenter_register_rc;
+static int g_reenter_dlopen_rejected;
+static int g_reenter_dlsym_rejected;
+
+static int host_reenter_probe(void)
+{
+    g_reenter_probe_calls++;
+    g_reenter_register_rc = g_api.register_hostfunc_fn(
+        g_reenter_ctx, (const void *)host_reenter_probe,
+        "guest_host_reenter_second", "iFv");
+    g_reenter_dlopen_rejected =
+        g_api.dlopen_fn(g_reenter_ctx, "teardown_must_not_load.so",
+                        RTLD_NOW) == NULL;
+    g_reenter_dlsym_rejected =
+        g_api.dlsym_sig_fn(g_reenter_ctx, RTLD_DEFAULT,
+                           "guest_host_reenter_probe", "iFv") == NULL;
+    return 0;
+}
+
+static int child_teardown_rejects_public_entries(void *arg)
+{
+    struct case_args *a = (struct case_args *)arg;
+    weft_config cfg;
+    weft_ctx *w;
+    void *h, *stub;
+    void (*enable_fn)(void);
+
+    default_cfg(&cfg);
+    cfg.dynarec = 0;
+    w = g_api.load(&cfg);
+    CHILD_REQUIRE(w != NULL, "weft_load");
+    g_reenter_ctx = w;
+    g_reenter_probe_calls = 0;
+    g_reenter_register_rc = WEFT_OK;
+    g_reenter_dlopen_rejected = 0;
+    g_reenter_dlsym_rejected = 0;
+    CHILD_REQUIRE(g_api.register_hostfunc_fn(
+                      w, (const void *)host_reenter_probe,
+                      "guest_host_reenter_probe", "iFv") == WEFT_OK,
+                  "register fini reentry probe");
+    h = g_api.dlopen_fn(w, a->guest_reenter, RTLD_NOW);
+    CHILD_REQUIRE(h != NULL, "dlopen reentry guest");
+    stub = g_api.dlsym_sig_fn(w, h, "guest_enable_fini_reenter", "vFv");
+    CHILD_REQUIRE(stub != NULL, "dlsym guest_enable_fini_reenter");
+    memcpy(&enable_fn, &stub, sizeof(enable_fn));
+    enable_fn();
+    /* Leave the handle open so the destructor runs inside final teardown. */
+    CHILD_REQUIRE(g_api.unload(w) == WEFT_OK,
+                  "unload with fini reentry must succeed");
+    CHILD_REQUIRE(g_reenter_probe_calls == 1,
+                  "guest fini host callback was not invoked");
+    CHILD_REQUIRE(g_reenter_register_rc != WEFT_OK,
+                  "register_hostfunc succeeded during teardown");
+    CHILD_REQUIRE(g_reenter_dlopen_rejected == 1,
+                  "dlopen succeeded during teardown");
+    CHILD_REQUIRE(g_reenter_dlsym_rejected == 1,
+                  "dlsym_with_signature succeeded during teardown");
+    return 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* Parent helpers.                                                    */
 /* ------------------------------------------------------------------ */
@@ -1017,6 +1089,56 @@ static void test_invalid_args(void)
     CHECK(weft_handle_signal(NULL, 0, &si, &uc) == WEFT_SIGNAL_INVALID);
     CHECK(weft_handle_signal(NULL, SIGSEGV, NULL, &uc) == WEFT_SIGNAL_INVALID);
     CHECK(weft_handle_signal(NULL, SIGSEGV, &si, NULL) == WEFT_SIGNAL_INVALID);
+}
+
+/* Lock-order tracking is compiled in for debug builds and compiled out for
+ * release builds; the observable behavior must match WEFT_LOCK_ORDER_CHECKS. */
+static void test_lock_order_config(void)
+{
+#if WEFT_LOCK_ORDER_CHECKS
+    pid_t pid;
+    int status = 0;
+
+    CHECK(weft_runtime_lock_order_depth() == 0);
+    weft_runtime_lock_order_enter(WEFT_LOCK_LEVEL_STATE);
+    CHECK(weft_runtime_lock_order_depth() == 1);
+    weft_runtime_lock_order_enter(WEFT_LOCK_LEVEL_MODULE);
+    CHECK(weft_runtime_lock_order_depth() == 2);
+    weft_runtime_lock_order_leave();
+    weft_runtime_lock_order_leave();
+    CHECK(weft_runtime_lock_order_depth() == 0);
+    CHECK(weft_runtime_lock_order_require_none("unit test") == 1);
+
+    /* Fork reset clears inherited lock tracking state. */
+    weft_runtime_lock_order_enter(WEFT_LOCK_LEVEL_STATE);
+    weft_runtime_lock_order_after_fork();
+    CHECK(weft_runtime_lock_order_depth() == 0);
+
+    /* Acquiring a lower level while holding a higher one aborts in debug. */
+    fflush(NULL);
+    pid = fork();
+    if (pid == 0) {
+        weft_runtime_lock_order_enter(WEFT_LOCK_LEVEL_MODULE);
+        weft_runtime_lock_order_enter(WEFT_LOCK_LEVEL_STATE);
+        _exit(0);
+    }
+    CHECK(pid >= 0);
+    if (pid > 0) {
+        CHECK(waitpid(pid, &status, 0) == pid);
+        CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+    }
+#else
+    /* Release builds compile the tracker out: calls are safe no-ops. */
+    weft_runtime_lock_order_enter(WEFT_LOCK_LEVEL_STATE);
+    CHECK(weft_runtime_lock_order_depth() == 0);
+    weft_runtime_lock_order_enter(WEFT_LOCK_LEVEL_MODULE);
+    CHECK(weft_runtime_lock_order_depth() == 0);
+    CHECK(weft_runtime_lock_order_require_none("unit test") == 1);
+    weft_runtime_lock_order_leave();
+    weft_runtime_lock_order_leave();
+    weft_runtime_lock_order_after_fork();
+    CHECK(weft_runtime_lock_order_depth() == 0);
+#endif
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1417,12 +1539,14 @@ int main(void)
     char tmp_template[] = "/tmp/weft-signal-unit.XXXXXX";
     char *tmpdir;
     char guest_src[512], guest_so[512], log_path[512], raw_path[512];
+    char guest_reenter_src[512], guest_reenter_so[512];
     char cmd[2048];
     struct case_args args;
     int executable = 1;
     char skip_reason[512];
 
     test_invalid_args();
+    test_lock_order_config();
     test_signal_fastpath_contract_63();
     test_d2_signal_engine_bridge_contract();
 
@@ -1447,6 +1571,10 @@ int main(void)
     }
     snprintf(guest_src, sizeof(guest_src), "%s/guest_signal.c", tmpdir);
     snprintf(guest_so, sizeof(guest_so), "%s/guest_signal.so", tmpdir);
+    snprintf(guest_reenter_src, sizeof(guest_reenter_src),
+             "%s/guest_reenter.c", tmpdir);
+    snprintf(guest_reenter_so, sizeof(guest_reenter_so),
+             "%s/guest_reenter.so", tmpdir);
     snprintf(log_path, sizeof(log_path), "%s/crash.log", tmpdir);
     snprintf(raw_path, sizeof(raw_path), "%s/raw.txt", tmpdir);
     if (executable) {
@@ -1571,10 +1699,39 @@ int main(void)
         g_fail++;
         executable = 0;
     }
+    if (executable) {
+        FILE *f = fopen(guest_reenter_src, "w");
+        if (!f) {
+            fprintf(stderr, "FAIL: cannot create reentry guest source\n");
+            return 1;
+        }
+        fputs("#define _GNU_SOURCE\n"
+              "#include <stdint.h>\n"
+              "extern int guest_host_reenter_probe(void);\n"
+              "static volatile int g_enabled;\n"
+              "__attribute__((visibility(\"default\")))\n"
+              "void guest_enable_fini_reenter(void) { g_enabled = 1; }\n"
+              "__attribute__((destructor)) static void guest_fini_reenter(void) {\n"
+              "    if (g_enabled)\n"
+              "        (void)guest_host_reenter_probe();\n"
+              "}\n", f);
+        fclose(f);
+        snprintf(cmd, sizeof(cmd),
+                 "zig cc -target x86_64-linux-gnu -shared -fPIC -O2 -o "
+                 "'%s' '%s' 2>/dev/null",
+                 guest_reenter_so, guest_reenter_src);
+        if (system(cmd) != 0) {
+            fprintf(stderr,
+                    "FAIL signal.forward: zig cc failed for reentry guest\n");
+            g_fail++;
+            executable = 0;
+        }
+    }
     }
 
     if (executable) {
         args.guest = guest_so;
+        args.guest_reenter = guest_reenter_so;
         args.log_path = log_path;
         args.raw_path = raw_path;
 
@@ -1594,6 +1751,8 @@ int main(void)
         CHECK(run_child_expect_result(child_host_chain_host_fault, &args, 1, 48) == 1);
         CHECK(run_child_expect_result(child_host_chain_guest_crash, &args, 1, 42) == 1);
         CHECK(run_child_expect_result(child_host_chain_guest_crash, &args, 1, 42) == 1);
+        CHECK(run_child_expect_result(child_teardown_rejects_public_entries,
+                                      &args, 0, 0) == 1);
 
         unlink(log_path);
         unlink(raw_path);

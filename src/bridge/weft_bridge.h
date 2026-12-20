@@ -103,16 +103,17 @@ int weft_bridge_call_direct(const void *entry,
                             weft_bridge_frame *out,
                             char *errbuf, size_t errlen);
 
-/* Call a registry entry (host_entry + parsed signature + metadata). Rejects
- * tombstoned entries and non-callable hostdata entries safely. */
+/* Call a live registry entry (host_entry + parsed signature + metadata).
+ * Non-callable hostdata entries return a conflict; using a stale/unregistered
+ * entry pointer is caller UB. */
 int weft_bridge_call_entry(const weft_reg_entry *entry,
                            const weft_bridge_frame *in,
                            weft_bridge_frame *out,
                            char *errbuf, size_t errlen);
 
-/* Dispatcher entry points: look up token in registry, then call entry.
- * find_by_token semantics include tombstones so unregistered tokens fail
- * safely with a diagnostic error instead of crashing. */
+/* Dispatcher entry points: look up the active entry bound to token in the
+ * registry, then call it. Unregistered tokens return NOT_FOUND with a
+ * diagnostic; old/unregistered bridge pointers are caller UB. */
 int weft_bridge_dispatch_frame(weft_registry *reg, uint32_t token,
                                const weft_bridge_frame *in,
                                weft_bridge_frame *out,
@@ -168,7 +169,7 @@ int weft_hostfunc_find_by_name(weft_registry *reg, const char *name,
                                weft_reg_kind kind,
                                const weft_reg_entry **out);
 
-/* Token lookup includes tombstones for safe dispatcher failure checks. */
+/* Active-only token lookup; unregistered tokens return NOT_FOUND. */
 int weft_hostfunc_find_by_token(weft_registry *reg, uint32_t token,
                                 const weft_reg_entry **out);
 

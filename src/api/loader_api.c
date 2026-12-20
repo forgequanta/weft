@@ -8,6 +8,7 @@
 #include "loader/weft_loader.h"
 #include "runtime/weft_runtime.h"
 #include "api/signature_api.h"
+#include "weft_engine_protocol.h"
 
 #include <dlfcn.h>
 #include <limits.h>
@@ -27,39 +28,13 @@
  * process-wide engine stored in weft_ctx and forwards errors through the
  * shared per-context dl_api error storage (weft_dlerror lives in error.c).
  *
- * Link model: libweft.so does not link libweft-engine.so directly. Engine
- * entry points are weak references here; if they are unresolved (NULL) the
- * module attempts to dlopen libweft-engine.so next to libweft.so ($ORIGIN)
- * or from the normal library search path and resolves the symbols with
- * dlsym. Nothing depends on the current working directory.
+ * Engine entry points are resolved through the centralized engine_bridge
+ * ($ORIGIN/libweft-engine.so, deterministic, no weak-symbol or search-path
+ * fallback). Loader metadata is serialized by the single recursive loader
+ * lock; engine dlopen/dlclose/fixup callbacks run outside that lock.
  */
 
 typedef weft_engine_fns loader_engine_fns;
-
-/* Internal engine preflight request shared with libweft-engine.so (not a
- * public API/export). */
-#define WEFT_LOADER_ENGINE_DI_PREFLIGHT_DLCLOSE 0x57454602
-#define WEFT_LOADER_ENGINE_DI_CANCEL_DLCLOSE    0x57454603
-#define WEFT_LOADER_ENGINE_DI_FIND_OWNER        0x57454605
-#define WEFT_LOADER_ENGINE_DI_DLCLOSE_RANGES    0x57454606
-#define WEFT_LOADER_ENGINE_DI_ROLLBACK_DLOPEN   0x57454607
-#define WEFT_LOADER_ENGINE_DI_ROLLBACK_PREPARE  0x57454608
-#define WEFT_LOADER_ENGINE_DI_CALL_FIXUP        0x57454609
-#define WEFT_LOADER_PREFLIGHT_TIMEOUT_MS 2000
-
-typedef struct loader_engine_fixup_call {
-    void *entry;
-    weft_guest_regs *regs;
-    int supported;
-} loader_engine_fixup_call;
-
-typedef struct loader_range_query {
-    void *handle;
-    int capacity;
-    int count;
-    void **bases;
-    size_t *sizes;
-} loader_range_query;
 
 static int engine_get_fns(loader_engine_fns *out)
 {
@@ -112,7 +87,11 @@ typedef struct loader_handle_rec {
     unsigned refs;
     unsigned active;   /* in-flight dlsym/dlinfo claims */
     int closing;       /* dlclose claim in progress */
+    unsigned nodelete; /* handle opened with RTLD_NODELETE (mapping persists) */
     loader_path_aliases aliases; /* canonical path/soname/alias keys */
+    const void **entries; /* entry addresses owned by this handle */
+    size_t entry_count;
+    size_t entry_cap;
 } loader_handle_rec;
 
 typedef struct loader_pending_open {
@@ -132,6 +111,13 @@ typedef struct loader_ctx_state {
     loader_pending_open *pending_opens;
     size_t pending_count;
     size_t pending_cap;
+    /* Entry ownership awaiting a live/retained owner resolution (concurrent
+     * closing owner or retained NODELETE/GNU_UNIQUE mapping). Rechecked on
+     * later final closes; freed at context teardown (stubs are all destroyed
+     * by signature_api_ctx_destroy before/around loader teardown). */
+    const void **deferred_entries;
+    size_t deferred_entry_count;
+    size_t deferred_entry_cap;
     struct loader_ctx_state *next;
 } loader_ctx_state;
 
@@ -178,12 +164,12 @@ static int loader_ctx_pin(weft_ctx *w, const char *op)
     rc = weft_runtime_ctx_pin(w);
     if (rc == WEFT_OK)
         return WEFT_OK;
-    if (rc == WEFT_ERR_BUSY) {
-        weft_error_set(w, "%s: context %p is closing/busy", op, (void *)w);
-        return WEFT_ERR_BUSY;
-    }
-    weft_error_set(w, "%s: context %p is unloaded or invalid", op, (void *)w);
-    return WEFT_ERR_NOT_INIT;
+    if (weft_runtime_ctx_is_closing(w))
+        weft_error_set(w, "%s: context %p is unloading", op, (void *)w);
+    else
+        weft_error_set(w, "%s: context %p is unloaded or invalid", op,
+                       (void *)w);
+    return rc;
 }
 
 typedef struct loader_hook_claim {
@@ -195,6 +181,9 @@ typedef struct loader_hook_claim {
 static loader_ctx_state *state_find_locked(weft_ctx *w);
 static loader_handle_rec *state_handle_find_locked(loader_ctx_state *st,
                                                    void *handle);
+static int state_record_owned_entry_locked(loader_ctx_state *st, void *owner,
+                                           const void *entry);
+static int state_defer_entry_locked(loader_ctx_state *st, const void *entry);
 static int state_handle_claim_locked(loader_ctx_state *st, void *handle,
                                      uint64_t *generation_out);
 static void state_handle_unclaim_locked(loader_ctx_state *st, void *handle);
@@ -846,12 +835,21 @@ static void state_reset_for_cycle(loader_ctx_state *st, uint64_t generation)
     st->ops_installed = 0;
     st->pseudo_refs = 0;
     st->pseudo_active = 0;
-    for (i = 0; i < st->handle_count; i++)
+    for (i = 0; i < st->handle_count; i++) {
         loader_aliases_free(&st->handles[i].aliases);
+        free(st->handles[i].entries);
+        st->handles[i].entries = NULL;
+        st->handles[i].entry_count = 0;
+        st->handles[i].entry_cap = 0;
+    }
     st->handle_count = 0;
     for (i = 0; i < st->pending_count; i++)
         loader_aliases_free(&st->pending_opens[i].aliases);
     st->pending_count = 0;
+    free(st->deferred_entries);
+    st->deferred_entries = NULL;
+    st->deferred_entry_count = 0;
+    st->deferred_entry_cap = 0;
     /* keep the allocated handle/pending arrays for reuse */
 }
 
@@ -994,8 +992,66 @@ static loader_handle_rec *state_handle_find_locked(loader_ctx_state *st,
     return NULL;
 }
 
+/* Record entry addresses attributed to an owning handle so final close can
+ * precisely migrate/defer/release global stubs belonging to that target using
+ * loader-owned attribution records. */
+static int state_record_owned_entry_locked(loader_ctx_state *st, void *owner,
+                                           const void *entry)
+{
+    loader_handle_rec *rec;
+    size_t i;
+    const void **n;
+
+    if (!st || !owner || !entry)
+        return WEFT_OK;
+    rec = state_handle_find_locked(st, owner);
+    if (!rec)
+        return WEFT_ERR_NOT_FOUND;
+    if (rec->closing)
+        return WEFT_ERR_BUSY;
+    for (i = 0; i < rec->entry_count; i++) {
+        if (rec->entries[i] == entry)
+            return WEFT_OK;
+    }
+    if (rec->entry_count == rec->entry_cap) {
+        size_t new_cap = rec->entry_cap ? rec->entry_cap * 2 : 8;
+        n = (const void **)realloc(rec->entries, new_cap * sizeof(*n));
+        if (!n)
+            return WEFT_ERR_NOMEM;
+        rec->entries = n;
+        rec->entry_cap = new_cap;
+    }
+    rec->entries[rec->entry_count++] = entry;
+    return WEFT_OK;
+}
+
+static int state_defer_entry_locked(loader_ctx_state *st, const void *entry)
+{
+    size_t i;
+    const void **n;
+
+    if (!st || !entry)
+        return WEFT_OK;
+    for (i = 0; i < st->deferred_entry_count; i++) {
+        if (st->deferred_entries[i] == entry)
+            return WEFT_OK;
+    }
+    if (st->deferred_entry_count == st->deferred_entry_cap) {
+        size_t new_cap = st->deferred_entry_cap ? st->deferred_entry_cap * 2 : 8;
+        n = (const void **)realloc(st->deferred_entries,
+                                   new_cap * sizeof(*n));
+        if (!n)
+            return WEFT_ERR_NOMEM;
+        st->deferred_entries = n;
+        st->deferred_entry_cap = new_cap;
+    }
+    st->deferred_entries[st->deferred_entry_count++] = entry;
+    return WEFT_OK;
+}
+
 static int state_handle_add_locked(loader_ctx_state *st, void *handle,
-                                   const loader_path_aliases *aliases)
+                                   const loader_path_aliases *aliases,
+                                   int flags)
 {
     size_t i;
     int rc;
@@ -1007,6 +1063,8 @@ static int state_handle_add_locked(loader_ctx_state *st, void *handle,
             rc = loader_aliases_merge(&st->handles[i].aliases, aliases);
             if (rc != WEFT_OK)
                 return rc;
+            if (flags & RTLD_NODELETE)
+                st->handles[i].nodelete = 1;
             st->handles[i].refs++;
             return WEFT_OK;
         }
@@ -1030,6 +1088,11 @@ static int state_handle_add_locked(loader_ctx_state *st, void *handle,
     st->handles[st->handle_count].refs = 1;
     st->handles[st->handle_count].active = 0;
     st->handles[st->handle_count].closing = 0;
+    st->handles[st->handle_count].nodelete =
+        (flags & RTLD_NODELETE) != 0;
+    st->handles[st->handle_count].entries = NULL;
+    st->handles[st->handle_count].entry_count = 0;
+    st->handles[st->handle_count].entry_cap = 0;
     st->handle_count++;
     return WEFT_OK;
 }
@@ -1046,6 +1109,7 @@ static unsigned state_handle_release_locked(loader_ctx_state *st, void *handle)
                 return st->handles[i].refs;
             }
             loader_aliases_free(&st->handles[i].aliases);
+            free(st->handles[i].entries);
             st->handles[i] = st->handles[st->handle_count - 1];
             st->handle_count--;
             return 0;
@@ -1060,8 +1124,10 @@ static int state_handle_claim_locked(loader_ctx_state *st, void *handle,
 {
     loader_handle_rec *rec = state_handle_find_locked(st, handle);
 
-    if (!rec || rec->closing)
+    if (!rec)
         return WEFT_ERR_NOT_FOUND;
+    if (rec->closing)
+        return WEFT_ERR_BUSY;
     rec->active++;
     if (generation_out)
         *generation_out = st->generation;
@@ -1129,75 +1195,17 @@ static int loader_sig_engine_call(weft_ctx *w, void *entry,
     return rc;
 }
 
-static void loader_invalidate_unload_targets(weft_ctx *w, weft_engine *e,
-                                             const loader_engine_fns *fns,
-                                             void *handle)
-{
-    loader_range_query q;
-    void *stack_bases[256];
-    size_t stack_sizes[256];
-    void **bases = stack_bases;
-    size_t *sizes = stack_sizes;
-    int rc;
-
-    if (!w || !e || !handle)
-        return;
-    if (!fns || !fns->dlinfo) {
-        weft_api_signature_invalidate_global_stubs(w);
-        return;
-    }
-    memset(&q, 0, sizeof(q));
-    q.handle = handle;
-    weft_runtime_lock_order_require_none("engine dlclose range query");
-    rc = fns->dlinfo(e, handle, WEFT_LOADER_ENGINE_DI_DLCLOSE_RANGES, &q);
-    if (rc != WEFT_OK || q.count < 0) {
-        /* Any range-query failure (including transient NOMEM) is fail-closed:
-         * conservatively tombstone all global/pseudo stubs before unmapping. */
-        weft_api_signature_invalidate_global_stubs(w);
-        return;
-    }
-    if (q.count == 0)
-        return;
-    if (q.count > (int)(sizeof(stack_bases) / sizeof(stack_bases[0]))) {
-        bases = (void **)calloc((size_t)q.count, sizeof(*bases));
-        sizes = (size_t *)calloc((size_t)q.count, sizeof(*sizes));
-        if (!bases || !sizes) {
-            free(bases);
-            free(sizes);
-            weft_api_signature_invalidate_global_stubs(w);
-            return;
-        }
-    }
-    memset(bases, 0, (size_t)q.count * sizeof(*bases));
-    memset(sizes, 0, (size_t)q.count * sizeof(*sizes));
-    q.capacity = q.count;
-    q.bases = bases;
-    q.sizes = sizes;
-    weft_runtime_lock_order_require_none("engine dlclose ranges fill");
-    rc = fns->dlinfo(e, handle, WEFT_LOADER_ENGINE_DI_DLCLOSE_RANGES, &q);
-    if (rc != WEFT_OK || q.count < 0 || q.count > q.capacity) {
-        /* Query error or the unload set grew beyond the queried snapshot:
-         * conservatively tombstone every global/pseudo stub before commit. */
-        weft_api_signature_invalidate_global_stubs(w);
-    } else if (q.count > 0) {
-        weft_api_signature_invalidate_entries(
-            w, (const void *const *)bases, sizes, (size_t)q.count);
-    }
-    if (bases != stack_bases)
-        free(bases);
-    if (sizes != stack_sizes)
-        free(sizes);
-}
-
 int weft_loader_resolve_entry_owner(weft_ctx *w, void *entry, void **owner_out)
 {
     loader_engine_fns fns;
     weft_engine *e;
+    void *resolved_owner = NULL;
+    uint32_t flags = 0;
     int rc;
 
     if (owner_out)
         *owner_out = NULL;
-    if (!w || !entry)
+    if (!w || !entry || !owner_out)
         return WEFT_ERR_INVALID;
     e = w->engine;
     if (!e)
@@ -1206,7 +1214,8 @@ int weft_loader_resolve_entry_owner(weft_ctx *w, void *entry, void **owner_out)
     if (!fns.dlinfo)
         return WEFT_ERR_UNSUPPORTED;
     weft_runtime_lock_order_require_none("engine find owner");
-    rc = fns.dlinfo(e, entry, WEFT_LOADER_ENGINE_DI_FIND_OWNER, owner_out);
+    rc = weft_engine_bridge_find_owner_ex(&fns, e, entry, &resolved_owner,
+                                          &flags);
     if (rc != WEFT_OK) {
         const char *detail = fns.dlerror ? fns.dlerror(e) : NULL;
         weft_dlapi_error_set(
@@ -1214,6 +1223,44 @@ int weft_loader_resolve_entry_owner(weft_ctx *w, void *entry, void **owner_out)
             detail_or_default(detail));
         return rc;
     }
+    if (resolved_owner != NULL ||
+        (flags & WEFT_ENGINE_FIND_OWNER_RESULT_RETAINED) != 0) {
+        loader_ctx_state *st;
+        void *claimable_owner = NULL;
+        int record_rc = WEFT_OK;
+        loader_lock();
+        st = state_find_locked(w);
+        if (st != NULL) {
+            if (resolved_owner != NULL) {
+                record_rc =
+                    state_record_owned_entry_locked(st, resolved_owner, entry);
+                if (record_rc == WEFT_OK) {
+                    /* Only an actively tracked, non-closing owner is claimable
+                     * by signature_api. */
+                    claimable_owner = resolved_owner;
+                } else if (record_rc == WEFT_ERR_NOT_FOUND ||
+                           record_rc == WEFT_ERR_BUSY) {
+                    /* Untracked/closing owner (or retained count==0 owner):
+                     * defer tracking and return ownerless so signature_api can
+                     * still publish a global stub bound to this entry. */
+                    record_rc = state_defer_entry_locked(st, entry);
+                }
+            } else {
+                record_rc = state_defer_entry_locked(st, entry);
+            }
+        }
+        loader_unlock();
+        if (record_rc == WEFT_ERR_NOMEM) {
+            *owner_out = NULL;
+            weft_dlapi_error_set(
+                w, "weft_dlsym_with_signature: out of memory tracking entry %p "
+                "ownership", entry);
+            return WEFT_ERR_NOMEM;
+        }
+        *owner_out = claimable_owner;
+        return WEFT_OK;
+    }
+    *owner_out = NULL;
     return WEFT_OK;
 }
 
@@ -1307,8 +1354,12 @@ static int loader_dlapi_dlinfo_hook(const weft_ctx *ctx, void *handle,
     }
     rc = loader_claim_hook(w, handle, &claim);
     if (rc != WEFT_OK) {
-        weft_dlapi_error_set(w, "weft_dlinfo: handle %p is closing/busy",
-                             handle);
+        if (rc == WEFT_ERR_BUSY)
+            weft_dlapi_error_set(w, "weft_dlinfo: handle %p is closing", handle);
+        else
+            weft_dlapi_error_set(w,
+                                 "weft_dlinfo: unknown or closed handle %p",
+                                 handle);
         return rc;
     }
     e = w->engine;
@@ -1753,26 +1804,15 @@ static int fixup_ifunc_slots(weft_ctx *w, weft_engine *e, void *handle,
         }
         memset(&regs, 0, sizeof(regs));
         regs.rflags = 0x202;
-        if (w && weft_runtime_call_enter(w) != WEFT_OK) {
-            status = WEFT_ERR_BUSY;
-            goto done;
-        }
-        if (fns->dlinfo) {
-            loader_engine_fixup_call fcall;
-            memset(&fcall, 0, sizeof(fcall));
-            fcall.entry = (void *)(uintptr_t)recs[i].resolver;
-            fcall.regs = &regs;
-            weft_runtime_lock_order_require_none("engine ifunc fixup call");
-            rc = fns->dlinfo(e, handle, WEFT_LOADER_ENGINE_DI_CALL_FIXUP,
-                             &fcall);
-            if (rc == WEFT_ERR_UNSUPPORTED || !fcall.supported) {
-                weft_runtime_lock_order_require_none("engine ifunc call");
-                rc = fns->call(e, fcall.entry, &regs);
+        if (w) {
+            int grc = weft_runtime_call_enter(w);
+            if (grc != WEFT_OK) {
+                status = grc;
+                goto done;
             }
-        } else {
-            weft_runtime_lock_order_require_none("engine ifunc call");
-            rc = fns->call(e, (void *)(uintptr_t)recs[i].resolver, &regs);
         }
+        weft_runtime_lock_order_require_none("engine ifunc call");
+        rc = fns->call(e, (void *)(uintptr_t)recs[i].resolver, &regs);
         if (w)
             weft_runtime_call_leave(w);
         if (w && (!weft_ctx_is_live(w) ||
@@ -1832,47 +1872,18 @@ done:
     return status;
 }
 
-/* Controlled rollback of a reference added by a successful engine dlopen
- * whose public fixup/registration subsequently failed. Must not be ignored:
- * callers surface rollback failure in the returned error and never silently
- * leak a dllib reference. */
-static int loader_rollback_dlopen(weft_ctx *w, weft_engine *e,
+/* Plain rollback of a reference added by a successful engine dlopen whose
+ * IFUNC fixup or public handle registration subsequently failed: use the
+ * ordinary engine dlclose path (normal cleanup, no special engine protocol). */
+static int loader_rollback_dlopen(weft_engine *e,
                                   const loader_engine_fns *fns, void *handle)
 {
-    int rc;
-
-    (void)w;
-    int prepared = 0;
     if (!fns || !e || !handle)
         return WEFT_ERR_INVALID;
-    if (fns->dlinfo) {
-        weft_runtime_lock_order_require_none("engine rollback prepare");
-        rc = fns->dlinfo(e, handle, WEFT_LOADER_ENGINE_DI_ROLLBACK_PREPARE,
-                         NULL);
-        if (rc == WEFT_OK)
-            prepared = 1;
-        else if (rc != WEFT_ERR_UNSUPPORTED)
-            return rc;
-    }
-    /* Invalidate global/RTLD_DEFAULT stubs for the exact final unload set
-     * before the rollback actually releases/unmaps anything. The engine keeps
-     * the rollback reservation stable between prepare and commit; query
-     * failures conservatively tombstone all global stubs. */
-    loader_invalidate_unload_targets(w, e, fns, handle);
-    if (fns->dlinfo) {
-        weft_runtime_lock_order_require_none("engine rollback dlopen");
-        rc = fns->dlinfo(e, handle, WEFT_LOADER_ENGINE_DI_ROLLBACK_DLOPEN,
-                         NULL);
-        if (rc != WEFT_ERR_UNSUPPORTED)
-            return rc;
-        if (prepared)
-            return rc;
-    }
-    if (fns->dlclose) {
-        weft_runtime_lock_order_require_none("engine dlclose rollback");
-        return fns->dlclose(e, handle);
-    }
-    return WEFT_ERR_NOT_INIT;
+    if (!fns->dlclose)
+        return WEFT_ERR_NOT_INIT;
+    weft_runtime_lock_order_require_none("engine dlclose rollback");
+    return fns->dlclose(e, handle);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1951,7 +1962,7 @@ void *weft_dlopen(weft_ctx *w, const char *path, int flags)
     }
     if (handle_closing_for_path_locked(st, &path_aliases)) {
         weft_dlapi_error_set(
-            w, "weft_dlopen: library '%s' handle is closing/busy", path);
+            w, "weft_dlopen: library '%s' handle is closing", path);
         loader_aliases_free(&path_aliases);
         loader_unlock();
         weft_runtime_ctx_unpin(w);
@@ -1967,8 +1978,8 @@ void *weft_dlopen(weft_ctx *w, const char *path, int flags)
     }
     loader_unlock();
 
-    /* Engine hook/guest execution with no module lock held (only the
-     * lock-free active pin protects lifecycle). */
+    /* Engine hook/guest execution with no module lock held; lifecycle
+     * validity was checked by loader_ctx_pin at public entry. */
     weft_runtime_lock_order_require_none("engine dlopen");
     handle = fns.dlopen(e, path, flags);
     if (!handle) {
@@ -1994,7 +2005,7 @@ void *weft_dlopen(weft_ctx *w, const char *path, int flags)
     rc = fixup_ifunc_slots(w, e, handle, flags, &fns);
     if (rc != WEFT_OK) {
         const char *detail = fns.dlerror ? fns.dlerror(e) : NULL;
-        int rb = loader_rollback_dlopen(w, e, &fns, handle);
+        int rb = loader_rollback_dlopen(e, &fns, handle);
         loader_lock();
         pending_open_remove_locked(st, &path_aliases);
         loader_unlock();
@@ -2016,7 +2027,7 @@ void *weft_dlopen(weft_ctx *w, const char *path, int flags)
     }
 
     loader_lock();
-    rc = state_handle_add_locked(st, handle, &path_aliases);
+    rc = state_handle_add_locked(st, handle, &path_aliases, flags);
     if (rc == WEFT_OK) {
         /* Ensure the handle is present in the dl_api registry (idempotent for
          * repeated dlopen of the same handle). */
@@ -2027,11 +2038,11 @@ void *weft_dlopen(weft_ctx *w, const char *path, int flags)
     pending_open_remove_locked(st, &path_aliases);
     loader_unlock();
     if (rc != WEFT_OK) {
-        int rb = loader_rollback_dlopen(w, e, &fns, handle);
+        int rb = loader_rollback_dlopen(e, &fns, handle);
         loader_aliases_free(&path_aliases);
         if (rc == WEFT_ERR_BUSY)
             weft_dlapi_error_set(w,
-                                 "weft_dlopen: handle %p is closing/busy%s",
+                                 "weft_dlopen: handle %p is closing%s",
                                  handle,
                                  rb == WEFT_OK ? "" : " (rollback failed)");
         else if (rb == WEFT_OK)
@@ -2052,6 +2063,17 @@ void *weft_dlopen(weft_ctx *w, const char *path, int flags)
     return handle;
 }
 
+typedef struct loader_entry_work {
+    const void *entry;
+    int nodelete_hint;
+    void *new_owner;
+    int keep;
+    int invalidate;
+    int retry;
+} loader_entry_work;
+
+#define LOADER_CLEANUP_MAX_PASSES 4
+
 int weft_dlclose(weft_ctx *w, void *handle)
 {
     loader_ctx_state *st = NULL;
@@ -2061,7 +2083,11 @@ int weft_dlclose(weft_ctx *w, void *handle)
     uint64_t claim_gen = 0;
     int rc;
     int pin_rc;
-    int last_ref = 0;
+    int final_ref = 0;
+    int nodelete = 0;
+    int cleanup_rc = WEFT_OK;
+    loader_entry_work *work = NULL;
+    size_t work_count = 0;
 
     pin_rc = loader_ctx_pin(w, "weft_dlclose");
     if (pin_rc != WEFT_OK)
@@ -2101,13 +2127,13 @@ int weft_dlclose(weft_ctx *w, void *handle)
         st->pseudo_refs--;
         if (st->pseudo_refs == 0) {
             weft_dlapi_unregister_handle(w, &g_global_pseudo_storage);
-            last_ref = 1;
+            final_ref = 1;
         }
-        weft_dlapi_error_clear(w);
-        if (last_ref)
+        if (final_ref)
             weft_api_signature_invalidate_handle(
                 w, (void *)&g_global_pseudo_storage);
         loader_unlock();
+        weft_dlapi_error_clear(w);
         weft_runtime_ctx_unpin(w);
         return WEFT_OK;
     }
@@ -2122,13 +2148,19 @@ int weft_dlclose(weft_ctx *w, void *handle)
         return rc;
     }
     rec = state_handle_find_locked(st, handle);
-    if (!rec || rec->closing) {
+    if (!rec) {
         weft_dlapi_error_set(w,
                              "weft_dlclose: unknown or already closed handle %p",
                              handle);
         loader_unlock();
         weft_runtime_ctx_unpin(w);
         return WEFT_ERR_NOT_FOUND;
+    }
+    if (rec->closing) {
+        weft_dlapi_error_set(w, "weft_dlclose: handle %p is closing", handle);
+        loader_unlock();
+        weft_runtime_ctx_unpin(w);
+        return WEFT_ERR_BUSY;
     }
     if (rec->active != 0) {
         weft_dlapi_error_set(w, "weft_dlclose: handle %p is busy", handle);
@@ -2143,12 +2175,10 @@ int weft_dlclose(weft_ctx *w, void *handle)
         weft_runtime_ctx_unpin(w);
         return WEFT_ERR_BUSY;
     }
+    /* Restrict new resolution/claims for this target before guest cleanup.
+     * Existing stubs stay valid until the engine close actually succeeds. */
     rec->closing = 1;
     claim_gen = st->generation;
-    /* Last reference: tombstone this handle's stubs before guest fini/library
-     * unload runs so no call can enter code about to be unmapped. */
-    if (rec->refs <= 1)
-        last_ref = 1;
 
     e = w->engine;
     engine_get_fns(&fns);
@@ -2160,79 +2190,6 @@ int weft_dlclose(weft_ctx *w, void *handle)
         weft_runtime_ctx_unpin(w);
         return WEFT_ERR_NOT_INIT;
     }
-    loader_unlock();
-
-    /* Preflight outside loader_lock before invalidating this handle's stubs
-     * or mutating any loader state. Any non-OK result is fail-closed and
-     * leaves the handle fully usable and retryable. */
-    if (fns.dlinfo) {
-        int timeout_ms = WEFT_LOADER_PREFLIGHT_TIMEOUT_MS;
-        weft_runtime_lock_order_require_none("engine dlclose preflight");
-        int pf_rc = fns.dlinfo(e, handle,
-                               WEFT_LOADER_ENGINE_DI_PREFLIGHT_DLCLOSE,
-                               &timeout_ms);
-        if (pf_rc != WEFT_OK) {
-            const char *detail = fns.dlerror ? fns.dlerror(e) : NULL;
-            loader_lock();
-            rec = state_handle_find_locked(st, handle);
-            if (rec)
-                rec->closing = 0;
-            loader_unlock();
-            if (pf_rc == WEFT_ERR_BUSY)
-                weft_dlapi_error_set(
-                    w,
-                    "weft_dlclose: handle %p is busy (active guest calls/guest "
-                    "threads/TLS cleanup still active): %s", handle,
-                    detail_or_default(detail));
-            else
-                weft_dlapi_error_set(
-                    w, "weft_dlclose: preflight failed for handle %p: %s",
-                    handle, detail_or_default(detail));
-            weft_runtime_ctx_unpin(w);
-            return pf_rc;
-        }
-    }
-    /* Global/RTLD_DEFAULT stubs are invalidated by the actually unloaded ELF
-     * ranges (not by whichever handle first resolved the symbol), so shared
-     * dependencies stay usable until their final unload. Query outside
-     * loader_lock before the commit starts. */
-    loader_invalidate_unload_targets(w, e, &fns, handle);
-    loader_lock();
-    if (state_find_locked(w) != st || st->generation != claim_gen) {
-        loader_unlock();
-        if (fns.dlinfo) {
-            int timeout_ms = WEFT_LOADER_PREFLIGHT_TIMEOUT_MS;
-            (void)fns.dlinfo(e, handle,
-                             WEFT_LOADER_ENGINE_DI_CANCEL_DLCLOSE,
-                             &timeout_ms);
-        }
-        weft_runtime_ctx_unpin(w);
-        weft_dlapi_error_set(
-            w, "weft_dlclose: context changed while closing handle %p",
-            handle);
-        return WEFT_ERR_NOT_INIT;
-    }
-    rec = state_handle_find_locked(st, handle);
-    if (!rec || !rec->closing) {
-        loader_unlock();
-        if (fns.dlinfo) {
-            int timeout_ms = WEFT_LOADER_PREFLIGHT_TIMEOUT_MS;
-            (void)fns.dlinfo(e, handle,
-                             WEFT_LOADER_ENGINE_DI_CANCEL_DLCLOSE,
-                             &timeout_ms);
-        }
-        weft_runtime_ctx_unpin(w);
-        weft_dlapi_error_set(w,
-                             "weft_dlclose: unknown or already closed handle %p",
-                             handle);
-        return WEFT_ERR_NOT_FOUND;
-    }
-    /* Last reference: tombstone this handle's stubs before guest fini/library
-     * unload runs so no call can enter code about to be unmapped. Preflight
-     * above already returned any BUSY before this irreversible step, and a
-     * non-final close race (nelfs==0) commits without a second BUSY. */
-    if (last_ref)
-        weft_api_signature_invalidate_handle(w, handle);
     loader_unlock();
 
     /* Engine dlclose/guest fini runs outside loader_lock. */
@@ -2250,6 +2207,7 @@ int weft_dlclose(weft_ctx *w, void *handle)
     }
     rec = state_handle_find_locked(st, handle);
     if (rc != WEFT_OK) {
+        /* Close failed: restore handle visibility; stubs were never touched. */
         if (rec)
             rec->closing = 0;
         loader_unlock();
@@ -2262,17 +2220,256 @@ int weft_dlclose(weft_ctx *w, void *handle)
         weft_runtime_ctx_unpin(w);
         return rc;
     }
-    if (rec) {
-        if (rec->refs > 1) {
-            rec->refs--;
-            rec->closing = 0;
-        } else {
-            (void)state_handle_release_locked(st, handle);
-            weft_dlapi_unregister_handle(w, handle);
+    if (rec && rec->refs > 1) {
+        rec->refs--;
+        rec->closing = 0;
+        loader_unlock();
+        weft_dlapi_error_clear(w);
+        weft_runtime_ctx_unpin(w);
+        return WEFT_OK;
+    }
+    if (!rec) {
+        loader_unlock();
+        weft_dlapi_error_clear(w);
+        weft_runtime_ctx_unpin(w);
+        return WEFT_OK;
+    }
+
+    /* Final-reference success: detach this handle's entry ownership records
+     * and any deferred entries into a local worklist, keeping a closing
+     * placeholder in loader state to block same-path reopen while engine
+     * owner/retention queries run outside loader_lock. */
+    {
+        size_t own_count = rec->entry_count;
+        const void **own_entries = rec->entries;
+        size_t total = own_count + st->deferred_entry_count;
+        rec->entries = NULL;
+        rec->entry_count = 0;
+        rec->entry_cap = 0;
+        nodelete = rec->nodelete;
+        claim_gen = st->generation;
+        if (total > 0) {
+            work = (loader_entry_work *)calloc(total, sizeof(*work));
+            if (work == NULL) {
+                /* NOMEM fail-closed for this handle's own entries; leave the
+                 * deferred queue in state intact. */
+                size_t i;
+                cleanup_rc = WEFT_ERR_NOMEM;
+                for (i = 0; i < own_count; i++) {
+                    int handled = 0;
+                    if (nodelete &&
+                        state_defer_entry_locked(st, own_entries[i]) ==
+                            WEFT_OK)
+                        handled = 1;
+                    if (!handled) {
+                        size_t one = 1;
+                        weft_api_signature_invalidate_entries(
+                            w, &own_entries[i], &one, 1);
+                    }
+                }
+                free(own_entries);
+                rec = state_handle_find_locked(st, handle);
+                if (rec) {
+                    (void)state_handle_release_locked(st, handle);
+                    weft_dlapi_unregister_handle(w, handle);
+                }
+                weft_api_signature_invalidate_handle(w, handle);
+                loader_unlock();
+                weft_dlapi_error_set(
+                    w, "weft_dlclose: out of memory tracking stub ownership "
+                    "for handle %p", handle);
+                weft_runtime_ctx_unpin(w);
+                return cleanup_rc;
+            }
+            {
+                size_t i;
+                for (i = 0; i < own_count; i++) {
+                    work[i].entry = own_entries[i];
+                    work[i].nodelete_hint = nodelete;
+                }
+                for (i = 0; i < st->deferred_entry_count; i++) {
+                    work[own_count + i].entry = st->deferred_entries[i];
+                    work[own_count + i].nodelete_hint = 0;
+                }
+                work_count = total;
+            }
+            free(st->deferred_entries);
+            st->deferred_entries = NULL;
+            st->deferred_entry_count = 0;
+            st->deferred_entry_cap = 0;
         }
+        free(own_entries);
     }
     loader_unlock();
 
+    /* Bounded re-query loop: migration failures against a concurrently
+     * closing owner are retried so a target that unloaded during this close is
+     * still cleaned; retained/closed entries left after the bound are queued
+     * for later close/destroy cleanup. Engine queries never hold loader_lock. */
+    {
+        int pass;
+        for (pass = 0; pass < LOADER_CLEANUP_MAX_PASSES && work_count > 0;
+             pass++) {
+            size_t i;
+            size_t out_count = 0;
+            int need_retry = 0;
+
+            for (i = 0; i < work_count; i++) {
+                void *owner = NULL;
+                uint32_t flags = 0;
+                int orc;
+                work[i].new_owner = NULL;
+                work[i].keep = 0;
+                work[i].invalidate = 0;
+                work[i].retry = 0;
+                if (!fns.dlinfo)
+                    orc = WEFT_ERR_UNSUPPORTED;
+                else {
+                    weft_runtime_lock_order_require_none(
+                        "engine find owner after close");
+                    orc = weft_engine_bridge_find_owner_ex(
+                        &fns, e, work[i].entry, &owner, &flags);
+                }
+                if (orc == WEFT_OK) {
+                    if (owner != NULL && owner != handle) {
+                        work[i].new_owner = owner;
+                    } else if ((flags &
+                                WEFT_ENGINE_FIND_OWNER_RESULT_RETAINED) != 0 ||
+                               owner == handle) {
+                        work[i].keep = 1;
+                    } else {
+                        work[i].invalidate = 1;
+                    }
+                } else if (orc == WEFT_ERR_NOT_FOUND) {
+                    /* NODELETE fallback only applies to entries owned by the
+                     * current closing handle, not unrelated deferred entries. */
+                    if (work[i].nodelete_hint)
+                        work[i].keep = 1;
+                    else
+                        work[i].invalidate = 1;
+                } else if (orc == WEFT_ERR_BUSY) {
+                    work[i].keep = 1;
+                    work[i].retry = 1;
+                } else {
+                    work[i].keep = 1;
+                    work[i].retry = 1;
+                }
+            }
+
+            loader_lock();
+            if (state_find_locked(w) != st || st->generation != claim_gen) {
+                loader_ctx_state *cur = state_find_locked(w);
+                size_t i;
+                if (cur) {
+                    for (i = 0; i < work_count; i++)
+                        (void)state_defer_entry_locked(cur, work[i].entry);
+                }
+                loader_unlock();
+                free(work);
+                weft_runtime_ctx_unpin(w);
+                weft_dlapi_error_set(
+                    w, "weft_dlclose: context changed while closing handle %p",
+                    handle);
+                return WEFT_ERR_NOT_INIT;
+            }
+
+            for (i = 0; i < work_count; i++) {
+                loader_entry_work *it = &work[i];
+                int drop = 0;
+                if (it->new_owner != NULL) {
+                    int mrc = state_record_owned_entry_locked(
+                        st, it->new_owner, it->entry);
+                    if (mrc == WEFT_OK) {
+                        drop = 1;
+                    } else if (mrc == WEFT_ERR_NOMEM) {
+                        size_t one = 1;
+                        cleanup_rc = WEFT_ERR_NOMEM;
+                        weft_api_signature_invalidate_entries(
+                            w, &it->entry, &one, 1);
+                        drop = 1;
+                    } else {
+                        /* Target owner concurrently closing/untracked:
+                         * retry in the next bounded pass. */
+                        need_retry = 1;
+                    }
+                } else if (it->invalidate) {
+                    size_t one = 1;
+                    weft_api_signature_invalidate_entries(w, &it->entry,
+                                                          &one, 1);
+                    drop = 1;
+                } else if (it->keep) {
+                    if (it->retry)
+                        need_retry = 1;
+                } else {
+                    need_retry = 1;
+                }
+                if (!drop) {
+                    if (out_count != i)
+                        work[out_count] = work[i];
+                    out_count++;
+                }
+            }
+            work_count = out_count;
+            loader_unlock();
+
+            if (!need_retry)
+                break;
+        }
+    }
+
+    loader_lock();
+    if (state_find_locked(w) != st || st->generation != claim_gen) {
+        loader_ctx_state *cur = state_find_locked(w);
+        size_t i;
+        if (cur) {
+            for (i = 0; i < work_count; i++)
+                (void)state_defer_entry_locked(cur, work[i].entry);
+        }
+        loader_unlock();
+        free(work);
+        weft_runtime_ctx_unpin(w);
+        weft_dlapi_error_set(
+            w, "weft_dlclose: context changed while closing handle %p",
+            handle);
+        return WEFT_ERR_NOT_INIT;
+    }
+
+    /* Remaining retained/closing entries stay tracked in the deferred queue;
+     * later closes and context teardown will revisit/release them. */
+    {
+        size_t i;
+        for (i = 0; i < work_count; i++) {
+            if (state_defer_entry_locked(st, work[i].entry) ==
+                WEFT_ERR_NOMEM) {
+                size_t one = 1;
+                cleanup_rc = WEFT_ERR_NOMEM;
+                weft_api_signature_invalidate_entries(w, &work[i].entry,
+                                                      &one, 1);
+            }
+        }
+    }
+
+    rec = state_handle_find_locked(st, handle);
+    if (rec) {
+        (void)state_handle_release_locked(st, handle);
+        weft_dlapi_unregister_handle(w, handle);
+    }
+    /* Explicit handle stubs follow handle close; global/RTLD_DEFAULT stubs
+     * follow actual target mapping unload (or owner migration). Locking order:
+     * loader module lock -> signature_api module lock (same level); signature
+     * hooks call back into loader only after releasing their own lock. */
+    weft_api_signature_invalidate_handle(w, handle);
+    loader_unlock();
+
+    free(work);
+
+    if (cleanup_rc == WEFT_ERR_NOMEM) {
+        weft_dlapi_error_set(
+            w, "weft_dlclose: handle %p closed but stub ownership migration "
+            "ran out of memory; affected stubs were invalidated", handle);
+        weft_runtime_ctx_unpin(w);
+        return cleanup_rc;
+    }
     weft_dlapi_error_clear(w);
     weft_runtime_ctx_unpin(w);
     return WEFT_OK;
@@ -2405,9 +2602,13 @@ int weft_dlinfo(weft_ctx *w, void *handle, int request, void *arg)
         if (rc == WEFT_OK)
             rc = state_handle_claim_locked(st, handle, &claim_gen);
         if (rc != WEFT_OK) {
-            weft_dlapi_error_set(w,
-                                 "weft_dlinfo: unknown or closed handle %p",
-                                 handle);
+            if (rc == WEFT_ERR_BUSY)
+                weft_dlapi_error_set(w, "weft_dlinfo: handle %p is closing",
+                                     handle);
+            else
+                weft_dlapi_error_set(w,
+                                     "weft_dlinfo: unknown or closed handle %p",
+                                     handle);
             loader_unlock();
             weft_runtime_ctx_unpin(w);
             return rc;
@@ -2468,6 +2669,10 @@ void weft_loader_ctx_destroy(weft_ctx *w)
         st->pending_opens = NULL;
         st->pending_count = 0;
         st->pending_cap = 0;
+        free(st->deferred_entries);
+        st->deferred_entries = NULL;
+        st->deferred_entry_count = 0;
+        st->deferred_entry_cap = 0;
     }
     memset(&fns, 0, sizeof(fns));
     e = w->engine;
@@ -2475,14 +2680,19 @@ void weft_loader_ctx_destroy(weft_ctx *w)
         engine_get_fns(&fns);
     loader_unlock();
 
-    /* Quiesce dl_api ops before releasing ops.user (loader_ctx_state). */
+    /* Quiesce dl_api ops before releasing its ops.user (loader_ctx_state).
+     * Keep the state allocation alive through engine dlclose/guest fini so
+     * the signature ops user pointer is not dangling if guest fini invokes a
+     * stub; loader hooks ignore user and signature_api_ctx_destroy runs after
+     * this teardown hook. */
     weft_dlapi_clear_ops(w);
-    free(st);
     weft_runtime_lock_order_require_none("loader teardown dlclose");
     for (i = 0; i < handle_count; i++) {
         void *h = handles[i].handle;
         unsigned refs = handles[i].refs;
         loader_aliases_free(&handles[i].aliases);
+        free(handles[i].entries);
+        handles[i].entries = NULL;
         weft_dlapi_unregister_handle(w, h);
         if (e && fns.dlclose) {
             while (refs > 0) {
@@ -2493,6 +2703,7 @@ void weft_loader_ctx_destroy(weft_ctx *w)
         }
     }
     free(handles);
+    free(st);
     if (pseudo_refs > 0)
         weft_dlapi_unregister_handle(w, &g_global_pseudo_storage);
 }

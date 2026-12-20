@@ -32,110 +32,268 @@
 #include "loader/dl_api.h"
 #include "weft.h"
 #include "weft_engine.h"
+#include "../../fixtures/mock_engine/mock_engine_test_helpers.h"
 
-/* Task 3.2 red contract: complete strong mock engine so weft_load/weft_dlopen/
- * weft_dlsym_with_signature exercise the public loader + signature stub paths
- * without libweft-engine.so. */
-static int g_dl_mock_engine_tok;
-static int g_dl_mock_handle_a;
-static int g_dl_mock_handle_b;
-static atomic_int g_dl_mock_call_calls;
+static const char g_dl_mock_engine_src[] =
+    "#include \"weft.h\"\n"
+    "#include \"weft_engine.h\"\n"
+    "#include \"weft_engine_protocol.h\"\n"
+    "#include <dlfcn.h>\n"
+    "#include <stdatomic.h>\n"
+    "#include <stdint.h>\n"
+    "#include <string.h>\n"
+    "static int g_tok_a, g_tok_b, g_tok_c, g_tok_u;\n"
+    "static int g_refs[4];\n"
+    "static int g_nodelete[4];\n"
+    "static int g_gnuunique[4];\n"
+    "static int g_fail[4];\n"
+    "static int g_call_calls;\n"
+    "static int g_fail_linkmap;\n"
+    "static int g_find_owner_busy_count;\n"
+    "static int g_find_owner_calls;\n"
+    "_Atomic int g_dl_mock_call_calls;\n"
+    "static int token_index(void *h) {\n"
+    "    if (h == (void *)&g_tok_a) return 0;\n"
+    "    if (h == (void *)&g_tok_b) return 1;\n"
+    "    if (h == (void *)&g_tok_c) return 2;\n"
+    "    if (h == (void *)&g_tok_u) return 3;\n"
+    "    return -1;\n"
+    "}\n"
+    "static void *token_handle(int i) {\n"
+    "    if (i == 0) return &g_tok_a;\n"
+    "    if (i == 1) return &g_tok_b;\n"
+    "    if (i == 2) return &g_tok_c;\n"
+    "    return &g_tok_u;\n"
+    "}\n"
+    "static int path_index(const char *p) {\n"
+    "    if (!p) return -1;\n"
+    "    if (strstr(p, \"B.so\")) return 1;\n"
+    "    if (strstr(p, \"C.so\")) return 2;\n"
+    "    if (strstr(p, \"U.so\")) return 3;\n"
+    "    return 0;\n"
+    "}\n"
+    "static int id_mapped(int i) {\n"
+    "    if (i < 0 || i > 3) return 0;\n"
+    "    if (g_refs[i] > 0 || g_nodelete[i] || g_gnuunique[i]) return 1;\n"
+    "    if (i == 1 && (g_refs[0] > 0 || g_refs[2] > 0)) return 1;\n"
+    "    return 0;\n"
+    "}\n"
+    "static void *entry_for(int id, const char *n) {\n"
+    "    unsigned char c = (unsigned char)(n && n[0] ? n[0] : '?');\n"
+    "    return (void *)(uintptr_t)(0x100000u + (unsigned)id * 0x10000u + c);\n"
+    "}\n"
+    "static int entry_owner_id(const void *e) {\n"
+    "    uintptr_t v = (uintptr_t)e;\n"
+    "    if (v < 0x100000u) return -1;\n"
+    "    int id = (int)((v - 0x100000u) / 0x10000u);\n"
+    "    return id >= 0 && id <= 3 ? id : -1;\n"
+    "}\n"
+    "int weft_engine_init(const weft_engine_config *cfg, weft_engine **out)\n"
+    "{ (void)cfg; if (!out) return WEFT_ERR_INVALID; g_gnuunique[3] = 1; *out = (weft_engine *)&g_tok_c; return WEFT_OK; }\n"
+    "void weft_engine_cleanup(weft_engine *e) { (void)e; }\n"
+    "void *weft_engine_dlopen(weft_engine *e, const char *p, int mode)\n"
+    "{\n"
+    "    int i = path_index(p);\n"
+    "    (void)e;\n"
+    "    if (i < 0) return NULL;\n"
+    "    g_refs[i]++;\n"
+    "    if (mode & RTLD_NODELETE) g_nodelete[i] = 1;\n"
+    "    return token_handle(i);\n"
+    "}\n"
+    "void *weft_engine_dlsym(weft_engine *e, void *h, const char *n)\n"
+    "{\n"
+    "    int i;\n"
+    "    (void)e;\n"
+    "    if (h == NULL) {\n"
+    "        if (n && strstr(n, \"U\")) i = 3;\n"
+    "        else if (n && strstr(n, \"B\")) i = 1;\n"
+    "        else if (n && strstr(n, \"C\")) i = 2;\n"
+    "        else i = 0;\n"
+    "    } else i = token_index(h);\n"
+    "    if (i < 0 || !id_mapped(i)) return NULL;\n"
+    "    return entry_for(i, n);\n"
+    "}\n"
+    "int weft_engine_dlclose(weft_engine *e, void *h)\n"
+    "{\n"
+    "    int i = token_index(h);\n"
+    "    (void)e;\n"
+    "    if (i < 0) return WEFT_ERR_NOT_FOUND;\n"
+    "    if (g_fail[i]) return WEFT_ERR_IO;\n"
+    "    if (g_refs[i] <= 0) return WEFT_ERR_NOT_FOUND;\n"
+    "    g_refs[i]--;\n"
+    "    return WEFT_OK;\n"
+    "}\n"
+    "static int find_owner_ex(int id, void **out, uint32_t *flags) {\n"
+    "    if (out) *out = NULL;\n"
+    "    if (flags) *flags = 0;\n"
+    "    g_find_owner_calls++;\n"
+    "    if (g_find_owner_busy_count > 0) { g_find_owner_busy_count--; return WEFT_ERR_BUSY; }\n"
+    "    if (id < 0 || id > 3 || !id_mapped(id)) return WEFT_ERR_NOT_FOUND;\n"
+    "    if (id == 1) {\n"
+    "        if (g_refs[1] > 0) { if (out) *out = &g_tok_b; return WEFT_OK; }\n"
+    "        if (g_refs[0] > 0) { if (out) *out = &g_tok_a; return WEFT_OK; }\n"
+    "        if (g_refs[2] > 0) { if (out) *out = &g_tok_c; return WEFT_OK; }\n"
+    "        if (out) *out = &g_tok_b;\n"
+    "        if (flags) *flags = WEFT_ENGINE_FIND_OWNER_RESULT_RETAINED;\n"
+    "        return WEFT_OK;\n"
+    "    }\n"
+    "    if (g_refs[id] > 0) { if (out) *out = token_handle(id); return WEFT_OK; }\n"
+    "    if (flags) *flags = WEFT_ENGINE_FIND_OWNER_RESULT_RETAINED;\n"
+    "    return WEFT_OK;\n"
+    "}\n"
+    "int weft_engine_dlinfo(weft_engine *e, void *h, int req, void *arg)\n"
+    "{\n"
+    "    (void)e;\n"
+    "    if (req == (int)WEFT_ENGINE_PROTOCOL_FIND_OWNER) {\n"
+    "        weft_engine_find_owner_request *r = (weft_engine_find_owner_request *)arg;\n"
+    "        void *owner = NULL; uint32_t flags = 0; int rc;\n"
+    "        if (!r || !weft_engine_protocol_header_valid(&r->header, sizeof(*r))) return WEFT_ERR_INVALID;\n"
+    "        rc = find_owner_ex(entry_owner_id(r->entry), &owner, &flags);\n"
+    "        if (rc != WEFT_OK) return rc;\n"
+    "        r->owner = owner; r->result_flags = flags;\n"
+    "        return WEFT_OK;\n"
+    "    }\n"
+    "    if (req == RTLD_DI_LINKMAP) {\n"
+    "        struct link_map **out = (struct link_map **)arg;\n"
+    "        if (g_fail_linkmap) return WEFT_ERR_IO;\n"
+    "        if (out) *out = NULL;\n"
+    "        (void)h; return WEFT_OK;\n"
+    "    }\n"
+    "    (void)h; return WEFT_ERR_UNSUPPORTED;\n"
+    "}\n"
+    "const char *weft_engine_dlerror(weft_engine *e) { (void)e; return \"mock dlclose engine error\"; }\n"
+    "int weft_engine_call(weft_engine *e, void *entry, weft_guest_regs *regs)\n"
+    "{ (void)e; (void)entry; g_call_calls++; atomic_fetch_add(&g_dl_mock_call_calls, 1); if (regs) regs->rax = 123; return WEFT_OK; }\n"
+    "void *weft_engine_make_callback_bridge(weft_engine *e, const void *he, const char *sig, uint32_t tok)\n"
+    "{ (void)e; (void)he; (void)sig; (void)tok; return &g_tok_c; }\n"
+    "int weft_engine_set_symbol_resolver(weft_engine *e, void *f, void *u)\n"
+    "{ (void)e; (void)f; (void)u; return WEFT_OK; }\n"
+    "int weft_engine_handle_signal(weft_engine *e, int s, siginfo_t *i, ucontext_t *u)\n"
+    "{ (void)e; (void)s; (void)i; (void)u; return WEFT_SIGNAL_UNHANDLED; }\n"
+    "int weft_engine_set_callback_dispatcher(weft_engine *e, weft_engine_callback_dispatch_fn f, void *u)\n"
+    "{ (void)e; (void)f; (void)u; return WEFT_OK; }\n"
+    "int weft_engine_invalidate_callback_bridge(weft_engine *e, const void *h, const char *s)\n"
+    "{ (void)e; (void)h; (void)s; return WEFT_OK; }\n"
+    "void *mock_handle_a(void) { return &g_tok_a; }\n"
+    "void *mock_handle_b(void) { return &g_tok_b; }\n"
+    "void *mock_handle_c(void) { return &g_tok_c; }\n"
+    "void *mock_handle_u(void) { return &g_tok_u; }\n"
+    "int mock_refs(void *h) { return g_refs[token_index(h)]; }\n"
+    "void mock_set_fail(void *h, int f) { g_fail[token_index(h)] = f; }\n"
+    "int mock_call_calls(void) { return g_call_calls; }\n"
+    "void mock_set_fail_linkmap(int f) { g_fail_linkmap = f; }\n"
+    "void mock_set_find_owner_busy_count(int c) { g_find_owner_busy_count = c; }\n"
+    "int mock_find_owner_calls(void) { return g_find_owner_calls; }\n"
+    "int mock_find_owner_busy_remaining(void) { return g_find_owner_busy_count; }\n"
+    "void mock_reset(void) {\n"
+    "    memset(g_refs, 0, sizeof(g_refs));\n"
+    "    memset(g_nodelete, 0, sizeof(g_nodelete));\n"
+    "    memset(g_gnuunique, 0, sizeof(g_gnuunique));\n"
+    "    memset(g_fail, 0, sizeof(g_fail));\n"
+    "    g_gnuunique[3] = 1;\n"
+    "    g_call_calls = 0;\n"
+    "    g_fail_linkmap = 0;\n"
+    "    g_find_owner_busy_count = 0;\n"
+    "    g_find_owner_calls = 0;\n"
+    "    atomic_store(&g_dl_mock_call_calls, 0);\n"
+    "}\n";
 
-int weft_engine_init(const weft_engine_config *cfg, weft_engine **out)
+static void *g_dl_mock_lib;
+static char g_dl_mock_dir[512];
+static atomic_int *p_g_dl_mock_call_calls;
+static void *(*mock_handle_a)(void);
+static void *(*mock_handle_b)(void);
+static void *(*mock_handle_c)(void);
+static void *(*mock_handle_u)(void);
+static int (*mock_refs)(void *);
+static void (*mock_set_fail)(void *, int);
+static void (*mock_set_fail_linkmap)(int);
+static void (*mock_set_find_owner_busy_count)(int);
+static int (*mock_find_owner_calls)(void);
+static int (*mock_find_owner_busy_remaining)(void);
+static void (*mock_reset)(void);
+
+#define g_dl_mock_call_calls (*p_g_dl_mock_call_calls)
+
+static int bind_dl_mock_controls(void)
 {
-    (void)cfg;
-    if (out == NULL)
-        return WEFT_ERR_INVALID;
-    *out = (weft_engine *)(void *)&g_dl_mock_engine_tok;
-    return WEFT_OK;
+    char path[1024];
+    const char *dir = getenv("WEFT_DLCLOSE_DIR");
+    if (!dir || !dir[0])
+        return 0;
+    snprintf(g_dl_mock_dir, sizeof(g_dl_mock_dir), "%s", dir);
+    snprintf(path, sizeof(path), "%s/libweft-engine.so", dir);
+    g_dl_mock_lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!g_dl_mock_lib)
+        return 0;
+    p_g_dl_mock_call_calls =
+        (atomic_int *)dlsym(g_dl_mock_lib, "g_dl_mock_call_calls");
+    mock_handle_a = (void *(*)(void))dlsym(g_dl_mock_lib, "mock_handle_a");
+    mock_handle_b = (void *(*)(void))dlsym(g_dl_mock_lib, "mock_handle_b");
+    mock_handle_c = (void *(*)(void))dlsym(g_dl_mock_lib, "mock_handle_c");
+    mock_handle_u = (void *(*)(void))dlsym(g_dl_mock_lib, "mock_handle_u");
+    mock_refs = (int (*)(void *))dlsym(g_dl_mock_lib, "mock_refs");
+    mock_set_fail = (void (*)(void *, int))dlsym(g_dl_mock_lib,
+                                                 "mock_set_fail");
+    mock_set_fail_linkmap =
+        (void (*)(int))dlsym(g_dl_mock_lib, "mock_set_fail_linkmap");
+    mock_set_find_owner_busy_count =
+        (void (*)(int))dlsym(g_dl_mock_lib,
+                             "mock_set_find_owner_busy_count");
+    mock_find_owner_calls =
+        (int (*)(void))dlsym(g_dl_mock_lib, "mock_find_owner_calls");
+    mock_find_owner_busy_remaining =
+        (int (*)(void))dlsym(g_dl_mock_lib,
+                             "mock_find_owner_busy_remaining");
+    mock_reset = (void (*)(void))dlsym(g_dl_mock_lib, "mock_reset");
+    return p_g_dl_mock_call_calls && mock_handle_a && mock_handle_b &&
+           mock_handle_c && mock_handle_u && mock_refs && mock_set_fail &&
+           mock_set_fail_linkmap && mock_set_find_owner_busy_count &&
+           mock_find_owner_calls && mock_find_owner_busy_remaining &&
+           mock_reset;
 }
-void weft_engine_cleanup(weft_engine *e) { (void)e; }
-void *weft_engine_dlopen(weft_engine *e, const char *path, int mode)
+
+static int write_file(const char *path, const char *text);
+
+static int bootstrap_dlclose_harness(void)
 {
-    (void)e;
-    (void)mode;
-    if (path != NULL && strstr(path, "B") != NULL)
-        return (void *)&g_dl_mock_handle_b;
-    return (void *)&g_dl_mock_handle_a;
-}
-void *weft_engine_dlsym(weft_engine *e, void *handle, const char *name)
-{
-    uintptr_t v = (uintptr_t)handle;
-    (void)e;
-    if (name == NULL)
-        name = "?";
-    return (void *)(uintptr_t)(0x10000u + ((v & 0xFFFFu) << 8) +
-                               (unsigned char)name[0]);
-}
-int weft_engine_dlclose(weft_engine *e, void *handle)
-{
-    (void)e;
-    (void)handle;
-    return WEFT_OK;
-}
-int weft_engine_dlinfo(weft_engine *e, void *handle, int req, void *arg)
-{
-    (void)e;
-    (void)handle;
-    (void)req;
-    (void)arg;
-    return WEFT_OK;
-}
-const char *weft_engine_dlerror(weft_engine *e)
-{
-    (void)e;
-    return "mock dlclose engine error";
-}
-int weft_engine_call(weft_engine *e, void *entry, weft_guest_regs *regs)
-{
-    (void)e;
-    (void)entry;
-    atomic_fetch_add(&g_dl_mock_call_calls, 1);
-    if (regs)
-        regs->rax = 123;
-    return WEFT_OK;
-}
-void *weft_engine_make_callback_bridge(weft_engine *e, const void *host_entry,
-                                       const char *signature, uint32_t token)
-{
-    (void)e;
-    (void)host_entry;
-    (void)signature;
-    (void)token;
-    return (void *)&g_dl_mock_engine_tok;
-}
-int weft_engine_set_symbol_resolver(weft_engine *e, void *fn, void *user)
-{
-    (void)e;
-    (void)fn;
-    (void)user;
-    return WEFT_OK;
-}
-int weft_engine_handle_signal(weft_engine *e, int sig, siginfo_t *info,
-                              ucontext_t *uc)
-{
-    (void)e;
-    (void)sig;
-    (void)info;
-    (void)uc;
-    return WEFT_SIGNAL_UNHANDLED;
-}
-int weft_engine_set_callback_dispatcher(
-    weft_engine *e, weft_engine_callback_dispatch_fn fn, void *user)
-{
-    (void)e;
-    (void)fn;
-    (void)user;
-    return WEFT_OK;
-}
-int weft_engine_invalidate_callback_bridge(weft_engine *e,
-                                           const void *host_entry,
-                                           const char *signature)
-{
-    (void)e;
-    (void)host_entry;
-    (void)signature;
-    return WEFT_OK;
+    char tmpdir[512], src[1024], so[1024], bin[1024];
+    pid_t pid;
+    int status = 0;
+
+    if (!mock_make_tmpdir("weft_dlclose_harness", tmpdir, sizeof(tmpdir)))
+        return 2;
+    snprintf(src, sizeof(src), "%s/mock_dlclose_engine.c", tmpdir);
+    snprintf(so, sizeof(so), "%s/libweft-engine.so", tmpdir);
+    snprintf(bin, sizeof(bin), "%s/dlclose_test", tmpdir);
+    if (write_file(src, g_dl_mock_engine_src) != 0 ||
+        mock_compile_shared(src, so, "") != 0 ||
+        mock_copy_file("/proc/self/exe", bin) != 0) {
+        fprintf(stderr, "dlclose tests: failed to prepare mock engine dir\n");
+        mock_remove_tree(tmpdir);
+        return 2;
+    }
+    fflush(NULL);
+    pid = fork();
+    if (pid < 0) {
+        mock_remove_tree(tmpdir);
+        return 2;
+    }
+    if (pid == 0) {
+        setenv("WEFT_DLCLOSE_DIR", tmpdir, 1);
+        execl(bin, bin, (char *)NULL);
+        _exit(127);
+    }
+    if (waitpid(pid, &status, 0) != pid) {
+        mock_remove_tree(tmpdir);
+        return 2;
+    }
+    mock_remove_tree(tmpdir);
+    if (WIFEXITED(status))
+        return WEXITSTATUS(status);
+    if (WIFSIGNALED(status))
+        return 128 + WTERMSIG(status);
+    return 2;
 }
 
 static int g_pass = 0;
@@ -188,77 +346,275 @@ static int test_zig_available(void)
         }                                                                  \
     } while (0)
 
-/* ---------------- task 3.2 red: precise stub invalidation ---------------- */
+/* ---------------- mock engine loader lifecycle tests ---------------- */
 
-static void test_dlclose_precise_stub_invalidation_3_2(void)
+static int dl_call_stub(void *stub)
 {
-    weft_ctx *w = weft_load(NULL);
-    void *hA, *hB, *hA2;
-    void *stubA;
-    int rc;
+    int (*fn)(int) = NULL;
+    memcpy(&fn, &stub, sizeof(fn));
+    return fn ? fn(7) : -999;
+}
+
+static uint64_t dl_mono_ms(void);
+
+static weft_ctx *fresh_dl_mock_ctx(void)
+{
+    weft_ctx *w;
+
+    mock_reset();
+    w = weft_load(NULL);
+    CHECK(w != NULL);
+    return w;
+}
+
+static void close_dl_mock_ctx(weft_ctx *w)
+{
+    if (w != NULL)
+        CHECK_RC(weft_unload(w), WEFT_OK);
+}
+
+static void test_dlclose_precise_stub_invalidation(void)
+{
+    weft_ctx *w = fresh_dl_mock_ctx();
+    void *hA, *hB, *hA1, *hA2, *hC = NULL;
+    void *stubA, *stubB, *globalA, *globalB;
     int before;
 
-    CHECK(w != NULL);
     if (w == NULL)
         return;
+
+    /* Unrelated close and non-final close keep valid stubs usable. */
     hA = weft_dlopen(w, "/mock/A.so", RTLD_NOW);
     hB = weft_dlopen(w, "/mock/B.so", RTLD_NOW);
     CHECK(hA != NULL && hB != NULL && hA != hB);
-    if (hA == NULL || hB == NULL) {
-        weft_unload(w);
-        return;
-    }
     stubA = weft_dlsym_with_signature(w, hA, "symA", "iFi");
-    CHECK(stubA != NULL);
-    if (stubA == NULL) {
-        weft_unload(w);
-        return;
-    }
-    CHECK(((int (*)(int))stubA)(7) == 123);
+    stubB = weft_dlsym_with_signature(w, hB, "symB", "iFi");
+    CHECK(stubA != NULL && stubB != NULL);
+    CHECK(dl_call_stub(stubA) == 123);
+    CHECK(dl_call_stub(stubB) == 123);
 
-    /* Closing unrelated library B must not invalidate library A's stub. */
     CHECK_RC(weft_dlclose(w, hB), WEFT_OK);
     before = atomic_load(&g_dl_mock_call_calls);
-    rc = ((int (*)(int))stubA)(7);
-    CHECK(rc == 123);
-    if (rc != 123)
-        fprintf(stderr,
-                "RED 3.2 LIF-07: closing library B invalidated library A's "
-                "method stub (got %d, expected 123)\n",
-                rc);
+    CHECK(dl_call_stub(stubA) == 123);
     CHECK(atomic_load(&g_dl_mock_call_calls) == before + 1);
 
-    /* Closing one non-final reference of A must keep A's stub alive. */
+    hA1 = weft_dlopen(w, "/mock/A.so", RTLD_NOW);
     hA2 = weft_dlopen(w, "/mock/A.so", RTLD_NOW);
-    CHECK(hA2 == hA);
-    CHECK_RC(weft_dlclose(w, hA), WEFT_OK);
+    CHECK(hA1 != NULL && hA1 == hA2);
+    stubA = weft_dlsym_with_signature(w, hA1, "symA", "iFi");
+    CHECK(stubA != NULL);
+    CHECK_RC(weft_dlclose(w, hA1), WEFT_OK);
     before = atomic_load(&g_dl_mock_call_calls);
-    rc = ((int (*)(int))stubA)(7);
-    CHECK(rc == 123);
-    if (rc != 123)
-        fprintf(stderr,
-                "RED 3.2 LIF-07: non-final dlclose of A invalidated A's stub "
-                "(got %d, expected 123)\n",
-                rc);
+    CHECK(dl_call_stub(stubA) == 123);
     CHECK(atomic_load(&g_dl_mock_call_calls) == before + 1);
-
-    /* Final close of A must invalidate A's stub safely, without entering the
-     * engine call hook. */
     CHECK_RC(weft_dlclose(w, hA2), WEFT_OK);
-    before = atomic_load(&g_dl_mock_call_calls);
-    rc = ((int (*)(int))stubA)(7);
-    CHECK(rc == 0);
-    CHECK(atomic_load(&g_dl_mock_call_calls) == before);
+    CHECK_RC(weft_dlclose(w, hA), WEFT_OK);
+    /* Old stub after final close is caller UB and is not called. */
+    close_dl_mock_ctx(w);
 
-    /* After entire context unload, stale stub remains safe-fail. */
-    CHECK_RC(weft_unload(w), WEFT_OK);
+    /* Failed final close preserves handle, resolution visibility and both
+     * explicit and global stubs; retry succeeds. */
+    w = fresh_dl_mock_ctx();
+    if (w == NULL)
+        return;
+    hA = weft_dlopen(w, "/mock/A.so", RTLD_NOW | RTLD_GLOBAL);
+    CHECK(hA != NULL);
+    stubA = weft_dlsym_with_signature(w, hA, "symA", "iFi");
+    globalA = weft_dlsym_with_signature(w, RTLD_DEFAULT, "symA", "iFi");
+    CHECK(stubA != NULL && globalA != NULL);
+    mock_set_fail(hA, 1);
+    CHECK(weft_dlclose(w, hA) != WEFT_OK);
+    CHECK(mock_refs(hA) == 1);
     before = atomic_load(&g_dl_mock_call_calls);
-    rc = ((int (*)(int))stubA)(7);
-    CHECK(rc == 0);
-    CHECK(atomic_load(&g_dl_mock_call_calls) == before);
+    CHECK(dl_call_stub(stubA) == 123);
+    CHECK(dl_call_stub(globalA) == 123);
+    CHECK(atomic_load(&g_dl_mock_call_calls) == before + 2);
+    CHECK(weft_dlsym(w, hA, "symA") != NULL);
+    {
+        void *again = weft_dlsym_with_signature(w, hA, "symA", "iFi");
+        CHECK(again != NULL && dl_call_stub(again) == 123);
+    }
+    mock_set_fail(hA, 0);
+    CHECK_RC(weft_dlclose(w, hA), WEFT_OK);
+    CHECK(mock_refs(hA) == 0);
+    close_dl_mock_ctx(w);
+
+    /* Shared dependency: close explicit B while A still needs B; global B stub
+     * remains valid and ownership migrates to A. */
+    w = fresh_dl_mock_ctx();
+    if (w == NULL)
+        return;
+    hB = weft_dlopen(w, "/mock/B.so", RTLD_NOW | RTLD_GLOBAL);
+    hA = weft_dlopen(w, "/mock/A.so", RTLD_NOW);
+    CHECK(hB != NULL && hA != NULL);
+    globalB = weft_dlsym_with_signature(w, RTLD_DEFAULT, "symB", "iFi");
+    CHECK(globalB != NULL && dl_call_stub(globalB) == 123);
+    CHECK_RC(weft_dlclose(w, hB), WEFT_OK);
+    before = atomic_load(&g_dl_mock_call_calls);
+    CHECK(dl_call_stub(globalB) == 123);
+    CHECK(atomic_load(&g_dl_mock_call_calls) == before + 1);
+    CHECK_RC(weft_dlclose(w, hA), WEFT_OK);
+    close_dl_mock_ctx(w);
+
+    /* Multi-dependency migration chain A/C -> B. */
+    w = fresh_dl_mock_ctx();
+    if (w == NULL)
+        return;
+    hB = weft_dlopen(w, "/mock/B.so", RTLD_NOW | RTLD_GLOBAL);
+    hA = weft_dlopen(w, "/mock/A.so", RTLD_NOW);
+    hC = weft_dlopen(w, "/mock/C.so", RTLD_NOW);
+    CHECK(hB != NULL && hA != NULL && hC != NULL);
+    globalB = weft_dlsym_with_signature(w, RTLD_DEFAULT, "symB", "iFi");
+    CHECK(globalB != NULL && dl_call_stub(globalB) == 123);
+    CHECK_RC(weft_dlclose(w, hB), WEFT_OK);
+    CHECK(dl_call_stub(globalB) == 123);
+    CHECK_RC(weft_dlclose(w, hA), WEFT_OK);
+    CHECK(dl_call_stub(globalB) == 123);
+    CHECK_RC(weft_dlclose(w, hC), WEFT_OK);
+    close_dl_mock_ctx(w);
+
+    /* RTLD_NODELETE retained mapping (including RTLD_NOLOAD reopen without
+     * NODELETE flag) keeps global stub usable and can create new global stubs. */
+    w = fresh_dl_mock_ctx();
+    if (w == NULL)
+        return;
+    hB = weft_dlopen(w, "/mock/B.so", RTLD_NOW | RTLD_NODELETE | RTLD_GLOBAL);
+    CHECK(hB != NULL);
+    globalB = weft_dlsym_with_signature(w, RTLD_DEFAULT, "symB", "iFi");
+    CHECK(globalB != NULL && dl_call_stub(globalB) == 123);
+    CHECK_RC(weft_dlclose(w, hB), WEFT_OK);
+    CHECK(dl_call_stub(globalB) == 123);
+    {
+        void *g_after =
+            weft_dlsym_with_signature(w, RTLD_DEFAULT, "symB", "iFi");
+        CHECK(g_after != NULL && dl_call_stub(g_after) == 123);
+    }
+    hB = weft_dlopen(w, "/mock/B.so", RTLD_NOW | RTLD_NOLOAD);
+    CHECK(hB != NULL);
+    CHECK_RC(weft_dlclose(w, hB), WEFT_OK);
+    CHECK(dl_call_stub(globalB) == 123);
+    close_dl_mock_ctx(w);
+
+    /* GNU_UNIQUE retained mapping (ownerless + RETAINED) keeps global stub. */
+    w = fresh_dl_mock_ctx();
+    if (w == NULL)
+        return;
+    {
+        void *hU = weft_dlopen(w, "/mock/U.so", RTLD_NOW | RTLD_GLOBAL);
+        CHECK(hU != NULL);
+        void *globalU =
+            weft_dlsym_with_signature(w, RTLD_DEFAULT, "symU", "iFi");
+        CHECK(globalU != NULL && dl_call_stub(globalU) == 123);
+        CHECK_RC(weft_dlclose(w, hU), WEFT_OK);
+        CHECK(mock_refs(mock_handle_u()) == 0);
+        CHECK(dl_call_stub(globalU) == 123);
+        {
+            void *g2 =
+                weft_dlsym_with_signature(w, RTLD_DEFAULT, "symU", "iFi");
+            CHECK(g2 != NULL && dl_call_stub(g2) == 123);
+        }
+    }
+    close_dl_mock_ctx(w);
+
+    /* find_owner BUSY >1 is re-queried within the same close (two BUSY
+     * results then NOT_FOUND), invalidating the old entry discovered from a
+     * fresh mock state (no stale NODELETE retention). */
+    w = fresh_dl_mock_ctx();
+    if (w == NULL)
+        return;
+    hB = weft_dlopen(w, "/mock/B.so", RTLD_NOW | RTLD_GLOBAL);
+    CHECK(hB != NULL);
+    globalB = weft_dlsym_with_signature(w, RTLD_DEFAULT, "symB", "iFi");
+    CHECK(globalB != NULL && dl_call_stub(globalB) == 123);
+    before = mock_find_owner_calls();
+    mock_set_find_owner_busy_count(2);
+    CHECK_RC(weft_dlclose(w, hB), WEFT_OK);
+    CHECK(mock_refs(hB) == 0);
+    CHECK(mock_find_owner_calls() == before + 3);
+    CHECK(mock_find_owner_busy_remaining() == 0);
+    /* Consume freed closure storage through unrelated explicit stubs so the
+     * fresh post-close stub cannot reuse the old stub address unless the old
+     * record was left cached. */
+    {
+        void *churn[16];
+        void *h_churn = weft_dlopen(w, "/mock/A.so", RTLD_NOW);
+        CHECK(h_churn != NULL);
+        for (int i = 0; i < 16; i++) {
+            char sname[32];
+            snprintf(sname, sizeof(sname), "churn_sym_%d", i);
+            churn[i] = weft_dlsym_with_signature(w, h_churn, sname, "iFi");
+            CHECK(churn[i] != NULL);
+        }
+        hB = weft_dlopen(w, "/mock/B.so", RTLD_NOW | RTLD_GLOBAL);
+        CHECK(hB != NULL);
+        void *globalB2 =
+            weft_dlsym_with_signature(w, RTLD_DEFAULT, "symB", "iFi");
+        CHECK(globalB2 != NULL && dl_call_stub(globalB2) == 123);
+        CHECK(globalB2 != globalB);
+        CHECK_RC(weft_dlclose(w, hB), WEFT_OK);
+        CHECK_RC(weft_dlclose(w, h_churn), WEFT_OK);
+        (void)churn;
+    }
+    close_dl_mock_ctx(w);
+
+    /* find_owner BUSY >4: close stays bounded, leaves the unresolved entry in
+     * the deferred queue, and a later close revisits it (two entry queries for
+     * the reopened own entry plus the retained deferred entry). */
+    w = fresh_dl_mock_ctx();
+    if (w == NULL)
+        return;
+    hB = weft_dlopen(w, "/mock/B.so", RTLD_NOW | RTLD_GLOBAL);
+    CHECK(hB != NULL);
+    globalB = weft_dlsym_with_signature(w, RTLD_DEFAULT, "symB", "iFi");
+    CHECK(globalB != NULL && dl_call_stub(globalB) == 123);
+    before = mock_find_owner_calls();
+    mock_set_find_owner_busy_count(6);
+    {
+        uint64_t t0 = dl_mono_ms();
+        CHECK_RC(weft_dlclose(w, hB), WEFT_OK);
+        CHECK(dl_mono_ms() - t0 < 1000);
+    }
+    CHECK(mock_refs(hB) == 0);
+    CHECK(mock_find_owner_calls() == before + 4);
+    CHECK(mock_find_owner_busy_remaining() == 2);
+    mock_set_find_owner_busy_count(0);
+    hB = weft_dlopen(w, "/mock/B.so", RTLD_NOW | RTLD_GLOBAL);
+    CHECK(hB != NULL);
+    {
+        void *reopened =
+            weft_dlsym_with_signature(w, RTLD_DEFAULT, "symB", "iFi");
+        CHECK(reopened != NULL && dl_call_stub(reopened) == 123);
+    }
+    before = mock_find_owner_calls();
+    CHECK_RC(weft_dlclose(w, hB), WEFT_OK);
+    CHECK(mock_find_owner_calls() == before + 2);
+    close_dl_mock_ctx(w);
+
+    /* IFUNC fixup failure rolls back through ordinary engine dlclose without
+     * disturbing existing unrelated handle/stub state; a retry succeeds. */
+    w = fresh_dl_mock_ctx();
+    if (w == NULL)
+        return;
+    hC = weft_dlopen(w, "/mock/C.so", RTLD_NOW);
+    CHECK(hC != NULL);
+    {
+        void *stubC = weft_dlsym_with_signature(w, hC, "symC", "iFi");
+        CHECK(stubC != NULL && dl_call_stub(stubC) == 123);
+    }
+    mock_set_fail_linkmap(1);
+    hA = weft_dlopen(w, "/mock/A.so", RTLD_NOW);
+    mock_set_fail_linkmap(0);
+    CHECK(hA == NULL);
+    CHECK(mock_refs(mock_handle_a()) == 0);
+    CHECK(dl_call_stub(weft_dlsym_with_signature(w, hC, "symC", "iFi")) == 123);
+    hA = weft_dlopen(w, "/mock/A.so", RTLD_NOW);
+    CHECK(hA != NULL);
+    CHECK_RC(weft_dlclose(w, hA), WEFT_OK);
+    CHECK_RC(weft_dlclose(w, hC), WEFT_OK);
+    close_dl_mock_ctx(w);
 }
 
-/* ---------------- task 3.2 red: unload with live stub / dl_api ops pin --- */
+/* ---------------- legal unload/reload and dl_api ops pin ---------------- */
 
 static uint64_t dl_mono_ms(void)
 {
@@ -334,16 +690,14 @@ static int dl_run_child_probe(const char *name, int (*fn)(void))
     return 0;
 }
 
-/* LIF-07/LIF-13: a valid stub created from an opened library, with no
- * prior dlclose, must safe-fail after weft_unload and must not enter the
- * engine call hook / unloaded code. */
+/* Legal unload/reload with live stubs: stubs work while the context is
+ * valid; after final unload old stub pointers are caller UB and are not
+ * invoked. Reload initializes a fresh context. */
 static int unload_live_stub_child(void)
 {
     weft_ctx *w = weft_load(NULL);
     void *h;
     void *stub;
-    int rc;
-    int before;
 
     if (w == NULL)
         return 10;
@@ -357,28 +711,22 @@ static int unload_live_stub_child(void)
         weft_unload(w);
         return 12;
     }
-    rc = ((int (*)(int))stub)(7);
-    if (rc != 123) {
+    if (dl_call_stub(stub) != 123) {
         weft_unload(w);
         return 13;
     }
-    before = atomic_load(&g_dl_mock_call_calls);
     if (weft_unload(w) != WEFT_OK)
         return 14;
-    rc = ((int (*)(int))stub)(7);
-    if (rc != 0) {
-        fprintf(stderr,
-                "RED 3.2 LIF-13: stub remained callable after weft_unload "
-                "(got %d, expected safe 0)\n",
-                rc);
+    w = weft_load(NULL);
+    if (w == NULL)
         return 15;
-    }
-    if (atomic_load(&g_dl_mock_call_calls) != before) {
-        fprintf(stderr,
-                "RED 3.2 LIF-13: stale stub entered engine call hook after "
-                "weft_unload\n");
+    h = weft_dlopen(w, "/mock/A.so", RTLD_NOW);
+    if (h == NULL) {
+        weft_unload(w);
         return 16;
     }
+    if (weft_unload(w) != WEFT_OK)
+        return 17;
     return 0;
 }
 
@@ -442,10 +790,10 @@ static void *dl_pin_clear_thread(void *opaque)
 
     while (!atomic_load_explicit(&g_dl_pin_entered, memory_order_acquire))
         dl_sleep_ms(1);
-    /* Contract chosen for 3.4: clear_ops/error_destroy quiesce (wait for)
-     * in-flight hooks that already copied ops before returning, so the caller
-     * may safely release ops.user after these calls return. A blocking
-     * implementation is handled by the hook's bounded 200ms wait above. */
+    /* clear_ops/error_destroy quiesce in-flight hooks that already copied ops
+     * before returning, so the caller may safely release ops.user after these
+     * calls return. A blocking implementation is handled by the hook's bounded
+     * 200ms wait above. */
     (void)weft_dlapi_clear_ops(NULL);
     weft_dlapi_error_destroy(NULL);
     memset(a->u, 0, sizeof(*a->u));
@@ -504,8 +852,8 @@ static int dl_api_ops_pin_child(void)
         pthread_join(th, NULL);
         if (atomic_load(&g_dl_pin_ok) != 1) {
             fprintf(stderr,
-                    "RED 3.2 LIF-17: dl_api ops.user freed/changed while %s "
-                    "hook in flight (no ops/user pin)\n",
+                    "FAIL dl_api_ops_pin: ops.user freed/changed while %s "
+                    "hook in flight\n",
                     mode == 0 ? "dlsym" : "dlinfo");
             return 24;
         }
@@ -547,7 +895,7 @@ static int dl_api_ops_pin_child(void)
     return 0;
 }
 
-static void test_lif17_and_unload_stub_3_2(void)
+static void test_legal_unload_and_dl_api_ops_pin(void)
 {
     CHECK(dl_run_child_probe("unload_live_stub", unload_live_stub_child));
     CHECK(dl_run_child_probe("dl_api_ops_pin", dl_api_ops_pin_child));
@@ -890,8 +1238,17 @@ static void test_real_engine_integration(void)
 
 int main(void)
 {
-    test_dlclose_precise_stub_invalidation_3_2();
-    test_lif17_and_unload_stub_3_2();
+    const char *dlclose_dir = getenv("WEFT_DLCLOSE_DIR");
+
+    if (!dlclose_dir || !dlclose_dir[0])
+        return bootstrap_dlclose_harness();
+    if (!bind_dl_mock_controls()) {
+        fprintf(stderr, "dlclose tests: cannot bind mock engine controls\n");
+        return 2;
+    }
+
+    test_dlclose_precise_stub_invalidation();
+    test_legal_unload_and_dl_api_ops_pin();
     test_real_engine_integration();
 
     if (g_fail != 0) {

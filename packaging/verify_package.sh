@@ -46,10 +46,12 @@ info() {
 # Exact dynamic-symbol / dependency verification helpers.
 #
 # libweft.so public ABI: exactly 16 weft_* exports (see weft.map).
-# libweft-engine.so internal ABI: exactly 13 weft_engine_* exports plus the
-# four box64 guestalloc/libdl glue symbols that the engine version script
-# localizes (calloc/dlopen/dlsym/free, LOCAL in .dynsym). Any other LOCAL
-# symbol, any my_*/my32_* symbol, and any extra global/weak export is rejected.
+# libweft-engine.so internal ABI: exports are governed by an explicit allowlist
+# (no hardcoded export count, so the private protocol can evolve by updating
+# the list and docs). Required exports must all be present; every other
+# GLOBAL/WEAK symbol is rejected. Only explicitly listed LOCAL glue symbols
+# (box64 guestalloc/libdl glue, current set calloc/dlopen/dlsym/free) are
+# accepted; any other LOCAL symbol and any my_*/my32_* symbol is rejected.
 # ---------------------------------------------------------------------------
 WEFT_EXPORTS="weft_load weft_unload weft_dlopen weft_dlclose weft_dlsym \
 weft_dlsym_with_signature weft_method_stub weft_dlinfo weft_dlerror \
@@ -57,11 +59,15 @@ weft_register_hostfunc weft_register_hostfunc_with_callback \
 weft_register_hostfunc_with_callback_arg \
 weft_register_hostfunc_with_vaargs_policy weft_register_hostdata \
 weft_unregister_hostfunc weft_handle_signal"
-ENGINE_EXPORTS="weft_engine_init weft_engine_cleanup weft_engine_dlopen \
+# Required internal engine exports. Keep ENGINE_ALLOWED_EXPORTS equal to the
+# required set today; future optional protocol exports can be added to the
+# allowed list (and documented) without imposing an exact count check.
+ENGINE_REQUIRED_EXPORTS="weft_engine_init weft_engine_cleanup weft_engine_dlopen \
 weft_engine_dlsym weft_engine_dlclose weft_engine_dlinfo \
 weft_engine_dlerror weft_engine_call weft_engine_make_callback_bridge \
 weft_engine_set_symbol_resolver weft_engine_handle_signal \
 weft_engine_set_callback_dispatcher weft_engine_invalidate_callback_bridge"
+ENGINE_ALLOWED_EXPORTS="$ENGINE_REQUIRED_EXPORTS"
 ENGINE_ALLOWED_LOCAL_GLUE="calloc dlopen dlsym free"
 FORBIDDEN_DEP_PATTERN='libbox64|libbox64-shared|libnbl|libpython3'
 
@@ -130,14 +136,14 @@ check_libweft_symbols() {
 
 check_engine_symbols() {
     local lib="$1" label="$2"
-    local listing type name sym globals locals global_count local_count
+    local listing type name sym globals locals global_count
     listing="$(list_dyn_defined "$lib")"
     reject_forbidden_internal "$label" "$listing"
     while IFS=' ' read -r type name; do
         [ -n "$name" ] || continue
         case "$type" in
             [A-Z])
-                case " $ENGINE_EXPORTS " in
+                case " $ENGINE_ALLOWED_EXPORTS " in
                     *" $name "*) ;;
                     *)
                         printf '%s\n' "$listing" >&2
@@ -171,22 +177,13 @@ check_engine_symbols() {
                 ;;
         esac
     done <<< "$listing"
-    for sym in $ENGINE_EXPORTS; do
+    for sym in $ENGINE_REQUIRED_EXPORTS; do
         printf '%s\n' "$listing" | grep -qE "^[TW] ${sym}$" \
             || fail "$label: libweft-engine.so missing expected export $sym"
     done
     globals="$(printf '%s\n' "$listing" | awk '$1 ~ /^[A-Z]$/ {print $2}')"
     locals="$(printf '%s\n' "$listing" | awk '$1 ~ /^[a-z]$/ {print $2}')"
     global_count="$(printf '%s\n' "$globals" | grep -c . || true)"
-    local_count="$(printf '%s\n' "$locals" | grep -c . || true)"
-    [ "$global_count" -eq 13 ] || {
-        printf '%s\n' "$listing" >&2
-        fail "$label: libweft-engine.so exports $global_count global/weak symbols, expected 13"
-    }
-    [ "$local_count" -le 4 ] || {
-        printf '%s\n' "$listing" >&2
-        fail "$label: libweft-engine.so has $local_count LOCAL symbols, allowed glue is at most 4"
-    }
     local dup
     dup="$(printf '%s\n' "$listing" | awk '{print $2}' | sort | uniq -d)"
     [ -z "$dup" ] || {
@@ -199,7 +196,7 @@ check_engine_symbols() {
     else
         local_summary="none"
     fi
-    ENGINE_PROOF="libweft-engine.so globals(13): $(printf '%s\n' "$globals" | paste -sd' ' -); allowed LOCAL glue: $local_summary"
+    ENGINE_PROOF="libweft-engine.so allowed exports($global_count): $(printf '%s\n' "$globals" | paste -sd' ' -); allowed LOCAL glue: $local_summary"
 }
 
 check_artifact_deps_and_symbols() {

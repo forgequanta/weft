@@ -1,6 +1,6 @@
 /* Host libffi call stub / closure wrapper (task 3.4).
  *
- * Handles the LoongArch64 libffi limitations from docs/spikes/abi-nbl.md:
+ * Handles host libffi ABI limitations from docs/spikes/abi-nbl.md:
  *  - sub-word integer returns use ffi_arg-sized rvalue storage and truncation;
  *  - arrays inside structs are expanded into repeated ffi struct members;
  *  - unions are mapped to integer ffi types only for 1/2/4/8-byte sizes,
@@ -1716,8 +1716,8 @@ int weft_stub_closure_create_types(const weft_sig_type *ret_type,
               "ffi_stub: libffi was built without closure support");
     return WEFT_ERR_UNSUPPORTED;
 #else
-    rc = weft_stub_cif_from_types(ret_type, arg_types, nargs, nfixed, &cif,
-                                  errbuf, errlen);
+    rc = weft_stub_cif_from_types_cached(ret_type, arg_types, nargs, nfixed,
+                                         &cif, errbuf, errlen);
     if (rc != WEFT_OK)
         return rc;
     cl = (weft_stub_closure *)calloc(1, sizeof(*cl));
@@ -1834,6 +1834,7 @@ int weft_stub_closure_create_dynamic(const weft_sig_type *ret_type,
     set_error(errbuf, errlen,
               "ffi_stub: dynamic runtime-signature variadic closure is not "
               "supported by libffi (static CIF required); use a closure cache "
-              "keyed by runtime signature or a custom LoongArch trampoline");
+              "keyed by runtime signature or an explicit per-signature "
+              "closure");
     return WEFT_ERR_UNSUPPORTED;
 }

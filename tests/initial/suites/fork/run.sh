@@ -58,11 +58,16 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 GUEST_SO="$TMP_DIR/libguest_fork.so"
+DUMMY_SO="$TMP_DIR/libguest_atfork_dummy.so"
 HOST_OBJ="$TMP_DIR/fork_runner.o"
 HOST_BIN="$TMP_DIR/fork_runner"
 
 if ! "$INITIAL_DIR/build_guest.sh" "$SCRIPT_DIR/guest_fork.c" "$GUEST_SO"; then
     echo "[FAIL] fork.compile: guest library compilation failed"
+    exit 1
+fi
+if ! "$INITIAL_DIR/build_guest.sh" "$SCRIPT_DIR/guest_atfork_dummy.c" "$DUMMY_SO"; then
+    echo "[FAIL] fork.compile: dummy atfork library compilation failed"
     exit 1
 fi
 
@@ -91,7 +96,7 @@ if ! "$CC_BIN" "$HOST_OBJ" \
     exit 1
 fi
 
-RUN_ARGS=(--guest "$GUEST_SO")
+RUN_ARGS=(--guest "$GUEST_SO" --dummy "$DUMMY_SO")
 if [ "$NO_FORK" -eq 1 ]; then
     RUN_ARGS+=(--no-fork)
 fi

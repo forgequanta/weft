@@ -1,19 +1,19 @@
 /*
- * Task 6.3 stress/red fixture: signal fast-path async safety and load-time
- * pre-resolution.
+ * Signal fast-path async-safety and load-time pre-resolution stress fixture.
  *
- * This target links weft_core directly and supplies a complete strong mock
- * engine (signal_mock_engine.h), so weft_load()/weft_handle_signal() are the
- * production implementations.
+ * This target links weft_core directly and runs from a temporary layout with
+ * strong mock libweft-engine.so (signal_mock_harness.h), so weft_load() and
+ * weft_handle_signal() are the production implementations.
  *
  * Checks:
  *   1. weft_load() pre-resolves the centralized engine bridge and exposes a
  *      non-NULL handle_signal hook to the lock-free signal fast path;
- *   2. the valid weft_handle_signal() path performs no dlopen, mutex lock,
- *      allocation or libc formatting call;
- *   3. the invalid-argument/error path also performs no dlopen, mutex lock,
- *      allocation or non-async-signal-safe vsnprintf (currently RED because
- *      signal_error() formats through vsnprintf()).
+ *   2. plain builds assert the valid weft_handle_signal() path performs no
+ *      dlopen, mutex lock, allocation or libc formatting call;
+ *   3. plain builds assert the invalid-argument/error path also performs no
+ *      dlopen, mutex lock, allocation or non-async-signal-safe formatting.
+ *      Sanitizer builds disable libc interposition counters and therefore only
+ *      report path-return validation, never a full lock/alloc PASS.
  */
 #define _GNU_SOURCE
 
@@ -31,7 +31,7 @@
 #include "weft.h"
 #include "api/engine_bridge.h"
 #include "signal/forward.h"
-#include "signal_mock_engine.h"
+#include "signal_mock_harness.h"
 
 /* ASan/TSan runtime libraries install their own malloc/format interceptors.
  * Defining strong replacements here makes the sanitizer runtime call
@@ -207,6 +207,18 @@ int main(void)
     int failures = 0;
     int rc, malloc_calls, lock_calls, dlopen_calls, vsnprintf_calls;
     int snprintf_calls, sprintf_calls;
+    int exit_code = 0;
+    int bootstrap;
+
+    bootstrap = signal_mock_harness_reexec("weft-signal-fastpath",
+                                           &exit_code);
+    if (bootstrap > 0)
+        return exit_code;
+    if (bootstrap < 0) {
+        fprintf(stderr, "[FAIL] signal.fastpath_pre_resolved: cannot prepare "
+                        "mock engine layout\n");
+        return 2;
+    }
 
     /* Resolve interposer trampolines before enabling call counting. */
     (void)pthread_mutex_lock(&warm_mutex);
@@ -257,17 +269,30 @@ int main(void)
     vsnprintf_calls = __atomic_load_n(&g_vsnprintf_calls, __ATOMIC_RELAXED);
     snprintf_calls = __atomic_load_n(&g_snprintf_calls, __ATOMIC_RELAXED);
     sprintf_calls = __atomic_load_n(&g_sprintf_calls, __ATOMIC_RELAXED);
+#if WEFT_STRESS_SIGNAL_NO_INTERPOSE
+    (void)malloc_calls;
+    (void)lock_calls;
+    (void)dlopen_calls;
+    (void)vsnprintf_calls;
+    (void)snprintf_calls;
+    (void)sprintf_calls;
+    if (rc == WEFT_SIGNAL_HANDLED) {
+        printf("[INFO] signal.fastpath_valid_path_only: valid handler path "
+               "returned HANDLED under sanitizer build; lock/alloc/dlopen/"
+               "format interposition counters are disabled (plain build runs "
+               "the full assertion)\n");
+    } else {
+        fprintf(stderr,
+                "[FAIL] signal.fastpath_valid_path_only: rc=%d expected %d\n",
+                rc, WEFT_SIGNAL_HANDLED);
+        failures++;
+    }
+#else
     if (rc == WEFT_SIGNAL_HANDLED && malloc_calls == 0 && lock_calls == 0 &&
         dlopen_calls == 0 && vsnprintf_calls == 0 && snprintf_calls == 0 &&
         sprintf_calls == 0) {
-#if WEFT_STRESS_SIGNAL_NO_INTERPOSE
-        printf("[PASS] signal.fastpath_valid: valid handler path under mock "
-               "engine (sanitizer build interposition counters disabled; "
-               "plain build verifies no lock/alloc/dlopen/format)\n");
-#else
         printf("[PASS] signal.fastpath_valid: lock-free/alloc-free/dlopen-free "
                "valid handler path\n");
-#endif
     } else {
         fprintf(stderr,
                 "[FAIL] signal.fastpath_valid: rc=%d malloc=%d lock=%d "
@@ -276,6 +301,7 @@ int main(void)
                 snprintf_calls, sprintf_calls);
         failures++;
     }
+#endif
 
     reset_probe_counts();
     __atomic_store_n(&g_track_calls, 1, __ATOMIC_RELEASE);
@@ -287,17 +313,30 @@ int main(void)
     vsnprintf_calls = __atomic_load_n(&g_vsnprintf_calls, __ATOMIC_RELAXED);
     snprintf_calls = __atomic_load_n(&g_snprintf_calls, __ATOMIC_RELAXED);
     sprintf_calls = __atomic_load_n(&g_sprintf_calls, __ATOMIC_RELAXED);
+#if WEFT_STRESS_SIGNAL_NO_INTERPOSE
+    (void)malloc_calls;
+    (void)lock_calls;
+    (void)dlopen_calls;
+    (void)vsnprintf_calls;
+    (void)snprintf_calls;
+    (void)sprintf_calls;
+    if (rc == WEFT_SIGNAL_INVALID) {
+        printf("[INFO] signal.fastpath_error_path_only: error path returned "
+               "INVALID under sanitizer build; lock/alloc/dlopen/format "
+               "interposition counters are disabled (plain build runs the "
+               "full assertion)\n");
+    } else {
+        fprintf(stderr,
+                "[FAIL] signal.fastpath_error_path_only: rc=%d expected %d\n",
+                rc, WEFT_SIGNAL_INVALID);
+        failures++;
+    }
+#else
     if (rc == WEFT_SIGNAL_INVALID && malloc_calls == 0 && lock_calls == 0 &&
         dlopen_calls == 0 && vsnprintf_calls == 0 && snprintf_calls == 0 &&
         sprintf_calls == 0) {
-#if WEFT_STRESS_SIGNAL_NO_INTERPOSE
-        printf("[PASS] signal.fastpath_error: error path safe under mock engine "
-               "(sanitizer build interposition counters disabled; plain build "
-               "verifies no lock/alloc/dlopen/format)\n");
-#else
         printf("[PASS] signal.fastpath_error: error path is "
                "async-signal-safe\n");
-#endif
     } else {
         fprintf(stderr,
                 "[FAIL] signal.fastpath_error: rc=%d malloc=%d lock=%d "
@@ -307,17 +346,16 @@ int main(void)
                 snprintf_calls, sprintf_calls);
         failures++;
     }
+#endif
 
     if (weft_unload(w) != WEFT_OK) {
         fprintf(stderr, "[FAIL] signal.fastpath_pre_resolved: unload failed\n");
         failures++;
     }
-    if (__atomic_load_n(&g_mock_sig_cleanup_calls, __ATOMIC_RELAXED) != 1 ||
-        __atomic_load_n(&g_mock_sig_violation, __ATOMIC_RELAXED) != 0) {
+    if (mock_sig_cleanup_calls() != 1 || mock_sig_violation() != 0) {
         fprintf(stderr,
                 "[FAIL] signal.fastpath_pre_resolved: cleanup=%d violation=%d\n",
-                __atomic_load_n(&g_mock_sig_cleanup_calls, __ATOMIC_RELAXED),
-                __atomic_load_n(&g_mock_sig_violation, __ATOMIC_RELAXED));
+                mock_sig_cleanup_calls(), mock_sig_violation());
         failures++;
     }
 

@@ -1,8 +1,8 @@
-# Verify the box64 ExternalProject emitted libweft-engine.so into the Weft
-# build directory where libweft.so's $ORIGIN lookup expects it.
+# Verify libweft-engine.so is present in the Weft build directory where
+# libweft.so's $ORIGIN lookup expects it (source build, prebuilt, or skip).
 if(NOT EXISTS "${WEFT_ENGINE_LIBRARY}")
     message(FATAL_ERROR
-        "libweft-engine.so was not produced at '${WEFT_ENGINE_LIBRARY}' "
-        "(box64 weft-engine build did not emit the expected artifact)")
+        "weft-engine artifact missing at '${WEFT_ENGINE_LIBRARY}' "
+        "(expected libweft-engine.so from the engine build/prebuilt path)")
 endif()
 message(STATUS "Found libweft-engine.so: ${WEFT_ENGINE_LIBRARY}")

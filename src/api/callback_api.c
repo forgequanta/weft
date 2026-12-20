@@ -3,8 +3,7 @@
  *
  * Wires per-context registries (4.1) to the generic callback dispatcher
  * (4.2/4.4) and the real engine hooks (4.5 callback bridge + 4.6 symbol
- * resolver). Engine symbols are weak references plus an $ORIGIN dlopen
- * fallback so callers only need to link libweft.so.
+ * resolver) through the unified deterministic engine bridge.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -145,14 +144,8 @@ static void state_release(callback_ctx_state *st)
     if (st == NULL)
         return;
     prev = atomic_fetch_sub_explicit(&st->refs, 1, memory_order_acq_rel);
-    if (prev == 1) {
+    if (prev == 1)
         free(st);
-        return;
-    }
-    /* Wake a destroy waiter that is waiting for in-flight references. */
-    cb_lock();
-    pthread_cond_broadcast(&g_cb_cond);
-    cb_unlock();
 }
 
 /* Caller holds g_cb_lock and a valid state reference. */
@@ -199,8 +192,9 @@ static callback_ctx_state *state_get_locked(weft_ctx *w, int create)
             return NULL;
         }
 
-        /* Abnormal generation-switch path (teardown was skipped): drain and
-         * fully retire the old state/registry/hooks instead of leaking it. */
+        /* Abnormal generation-switch path (teardown was skipped): detach and
+         * retire the old state/registry/hooks; callers guarantee quiescence,
+         * so no in-flight drain wait is performed. */
         if (g_cb_state != NULL) {
             callback_ctx_state *old = g_cb_state;
             callback_engine_fns fns;
@@ -212,8 +206,6 @@ static callback_ctx_state *state_get_locked(weft_ctx *w, int create)
             old->initialized = 0;
             g_cb_destroying = 1;
             pthread_cond_broadcast(&g_cb_cond);
-            while (atomic_load_explicit(&old->refs, memory_order_acquire) > 1)
-                pthread_cond_wait(&g_cb_cond, &g_cb_lock);
             old_engine = old->engine;
             old_reg = old->reg;
             old->engine = NULL;
@@ -456,8 +448,7 @@ static int callback_resolver(void *user, const char *name,
         ret = WEFT_ERR_CONFLICT;
         goto out_unpin;
     }
-    if (rc != WEFT_OK || ent == NULL ||
-        !weft_registry_entry_is_valid(ent)) {
+    if (rc != WEFT_OK || ent == NULL) {
         set_resolver_err(errbuf, errlen, "symbol '%s' is not registered",
                          name);
         ret = WEFT_ERR_NOT_FOUND;
@@ -613,13 +604,6 @@ static int callback_dispatch(void *user, const void *host_entry,
         ret = WEFT_ERR_NOT_FOUND;
         goto out_unpin;
     }
-    if (!weft_registry_entry_is_valid(entry)) {
-        set_resolver_err(errbuf, errlen,
-                         "callback dispatcher: token %u is tombstoned",
-                         (unsigned)token);
-        ret = WEFT_ERR_NOT_FOUND;
-        goto out_entry;
-    }
     if (entry->kind != WEFT_REG_KIND_FUNC) {
         set_resolver_err(errbuf, errlen,
                          "callback dispatcher: token %u is not callable",
@@ -689,7 +673,7 @@ out_state:
 /* ------------------------------------------------------------------------- */
 
 /* Roll back only an entry atomically created by this registration call and
- * still unbound. Returns 1 when this call actually tombstoned the entry. */
+ * still unbound. Returns 1 when this call actually unregistered the entry. */
 static int rollback_created_registration(callback_ctx_state *state,
                                          const void *fn, const char *name,
                                          int created)
@@ -1505,7 +1489,7 @@ static int callback_invalidate_entry_cb(const weft_reg_entry *entry,
     if (!entry || !c || !c->engine || !c->invalidate)
         return 0;
     if (entry->kind == WEFT_REG_KIND_FUNC && entry->entry != NULL &&
-        entry->signature != NULL && weft_registry_entry_is_valid(entry)) {
+        entry->signature != NULL) {
         (void)c->invalidate(c->engine, entry->entry, entry->signature);
     }
     return 0;
@@ -1539,18 +1523,15 @@ void weft_callback_ctx_destroy(weft_ctx *w)
         cb_unlock();
         return;
     }
-    /* Detach and block new resolver/dispatcher/state creation under the lock,
-     * wait for already-acquired in-flight references, and keep destroying set
-     * across the unlocked hook/registry cleanup so concurrent creates/destroys
-     * cannot race with hook invalidation. Stale hook user tags never match the
-     * next state tag (monotonic generation token), preventing reload ABA. */
+    /* Detach and block new resolver/dispatcher/state creation under the lock.
+     * Callers guarantee quiescence before the final context teardown, so no
+     * in-flight reference drain wait is performed; keep destroying set across
+     * unlocked hook/registry cleanup so concurrent creates/destroys do not
+     * race with hook invalidation. */
     g_cb_state = NULL;
     g_cb_destroying = 1;
     atomic_store_explicit(&st->closing, 1, memory_order_release);
     st->initialized = 0;
-    pthread_cond_broadcast(&g_cb_cond);
-    while (atomic_load_explicit(&st->refs, memory_order_acquire) > 1)
-        pthread_cond_wait(&g_cb_cond, &g_cb_lock);
     engine = st->engine;
     reg = st->reg;
     st->reg = NULL;
@@ -1562,9 +1543,8 @@ void weft_callback_ctx_destroy(weft_ctx *w)
         engine_get_fns(&fns);
 
     weft_runtime_lock_order_require_none("callback teardown hooks");
-    /* Tombstone every registered callback bridge before destroying the
-     * registry so stale guest pointers cannot fall back to direct host calls
-     * after this context is gone. */
+    /* Release every registered callback bridge before destroying the
+     * registry so engine bridge records are reclaimed with their entries. */
     if (engine && reg && fns.invalidate_bridge) {
         inv.engine = engine;
         inv.invalidate = fns.invalidate_bridge;
@@ -1586,8 +1566,6 @@ void weft_callback_ctx_destroy(weft_ctx *w)
     g_cb_destroying = 0;
     pthread_cond_broadcast(&g_cb_cond);
     cb_unlock();
-    /* Release the global owner reference; state memory is freed here since
-     * all in-flight references were drained above. */
     state_release(st);
 }
 

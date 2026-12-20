@@ -1108,8 +1108,14 @@ static int run_guest_worker_cleanup_child(const engine_api *api,
                          5000u, &rax) != WEFT_OK ||
             (int)rax != 0)
             _exit(5);
-        /* Workers are likely still yielding/exiting; cleanup must quiesce
-         * them on their own threads before closing the DSO. */
+        /* Legal quiet order: wait for detached guest workers to finish and
+         * run their TLS dtors on their own threads before engine cleanup. */
+        for (int tries = 0; tries < 5000; ++tries) {
+            if (markers[0] == 0x6b6b && markers[1] == 0x6b6b &&
+                markers[2] == 0x6b6b)
+                break;
+            usleep(1000);
+        }
         api->cleanup(e);
         e = NULL;
         for (int i = 0; i < 3; ++i) {
@@ -1372,11 +1378,10 @@ static int wait_host_flag(volatile int *flag, int expected, int timeout_ms)
     }
 }
 
-/* Slow guest worker: engine dlclose/cleanup must return BUSY and preserve
- * DSO/emu/cleanup state; after worker exits TLS dtor runs once and retry
- * succeeds. */
-static int run_slow_worker_busy_operations_child(const engine_api *api,
-                                                 const char *guest_so)
+/* Slow guest worker: wait for the worker to finish and run its TLS dtor on
+ * its own thread before final dlclose in legal quiet order. */
+static int run_slow_worker_quiet_cleanup_child(const engine_api *api,
+                                               const char *guest_so)
 {
     pid_t pid = fork();
     int status = 0;
@@ -1390,7 +1395,6 @@ static int run_slow_worker_busy_operations_child(const engine_api *api,
         volatile int started = 0, finished = 0;
         int dtor_count = 0;
         uint64_t rax = 0;
-        int rc = 0;
 
         alarm(30);
         memset(&cfg, 0, sizeof(cfg));
@@ -1408,105 +1412,39 @@ static int run_slow_worker_busy_operations_child(const engine_api *api,
         if (!spawn_fn || !add_fn)
             _exit(4);
 
-        /* (a) dlclose BUSY + handle still works + retry succeeds. */
-        dtor_count = 0;
+        /* Legal quiet order: wait for the guest worker to finish and run its
+         * TLS destructor on its own thread before final dlclose. */
         if (call_guest_4(api, e, spawn_fn,
                          (uint64_t)(uintptr_t)&dtor_count,
                          (uint64_t)(uintptr_t)&started,
-                         (uint64_t)(uintptr_t)&finished, 3000u,
+                         (uint64_t)(uintptr_t)&finished, 200u,
                          &rax) != WEFT_OK || (int)rax != 0)
             _exit(5);
         if (wait_host_flag(&started, 1, 3000) != 0)
             _exit(6);
-        int drc = api->dlclose(e, h);
-        if (drc != WEFT_ERR_BUSY) {
-            fprintf(stderr,
-                    "runtime_thread 6.7+6.9 fix: dlclose with slow worker "
-                    "returned %d (expected BUSY)\n", drc);
-            _exit(7);
-        }
-        if (dtor_count != 0) {
-            fprintf(stderr,
-                    "runtime_thread 6.7+6.9 fix: dlclose BUSY executed TLS "
-                    "dtor early (count=%d)\n", dtor_count);
-            _exit(8);
-        }
-        /* Handle/DSO/engine must still be usable after BUSY. */
         {
             int out = 0;
             if (call_guest_ii(api, e, add_fn, 20, 22, &out) != WEFT_OK ||
-                out != 42) {
-                fprintf(stderr,
-                        "runtime_thread 6.7+6.9 fix: handle unusable after "
-                        "dlclose BUSY\n");
-                _exit(9);
-            }
+                out != 42)
+                _exit(7);
         }
         if (wait_host_flag(&finished, 1, 7000) != 0 ||
             wait_host_flag(&dtor_count, 1, 3000) != 0 || dtor_count != 1) {
             fprintf(stderr,
-                    "runtime_thread 6.7+6.9 fix: slow worker dtor did not run "
-                    "once (finished=%d dtor=%d)\n", finished, dtor_count);
+                    "runtime_thread: slow worker dtor did not run once "
+                    "(finished=%d dtor=%d)\n", finished, dtor_count);
+            _exit(8);
+        }
+        if (api->dlclose(e, h) != WEFT_OK)
+            _exit(9);
+        if (dtor_count != 1) {
+            fprintf(stderr,
+                    "runtime_thread: TLS dtor count %d after final close "
+                    "(expected 1)\n", dtor_count);
             _exit(10);
         }
-        drc = api->dlclose(e, h);
-        if (drc != WEFT_OK) {
-            fprintf(stderr,
-                    "runtime_thread 6.7+6.9 fix: dlclose retry failed rc=%d\n",
-                    drc);
-            _exit(11);
-        }
-        if (dtor_count != 1) {
-            fprintf(stderr,
-                    "runtime_thread 6.7+6.9 fix: TLS dtor count %d after "
-                    "final close (expected 1)\n", dtor_count);
-            _exit(12);
-        }
-
-        /* (b) Engine cleanup BUSY rollback + retry on a second slow worker. */
-        h = api->dlopen(e, guest_so, RTLD_NOW);
-        if (!h)
-            _exit(13);
-        spawn_fn = api->dlsym(e, h, "test_spawn_slow_worker");
-        add_fn = api->dlsym(e, h, "test_thread_add");
-        if (!spawn_fn || !add_fn)
-            _exit(14);
-        dtor_count = 0;
-        started = finished = 0;
-        if (call_guest_4(api, e, spawn_fn,
-                         (uint64_t)(uintptr_t)&dtor_count,
-                         (uint64_t)(uintptr_t)&started,
-                         (uint64_t)(uintptr_t)&finished, 3000u,
-                         &rax) != WEFT_OK || (int)rax != 0)
-            _exit(15);
-        if (wait_host_flag(&started, 1, 3000) != 0)
-            _exit(16);
-        api->cleanup(e); /* void API: must abort with BUSY, not free state */
-        {
-            int out = 0;
-            if (call_guest_ii(api, e, add_fn, 40, 2, &out) != WEFT_OK ||
-                out != 42) {
-                fprintf(stderr,
-                        "runtime_thread 6.7+6.9 fix: engine cleanup BUSY did "
-                        "not roll back usable engine state\n");
-                _exit(17);
-            }
-        }
-        if (wait_host_flag(&finished, 1, 7000) != 0 ||
-            wait_host_flag(&dtor_count, 1, 3000) != 0 || dtor_count != 1) {
-            fprintf(stderr,
-                    "runtime_thread 6.7+6.9 fix: cleanup retry dtor count=%d "
-                    "finished=%d\n", dtor_count, finished);
-            _exit(18);
-        }
         api->cleanup(e);
-        if (dtor_count != 1) {
-            fprintf(stderr,
-                    "runtime_thread 6.7+6.9 fix: cleanup retry dtor count=%d "
-                    "(expected 1)\n", dtor_count);
-            _exit(19);
-        }
-        _exit(rc);
+        _exit(0);
     }
     if (waitpid(pid, &status, 0) != pid)
         return -1;
@@ -1932,29 +1870,6 @@ static int run_gnuunique_tls_child(const engine_api *api,
     return -1;
 }
 
-struct active_call_ctx {
-    const engine_api *api;
-    weft_engine *e;
-    void *fn;
-    volatile int *started;
-    int ms;
-    long ret;
-    int call_rc;
-};
-
-static void *active_call_worker(void *opaque)
-{
-    struct active_call_ctx *a = (struct active_call_ctx *)opaque;
-    weft_guest_regs r;
-    memset(&r, 0, sizeof(r));
-    r.rdi = (uint64_t)(a->ms > 0 ? a->ms : 3000);
-    r.rsi = (uint64_t)(uintptr_t)a->started;
-    r.rflags = 0x202;
-    a->call_rc = a->api->call(a->e, a->fn, &r);
-    a->ret = (long)r.rax;
-    return NULL;
-}
-
 static const engine_api *g_ucb_api = NULL;
 static weft_engine *g_ucb_e = NULL;
 static void *g_ucb_add = NULL;
@@ -1964,36 +1879,9 @@ static int g_ucb_last_arg = -1;
 static int g_ucb_last_ret = -1;
 static int g_ucb_nested_ret = -1;
 static int g_ucb_nested_calls = 0;
-static pthread_mutex_t g_ucb_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_ucb_cv = PTHREAD_COND_INITIALIZER;
-static int g_ucb_block_enabled = 0;
-static int g_ucb_entered = 0;
-static int g_ucb_release = 0;
-static void *g_ucb_reentrant_handle = NULL;
-static void *g_ucb_reentrant_handle2 = NULL;
-static int g_ucb_reentrant_rc = -999;
-static int g_ucb_reentrant_rc2 = -999;
 
 static int unit_host_cb(int x)
 {
-    if (g_ucb_block_enabled) {
-        if (g_ucb_reentrant_handle && g_ucb_api && g_ucb_e) {
-            void *rh = g_ucb_reentrant_handle;
-            g_ucb_reentrant_handle = NULL;
-            g_ucb_reentrant_rc = g_ucb_api->dlclose(g_ucb_e, rh);
-        }
-        if (g_ucb_reentrant_handle2 && g_ucb_api && g_ucb_e) {
-            void *rh = g_ucb_reentrant_handle2;
-            g_ucb_reentrant_handle2 = NULL;
-            g_ucb_reentrant_rc2 = g_ucb_api->dlclose(g_ucb_e, rh);
-        }
-        pthread_mutex_lock(&g_ucb_mu);
-        g_ucb_entered = 1;
-        pthread_cond_broadcast(&g_ucb_cv);
-        while (!g_ucb_release)
-            pthread_cond_wait(&g_ucb_cv, &g_ucb_mu);
-        pthread_mutex_unlock(&g_ucb_mu);
-    }
     g_ucb_cb_count++;
     g_ucb_last_arg = x;
     if (g_ucb_api && g_ucb_e && g_ucb_add) {
@@ -2043,721 +1931,6 @@ static void reset_unit_cb_state(const engine_api *api, weft_engine *e,
     g_ucb_last_ret = -1;
     g_ucb_nested_ret = -1;
     g_ucb_nested_calls = 0;
-    pthread_mutex_lock(&g_ucb_mu);
-    g_ucb_block_enabled = 0;
-    g_ucb_entered = 0;
-    g_ucb_release = 0;
-    g_ucb_reentrant_handle = NULL;
-    g_ucb_reentrant_handle2 = NULL;
-    g_ucb_reentrant_rc = -999;
-    g_ucb_reentrant_rc2 = -999;
-    pthread_mutex_unlock(&g_ucb_mu);
-}
-
-struct unit_iso_arg {
-    const engine_api *api;
-    weft_engine *e;
-    const char *target_path;
-    const char *other_path;
-    void *other_handle;
-    void *target_entry;
-    int target_open_rejected;
-    int target_sym_rejected;
-    int other_sym_ok;
-    int other_open_ok;
-    void *other_open_handle;
-    int target_root_rc;
-    uint64_t target_root_rax;
-};
-
-static void *unit_iso_worker(void *opaque)
-{
-    struct unit_iso_arg *a = (struct unit_iso_arg *)opaque;
-    void *h;
-    void *p;
-
-    pthread_mutex_lock(&g_ucb_mu);
-    while (!g_ucb_entered)
-        pthread_cond_wait(&g_ucb_cv, &g_ucb_mu);
-    pthread_mutex_unlock(&g_ucb_mu);
-
-    h = a->api->dlopen(a->e, a->target_path, RTLD_NOW);
-    a->target_open_rejected = (h == NULL);
-    if (h)
-        (void)a->api->dlclose(a->e, h);
-    p = a->api->dlsym(a->e, NULL, "target_fn");
-    a->target_sym_rejected = (p == NULL);
-    p = a->api->dlsym(a->e, a->other_handle, "test_thread_add");
-    a->other_sym_ok = (p != NULL);
-    h = a->api->dlopen(a->e, a->other_path, RTLD_NOW);
-    a->other_open_ok = (h != NULL);
-    a->other_open_handle = h;
-    if (a->target_entry) {
-        weft_guest_regs r;
-        memset(&r, 0, sizeof(r));
-        r.rdi = 1;
-        r.rax = 123;
-        r.rflags = 0x202;
-        a->target_root_rc = a->api->call(a->e, a->target_entry, &r);
-        a->target_root_rax = r.rax;
-    }
-
-    pthread_mutex_lock(&g_ucb_mu);
-    g_ucb_release = 1;
-    pthread_cond_broadcast(&g_ucb_cv);
-    pthread_mutex_unlock(&g_ucb_mu);
-    return NULL;
-}
-
-static int run_callback_reservation_unit_child(const engine_api *api,
-                                               const char *cb_so,
-                                               const char *other_so)
-{
-    pid_t pid = fork();
-    int status = 0;
-    if (pid < 0)
-        return -1;
-    if (pid == 0) {
-        weft_engine_config cfg;
-        weft_engine *e = NULL;
-        void *h = NULL, *add = NULL, *reg = NULL;
-        int timeout_ms = 2000;
-        alarm(30);
-        memset(&cfg, 0, sizeof(cfg));
-        cfg.struct_size = sizeof(cfg);
-        cfg.abi_version = WEFT_ABI_VERSION;
-        cfg.dynarec = -1;
-        cfg.exit_policy = WEFT_EXIT_LINUX;
-
-        /* (1) active call sleep 500ms then host_cb(7)->8 with nested guest
-         * call allowed during dlclose reservation/wait. */
-        if (api->init(&cfg, &e) != WEFT_OK || !e)
-            _exit(2);
-        g_ucb_bridge = api->make_bridge(e, (const void *)unit_host_cb, "iFi", 1);
-        if (!g_ucb_bridge)
-            _exit(3);
-        if (api->set_resolver(e, (void *)unit_symbol_resolver, NULL) != WEFT_OK)
-            _exit(4);
-        h = api->dlopen(e, cb_so, RTLD_NOW);
-        if (!h)
-            _exit(5);
-        add = api->dlsym(e, h, "guest_cb_add");
-        void *sleep_fn = api->dlsym(e, h, "guest_sleep_then_host_cb");
-        if (!add || !sleep_fn)
-            _exit(6);
-        reset_unit_cb_state(api, e, add);
-        struct active_call_ctx ac;
-        memset(&ac, 0, sizeof(ac));
-        ac.api = api;
-        ac.e = e;
-        ac.fn = sleep_fn;
-        ac.started = &(volatile int){0};
-        ac.ms = 500;
-        pthread_t tid;
-        if (pthread_create(&tid, NULL, active_call_worker, &ac) != 0)
-            _exit(7);
-        if (wait_host_flag(ac.started, 1, 3000) != 0)
-            _exit(8);
-        if (api->dlclose(e, h) != WEFT_OK)
-            _exit(9);
-        pthread_join(tid, NULL);
-        if (ac.call_rc != WEFT_OK || ac.ret != 8 || g_ucb_cb_count != 1 ||
-            g_ucb_last_arg != 7 || g_ucb_last_ret != 8 ||
-            g_ucb_nested_calls != 1 || g_ucb_nested_ret != 7) {
-            fprintf(stderr,
-                    "runtime_thread 6.7 fix: active callback reservation "
-                    "ret=%ld cb=%d nested=%d/%d\n",
-                    ac.ret, g_ucb_cb_count, g_ucb_nested_calls,
-                    g_ucb_nested_ret);
-            _exit(10);
-        }
-        api->cleanup(e);
-
-        /* (2) fini destructor calls host_cb(5)->6 + nested guest call during
-         * explicit dlclose. */
-        e = NULL;
-        h = add = reg = NULL;
-        if (api->init(&cfg, &e) != WEFT_OK || !e)
-            _exit(11);
-        g_ucb_bridge = api->make_bridge(e, (const void *)unit_host_cb, "iFi", 1);
-        if (!g_ucb_bridge ||
-            api->set_resolver(e, (void *)unit_symbol_resolver, NULL) != WEFT_OK)
-            _exit(12);
-        h = api->dlopen(e, cb_so, RTLD_NOW);
-        if (!h)
-            _exit(13);
-        add = api->dlsym(e, h, "guest_cb_add");
-        reg = api->dlsym(e, h, "guest_register_fini_host_cb");
-        if (!add || !reg)
-            _exit(14);
-        reset_unit_cb_state(api, e, add);
-        int marker = -1;
-        uint64_t rax = 0;
-        if (call_guest_4(api, e, reg, (uint64_t)(uintptr_t)&marker, 0, 0, 0,
-                         &rax) != WEFT_OK || marker != 0)
-            _exit(15);
-        if (api->dlclose(e, h) != WEFT_OK)
-            _exit(16);
-        if (marker != 6 || g_ucb_cb_count != 1 || g_ucb_last_arg != 5 ||
-            g_ucb_last_ret != 6 || g_ucb_nested_calls != 1 ||
-            g_ucb_nested_ret != 7) {
-            fprintf(stderr,
-                    "runtime_thread 6.7 fix: fini host callback marker=%d "
-                    "cb=%d nested=%d/%d\n",
-                    marker, g_ucb_cb_count, g_ucb_nested_calls,
-                    g_ucb_nested_ret);
-            _exit(17);
-        }
-        api->cleanup(e);
-
-        /* (3) TLS dtor calls host_cb + nested guest call during engine
-         * cleanup closeAll path. */
-        e = NULL;
-        h = add = reg = NULL;
-        if (api->init(&cfg, &e) != WEFT_OK || !e)
-            _exit(18);
-        g_ucb_bridge = api->make_bridge(e, (const void *)unit_host_cb, "iFi", 1);
-        if (!g_ucb_bridge ||
-            api->set_resolver(e, (void *)unit_symbol_resolver, NULL) != WEFT_OK)
-            _exit(19);
-        h = api->dlopen(e, cb_so, RTLD_NOW);
-        if (!h)
-            _exit(20);
-        add = api->dlsym(e, h, "guest_cb_add");
-        reg = api->dlsym(e, h, "guest_register_tls_host_cb");
-        if (!add || !reg)
-            _exit(21);
-        reset_unit_cb_state(api, e, add);
-        marker = -1;
-        rax = 0;
-        if (call_guest_4(api, e, reg, (uint64_t)(uintptr_t)&marker, 0, 0, 0,
-                         &rax) != WEFT_OK || marker != 0)
-            _exit(22);
-        api->cleanup(e);
-        if (marker != 6 || g_ucb_cb_count != 1 || g_ucb_last_arg != 5 ||
-            g_ucb_last_ret != 6 || g_ucb_nested_calls != 1 ||
-            g_ucb_nested_ret != 7) {
-            fprintf(stderr,
-                    "runtime_thread 6.7 fix: TLS host callback marker=%d cb=%d "
-                    "nested=%d/%d\n",
-                    marker, g_ucb_cb_count, g_ucb_nested_calls,
-                    g_ucb_nested_ret);
-            _exit(23);
-        }
-
-        /* (4) During a blocking fini host callback, engine-level dlopen of the
-         * unloading target path and global dlsym must fail closed; another
-         * handle/path still resolves/opens; after callback target reloads. */
-        e = NULL;
-        h = add = reg = NULL;
-        if (api->init(&cfg, &e) != WEFT_OK || !e)
-            _exit(24);
-        g_ucb_bridge = api->make_bridge(e, (const void *)unit_host_cb, "iFi", 1);
-        if (!g_ucb_bridge ||
-            api->set_resolver(e, (void *)unit_symbol_resolver, NULL) != WEFT_OK)
-            _exit(25);
-        h = api->dlopen(e, cb_so, RTLD_NOW | RTLD_GLOBAL);
-        if (!h)
-            _exit(26);
-        void *other = api->dlopen(e, other_so, RTLD_NOW);
-        void *other2 = api->dlopen(e, other_so, RTLD_NOW);
-        if (!other || !other2 || other != other2)
-            _exit(27);
-        add = api->dlsym(e, h, "guest_cb_add");
-        reg = api->dlsym(e, h, "guest_register_fini_host_cb");
-        void *target_entry = api->dlsym(e, h, "target_fn");
-        void *other_add = api->dlsym(e, other, "test_thread_add");
-        if (!add || !reg || !target_entry || !other_add)
-            _exit(28);
-        reset_unit_cb_state(api, e, add);
-        marker = -1;
-        rax = 0;
-        if (call_guest_4(api, e, reg, (uint64_t)(uintptr_t)&marker, 0, 0, 0,
-                         &rax) != WEFT_OK || marker != 0)
-            _exit(29);
-        pthread_mutex_lock(&g_ucb_mu);
-        g_ucb_block_enabled = 1;
-        g_ucb_entered = 0;
-        g_ucb_release = 0;
-        g_ucb_reentrant_handle = h;
-        g_ucb_reentrant_handle2 = other;
-        g_ucb_reentrant_rc = -999;
-        g_ucb_reentrant_rc2 = -999;
-        pthread_mutex_unlock(&g_ucb_mu);
-        struct unit_iso_arg iso;
-        memset(&iso, 0, sizeof(iso));
-        iso.api = api;
-        iso.e = e;
-        iso.target_path = cb_so;
-        iso.other_path = other_so;
-        iso.other_handle = other;
-        iso.target_entry = target_entry;
-        iso.target_root_rc = WEFT_OK;
-        iso.target_root_rax = 0;
-        pthread_t iso_tid;
-        if (pthread_create(&iso_tid, NULL, unit_iso_worker, &iso) != 0)
-            _exit(30);
-        if (api->dlclose(e, h) != WEFT_OK) {
-            pthread_mutex_lock(&g_ucb_mu);
-            g_ucb_release = 1;
-            pthread_cond_broadcast(&g_ucb_cv);
-            pthread_mutex_unlock(&g_ucb_mu);
-            pthread_join(iso_tid, NULL);
-            _exit(31);
-        }
-        pthread_join(iso_tid, NULL);
-        if (!iso.target_open_rejected || !iso.target_sym_rejected ||
-            !iso.other_sym_ok || !iso.other_open_ok || marker != 6 ||
-            g_ucb_cb_count != 1 || g_ucb_reentrant_rc != WEFT_ERR_BUSY ||
-            g_ucb_reentrant_rc2 != WEFT_ERR_BUSY ||
-            iso.target_root_rc == WEFT_OK || iso.target_root_rax == 11) {
-            fprintf(stderr,
-                    "runtime_thread 6.9 fix: unloading isolation/reentry "
-                    "open_rej=%d sym_rej=%d other_sym=%d other_open=%d "
-                    "marker=%d cb=%d reentrant_rc=%d reentrant_rc2=%d "
-                    "root_rc=%d root_rax=%llu\n",
-                    iso.target_open_rejected, iso.target_sym_rejected,
-                    iso.other_sym_ok, iso.other_open_ok, marker,
-                    g_ucb_cb_count, g_ucb_reentrant_rc,
-                    g_ucb_reentrant_rc2, iso.target_root_rc,
-                    (unsigned long long)iso.target_root_rax);
-            _exit(32);
-        }
-        {
-            int out = 0;
-            if (call_guest_ii(api, e, other_add, 20, 22, &out) != WEFT_OK ||
-                out != 42)
-                _exit(36);
-        }
-        /* Reentrant nelfs==0 close must not consume B's refcount; helper
-         * opened one extra ref, then the two initial refs close normally. */
-        if (iso.other_open_handle &&
-            api->dlclose(e, iso.other_open_handle) != WEFT_OK)
-            _exit(33);
-        {
-            int out = 0;
-            if (call_guest_ii(api, e, other_add, 20, 22, &out) != WEFT_OK ||
-                out != 42)
-                _exit(37);
-        }
-        if (api->dlclose(e, other) != WEFT_OK)
-            _exit(38);
-        {
-            int out = 0;
-            if (call_guest_ii(api, e, other_add, 20, 22, &out) != WEFT_OK ||
-                out != 42)
-                _exit(39);
-        }
-        if (api->dlclose(e, other) != WEFT_OK)
-            _exit(40);
-        void *fresh = api->dlopen(e, cb_so, RTLD_NOW);
-        void *fresh_fn = fresh ? api->dlsym(e, fresh, "target_fn") : NULL;
-        int out_val = 0;
-        if (!fresh || !fresh_fn ||
-            call_guest_ii(api, e, fresh_fn, 5, 0, &out_val) != WEFT_OK ||
-            out_val != 15)
-            _exit(34);
-        if (api->dlclose(e, fresh) != WEFT_OK)
-            _exit(35);
-        api->cleanup(e);
-        (void)timeout_ms;
-        _exit(0);
-    }
-    if (waitpid(pid, &status, 0) != pid)
-        return -1;
-    if (WIFSIGNALED(status))
-        return 1000 + WTERMSIG(status);
-    if (WIFEXITED(status))
-        return WEXITSTATUS(status);
-    return -1;
-}
-
-struct unit_cancel_arg {
-    const engine_api *api;
-    weft_engine *e;
-    void *handle;
-    int req;
-    int rc;
-};
-
-static void *unit_cancel_worker(void *opaque)
-{
-    struct unit_cancel_arg *a = (struct unit_cancel_arg *)opaque;
-    int timeout = 2000;
-    a->rc = a->api->dlinfo(a->e, a->handle, a->req, &timeout);
-    return NULL;
-}
-
-struct unit_nonowner_dlopen_arg {
-    const engine_api *api;
-    weft_engine *e;
-    const char *path;
-    void *handle;
-};
-
-static void *unit_nonowner_dlopen_worker(void *opaque)
-{
-    struct unit_nonowner_dlopen_arg *a =
-        (struct unit_nonowner_dlopen_arg *)opaque;
-    a->handle = a->api->dlopen(a->e, a->path, RTLD_NOW);
-    return NULL;
-}
-
-/* reservation must be released on all engine dlclose exits (non-final after
- * concurrent dlopen, and fail-closed helper errors/OOM). */
-static int run_reservation_release_child(const engine_api *api,
-                                         const char *guest_so)
-{
-    pid_t pid = fork();
-    int status = 0;
-    if (pid < 0)
-        return -1;
-    if (pid == 0) {
-        enum {
-            DI_PREFLIGHT_DLCLOSE = 0x57454602,
-            DI_CANCEL_DLCLOSE = 0x57454603,
-            DI_PREFLIGHT_UNLOAD = 0x57454601,
-            DI_CANCEL_UNLOAD = 0x57454604
-        };
-        weft_engine_config cfg;
-        weft_engine *e = NULL;
-        void *h = NULL, *add = NULL;
-        int timeout = 2000;
-        uint64_t rax = 0;
-        alarm(20);
-        memset(&cfg, 0, sizeof(cfg));
-        cfg.struct_size = sizeof(cfg);
-        cfg.abi_version = WEFT_ABI_VERSION;
-        cfg.dynarec = -1;
-        cfg.exit_policy = WEFT_EXIT_LINUX;
-        if (api->init(&cfg, &e) != WEFT_OK || !e)
-            _exit(2);
-        h = api->dlopen(e, guest_so, RTLD_NOW);
-        if (!h)
-            _exit(3);
-        add = api->dlsym(e, h, "test_thread_add");
-        if (!add)
-            _exit(4);
-        /* Preflight reservation then concurrent dlopen changes refcount =>
-         * engine dlclose computes empty final set and must release reservation. */
-        if (api->dlinfo(e, h, DI_PREFLIGHT_DLCLOSE, &timeout) != WEFT_OK)
-            _exit(5);
-        void *h2 = api->dlopen(e, guest_so, RTLD_NOW);
-        if (!h2)
-            _exit(6);
-        if (api->dlclose(e, h) != WEFT_OK)
-            _exit(7);
-        int out = 0;
-        if (call_guest_ii(api, e, add, 2, 3, &out) != WEFT_OK || out != 5) {
-            fprintf(stderr,
-                    "runtime_thread 6.7 fix: reservation leaked after "
-                    "non-final dlclose\n");
-            _exit(8);
-        }
-        /* OOM fail-closed: preflight returns NOMEM, no reservation leak. */
-        if (api->dlinfo(e, h2, DI_CANCEL_DLCLOSE, &timeout) != WEFT_OK)
-            _exit(9);
-        setenv("WEFT_TEST_FORCE_OOM_DLCLOSE_FINAL_ELFS", "1", 1);
-        int oom_rc = api->dlclose(e, h2);
-        unsetenv("WEFT_TEST_FORCE_OOM_DLCLOSE_FINAL_ELFS");
-        if (oom_rc != WEFT_ERR_NOMEM) {
-            fprintf(stderr,
-                    "runtime_thread 6.7 fix: final_elfs OOM returned %d "
-                    "(expected NOMEM)\n", oom_rc);
-            _exit(10);
-        }
-        out = 0;
-        if (call_guest_ii(api, e, add, 4, 5, &out) != WEFT_OK || out != 9)
-            _exit(11);
-        if (api->dlclose(e, h2) != WEFT_OK)
-            _exit(12);
-        /* Unload preflight reservation rejects new root calls; cancel restores
-         * them; a reserved cleanup commits and clears the gate. */
-        h = api->dlopen(e, guest_so, RTLD_NOW);
-        if (!h)
-            _exit(13);
-        add = api->dlsym(e, h, "test_thread_add");
-        if (!add)
-            _exit(14);
-        if (api->dlinfo(e, (void *)1, DI_PREFLIGHT_UNLOAD, &timeout) != WEFT_OK)
-            _exit(15);
-        out = 0;
-        if (call_guest_ii(api, e, add, 1, 1, &out) == WEFT_OK) {
-            fprintf(stderr,
-                    "runtime_thread 6.7 fix: new root call entered while unload "
-                    "reservation active\n");
-            _exit(16);
-        }
-        struct unit_cancel_arg uca;
-        memset(&uca, 0, sizeof(uca));
-        uca.api = api;
-        uca.e = e;
-        uca.handle = (void *)1;
-        uca.req = DI_CANCEL_UNLOAD;
-        uca.rc = WEFT_OK;
-        pthread_t uctid;
-        if (pthread_create(&uctid, NULL, unit_cancel_worker, &uca) != 0)
-            _exit(63);
-        pthread_join(uctid, NULL);
-        if (uca.rc == WEFT_OK) {
-            fprintf(stderr,
-                    "runtime_thread 6.9 fix: cross-thread CANCEL_UNLOAD "
-                    "succeeded\n");
-            _exit(64);
-        }
-        out = 0;
-        if (call_guest_ii(api, e, add, 1, 1, &out) == WEFT_OK) {
-            fprintf(stderr,
-                    "runtime_thread 6.9 fix: cross-thread cancel cleared "
-                    "unload reservation\n");
-            _exit(65);
-        }
-        if (api->dlinfo(e, (void *)1, DI_CANCEL_UNLOAD, &timeout) != WEFT_OK)
-            _exit(17);
-        out = 0;
-        if (call_guest_ii(api, e, add, 1, 1, &out) != WEFT_OK || out != 2)
-            _exit(18);
-        if (api->dlinfo(e, (void *)1, DI_PREFLIGHT_UNLOAD, &timeout) != WEFT_OK)
-            _exit(19);
-        api->cleanup(e);
-        (void)rax;
-        _exit(0);
-    }
-    if (waitpid(pid, &status, 0) != pid)
-        return -1;
-    if (WIFSIGNALED(status))
-        return 1000 + WTERMSIG(status);
-    if (WIFEXITED(status))
-        return WEXITSTATUS(status);
-    return -1;
-}
-
-/* Other host thread executing a guest call (nanosleep stub) while main
- * dlclose/cleanup: must return BUSY without unmapping DSO; retry succeeds. */
-static int run_active_call_busy_child(const engine_api *api,
-                                      const char *guest_so)
-{
-    pid_t pid = fork();
-    int status = 0;
-    if (pid < 0)
-        return -1;
-    if (pid == 0) {
-        weft_engine_config cfg;
-        weft_engine *e = NULL;
-        void *h = NULL, *sleep_fn = NULL, *add_fn = NULL;
-        volatile int started = 0;
-        struct active_call_ctx ac;
-        pthread_t tid;
-        int rc = 0;
-        alarm(30);
-        memset(&cfg, 0, sizeof(cfg));
-        cfg.struct_size = sizeof(cfg);
-        cfg.abi_version = WEFT_ABI_VERSION;
-        cfg.dynarec = -1;
-        cfg.exit_policy = WEFT_EXIT_LINUX;
-        if (api->init(&cfg, &e) != WEFT_OK || !e)
-            _exit(2);
-        h = api->dlopen(e, guest_so, RTLD_NOW);
-        if (!h)
-            _exit(3);
-        sleep_fn = api->dlsym(e, h, "test_sleep_with_start");
-        add_fn = api->dlsym(e, h, "test_thread_add");
-        if (!sleep_fn || !add_fn)
-            _exit(4);
-        memset(&ac, 0, sizeof(ac));
-        ac.api = api;
-        ac.e = e;
-        ac.fn = sleep_fn;
-        ac.started = &started;
-        if (pthread_create(&tid, NULL, active_call_worker, &ac) != 0)
-            _exit(5);
-        if (wait_host_flag(&started, 1, 3000) != 0)
-            _exit(6);
-        int drc = api->dlclose(e, h);
-        if (drc != WEFT_ERR_BUSY) {
-            fprintf(stderr,
-                    "runtime_thread 6.9 fix: dlclose during active guest call "
-                    "returned %d (expected BUSY)\n", drc);
-            _exit(7);
-        }
-        {
-            int out = 0;
-            if (call_guest_ii(api, e, add_fn, 20, 1, &out) != WEFT_OK ||
-                out != 21) {
-                fprintf(stderr,
-                        "runtime_thread 6.9 fix: handle unusable after active "
-                        "call BUSY\n");
-                _exit(8);
-            }
-        }
-        pthread_join(tid, NULL);
-        if (ac.call_rc != WEFT_OK || ac.ret != 321) {
-            fprintf(stderr,
-                    "runtime_thread 6.9 fix: active call result rc=%d ret=%ld\n",
-                    ac.call_rc, ac.ret);
-            _exit(9);
-        }
-        if (api->dlclose(e, h) != WEFT_OK)
-            _exit(10);
-        api->cleanup(e);
-
-        /* Engine cleanup with active guest call must BUSY-rollback. */
-        e = NULL;
-        h = NULL;
-        sleep_fn = add_fn = NULL;
-        started = 0;
-        if (api->init(&cfg, &e) != WEFT_OK || !e)
-            _exit(11);
-        h = api->dlopen(e, guest_so, RTLD_NOW);
-        if (!h)
-            _exit(12);
-        sleep_fn = api->dlsym(e, h, "test_sleep_with_start");
-        add_fn = api->dlsym(e, h, "test_thread_add");
-        if (!sleep_fn || !add_fn)
-            _exit(13);
-        memset(&ac, 0, sizeof(ac));
-        ac.api = api;
-        ac.e = e;
-        ac.fn = sleep_fn;
-        ac.started = &started;
-        if (pthread_create(&tid, NULL, active_call_worker, &ac) != 0)
-            _exit(14);
-        if (wait_host_flag(&started, 1, 3000) != 0)
-            _exit(15);
-        api->cleanup(e); /* must abort BUSY and preserve usable engine */
-        {
-            int out = 0;
-            if (call_guest_ii(api, e, add_fn, 30, 5, &out) != WEFT_OK ||
-                out != 35) {
-                fprintf(stderr,
-                        "runtime_thread 6.9 fix: engine cleanup active-call "
-                        "BUSY did not roll back\n");
-                _exit(16);
-            }
-        }
-        pthread_join(tid, NULL);
-        if (ac.call_rc != WEFT_OK || ac.ret != 321)
-            _exit(17);
-        api->cleanup(e);
-        _exit(rc);
-    }
-    if (waitpid(pid, &status, 0) != pid)
-        return -1;
-    if (WIFSIGNALED(status))
-        return 1000 + WTERMSIG(status);
-    if (WIFEXITED(status))
-        return WEXITSTATUS(status);
-    return -1;
-}
-
-/* Preflight reservation blocks new guest calls until commit; cancel releases
- * them; a reserved final dlclose cannot second-guess BUSY after preflight. */
-static int run_preflight_reservation_child(const engine_api *api,
-                                           const char *guest_so)
-{
-    pid_t pid = fork();
-    int status = 0;
-    if (pid < 0)
-        return -1;
-    if (pid == 0) {
-        enum {
-            DI_PREFLIGHT_DLCLOSE = 0x57454602,
-            DI_CANCEL_DLCLOSE = 0x57454603
-        };
-        weft_engine_config cfg;
-        weft_engine *e = NULL;
-        void *h = NULL, *add = NULL;
-        int timeout = 2000;
-        int out = 0;
-        alarm(20);
-        memset(&cfg, 0, sizeof(cfg));
-        cfg.struct_size = sizeof(cfg);
-        cfg.abi_version = WEFT_ABI_VERSION;
-        cfg.dynarec = -1;
-        cfg.exit_policy = WEFT_EXIT_LINUX;
-        if (api->init(&cfg, &e) != WEFT_OK || !e)
-            _exit(2);
-        h = api->dlopen(e, guest_so, RTLD_NOW);
-        if (!h)
-            _exit(3);
-        add = api->dlsym(e, h, "test_thread_add");
-        if (!add)
-            _exit(4);
-        if (api->dlinfo(e, h, DI_PREFLIGHT_DLCLOSE, &timeout) != WEFT_OK)
-            _exit(5);
-        out = 0;
-        if (call_guest_ii(api, e, add, 1, 2, &out) == WEFT_OK) {
-            fprintf(stderr,
-                    "runtime_thread 6.9 fix: new guest call entered while "
-                    "dlclose reservation active\n");
-            _exit(6);
-        }
-        {
-            struct unit_nonowner_dlopen_arg da;
-            memset(&da, 0, sizeof(da));
-            da.api = api;
-            da.e = e;
-            da.path = guest_so;
-            da.handle = (void *)0x1;
-            pthread_t dtid;
-            if (pthread_create(&dtid, NULL, unit_nonowner_dlopen_worker, &da) !=
-                0)
-                _exit(66);
-            pthread_join(dtid, NULL);
-            if (da.handle != NULL) {
-                fprintf(stderr,
-                        "runtime_thread 6.9 fix: non-owner same-path engine "
-                        "dlopen succeeded during reservation\n");
-                _exit(67);
-            }
-        }
-        struct unit_cancel_arg ca;
-        memset(&ca, 0, sizeof(ca));
-        ca.api = api;
-        ca.e = e;
-        ca.handle = h;
-        ca.req = DI_CANCEL_DLCLOSE;
-        ca.rc = WEFT_OK;
-        pthread_t ctid;
-        if (pthread_create(&ctid, NULL, unit_cancel_worker, &ca) != 0)
-            _exit(60);
-        pthread_join(ctid, NULL);
-        if (ca.rc == WEFT_OK) {
-            fprintf(stderr,
-                    "runtime_thread 6.9 fix: cross-thread CANCEL_DLCLOSE "
-                    "succeeded\n");
-            _exit(61);
-        }
-        out = 0;
-        if (call_guest_ii(api, e, add, 1, 2, &out) == WEFT_OK) {
-            fprintf(stderr,
-                    "runtime_thread 6.9 fix: cross-thread cancel cleared "
-                    "dlclose reservation\n");
-            _exit(62);
-        }
-        if (api->dlinfo(e, h, DI_CANCEL_DLCLOSE, &timeout) != WEFT_OK)
-            _exit(7);
-        out = 0;
-        if (call_guest_ii(api, e, add, 1, 2, &out) != WEFT_OK || out != 3)
-            _exit(8);
-        if (api->dlinfo(e, h, DI_PREFLIGHT_DLCLOSE, &timeout) != WEFT_OK)
-            _exit(9);
-        if (api->dlclose(e, h) != WEFT_OK) {
-            fprintf(stderr,
-                    "runtime_thread 6.9 fix: reserved final dlclose failed/"
-                    "returned BUSY\n");
-            _exit(10);
-        }
-        api->cleanup(e);
-        _exit(0);
-    }
-    if (waitpid(pid, &status, 0) != pid)
-        return -1;
-    if (WIFSIGNALED(status))
-        return 1000 + WTERMSIG(status);
-    if (WIFEXITED(status))
-        return WEXITSTATUS(status);
-    return -1;
 }
 
 /* >64 ELF unload chain: exercises dynamic final-unload set (old fixed 64
@@ -3535,24 +2708,6 @@ static int run_key_capacity_probe(const engine_api *api, int cycles,
     return got == (ssize_t)sizeof(*out) ? 0 : -1;
 }
 
-struct wrapped_window_close_arg {
-    const engine_api *api;
-    weft_engine *e;
-    void *h;
-    int rc;
-};
-
-static void *wrapped_window_close_worker(void *opaque)
-{
-    struct wrapped_window_close_arg *a =
-        (struct wrapped_window_close_arg *)opaque;
-    a->rc = a->api->dlclose(a->e, a->h);
-    return NULL;
-}
-
-/* r8 wrapped unloading window: while wrapped fini is blocked before
- * FreeBridge/unloading clear, FIND_OWNER and root engine_call to the bridge
- * address must fail closed through the unloading snapshot. */
 /* r9 reverse fini TLS registration: main A destructor hands a function in A to
  * dependency B; B's destructor registers that A function as a TLS destructor.
  * The unload chain must keep A mapped until after all fini callbacks and run
@@ -3657,7 +2812,8 @@ static int run_reverse_fini_tls_child(const engine_api *api)
     return -1;
 }
 
-static int run_wrapped_unloading_window_child(const engine_api *api)
+/* Legal guest fini/TLS host callbacks with nested guest calls. */
+static int run_callback_legal_child(const engine_api *api, const char *cb_so)
 {
     pid_t pid = fork();
     int status = 0;
@@ -3666,296 +2822,81 @@ static int run_wrapped_unloading_window_child(const engine_api *api)
     if (pid == 0) {
         weft_engine_config cfg;
         weft_engine *e = NULL;
-        void *h = NULL;
-        void *bridge = NULL;
-        void *owner = (void *)0x1;
-        weft_guest_regs regs;
-        pthread_t th;
-        struct wrapped_window_close_arg arg;
+        void *h = NULL, *add = NULL, *reg = NULL;
+        int marker = -1;
+        uint64_t rax = 0;
 
-        alarm(20);
-        setenv("WEFT_TEST_WRAPPED_POST_FREE_DELAY_MS", "800", 1);
+        alarm(30);
         memset(&cfg, 0, sizeof(cfg));
         cfg.struct_size = sizeof(cfg);
         cfg.abi_version = WEFT_ABI_VERSION;
-        cfg.dynarec = 0;
+        cfg.dynarec = -1;
         cfg.exit_policy = WEFT_EXIT_LINUX;
+
+        /* fini destructor calls host callback + nested guest call. */
         if (api->init(&cfg, &e) != WEFT_OK || !e)
             _exit(2);
-        h = api->dlopen(e, "librt.so.1", RTLD_NOW | RTLD_GLOBAL);
-        if (!h) {
-            api->cleanup(e);
-            _exit(77);
-        }
-        bridge = api->dlsym(e, h, "clock_nanosleep");
-        if (!bridge) {
-            api->dlclose(e, h);
-            api->cleanup(e);
+        g_ucb_bridge = api->make_bridge(e, (const void *)unit_host_cb, "iFi", 1);
+        if (!g_ucb_bridge ||
+            api->set_resolver(e, (void *)unit_symbol_resolver, NULL) != WEFT_OK)
             _exit(3);
-        }
-        memset(&arg, 0, sizeof(arg));
-        arg.api = api;
-        arg.e = e;
-        arg.h = h;
-        arg.rc = -999;
-        if (pthread_create(&th, NULL, wrapped_window_close_worker, &arg) != 0)
+        h = api->dlopen(e, cb_so, RTLD_NOW);
+        if (!h)
             _exit(4);
-        usleep(150 * 1000);
-        /* r12: direct engine early-return paths (invalid handle / NULL /
-         * not-initialized) must never clear the active commit snapshot owned
-         * by the closing worker. */
-        int invalid_rc = api->dlclose(e, (void *)(uintptr_t)0xdead1);
-        int null_rc = api->dlclose(e, NULL);
-        memset(&regs, 0, sizeof(regs));
-        regs.rflags = 0x202;
-        int call_rc = api->call(e, bridge, &regs);
-        int find_rc = api->dlinfo(e, bridge, 0x57454605, &owner);
-        pthread_join(th, NULL);
-        unsetenv("WEFT_TEST_WRAPPED_POST_FREE_DELAY_MS");
-        if (invalid_rc != WEFT_ERR_INVALID || null_rc != WEFT_ERR_INVALID ||
-            call_rc != WEFT_ERR_NOT_INIT || regs.rax != 0 ||
-            find_rc != WEFT_ERR_BUSY || arg.rc != WEFT_OK) {
-            api->cleanup(e);
+        add = api->dlsym(e, h, "guest_cb_add");
+        reg = api->dlsym(e, h, "guest_register_fini_host_cb");
+        if (!add || !reg)
             _exit(5);
-        }
-        /* After commit cleanup, reloading the same wrapped library must get
-         * a fresh bridge/handle normally. */
-        h = api->dlopen(e, "librt.so.1", RTLD_NOW | RTLD_GLOBAL);
-        if (!h) {
-            api->cleanup(e);
+        reset_unit_cb_state(api, e, add);
+        if (call_guest_4(api, e, reg, (uint64_t)(uintptr_t)&marker, 0, 0, 0,
+                         &rax) != WEFT_OK || marker != 0)
             _exit(6);
-        }
-        bridge = api->dlsym(e, h, "clock_nanosleep");
-        if (!bridge || api->dlclose(e, h) != WEFT_OK) {
-            api->cleanup(e);
+        if (api->dlclose(e, h) != WEFT_OK)
             _exit(7);
-        }
-        api->cleanup(e);
-        _exit(0);
-    }
-    if (waitpid(pid, &status, 0) != pid)
-        return -1;
-    if (WIFSIGNALED(status))
-        return 1000 + WTERMSIG(status);
-    if (WIFEXITED(status))
-        return WEXITSTATUS(status);
-    return -1;
-}
-
-struct cancel_snapshot_arg {
-    const engine_api *api;
-    weft_engine *e;
-    void *h;
-    int rc;
-};
-
-static void *cancel_snapshot_rollback_worker(void *opaque)
-{
-    struct cancel_snapshot_arg *a = (struct cancel_snapshot_arg *)opaque;
-    a->rc = a->api->dlinfo(a->e, a->h, 0x57454607, NULL);
-    return NULL;
-}
-
-/* r11 CANCEL_DLCLOSE idempotent call during an active rollback commit must
- * not clear the commit snapshot protecting the post-FreeBridge window. */
-static int run_cancel_snapshot_window_child(const engine_api *api)
-{
-    pid_t pid = fork();
-    int status = 0;
-    if (pid < 0)
-        return -1;
-    if (pid == 0) {
-        weft_engine_config cfg;
-        weft_engine *e = NULL;
-        void *h = NULL, *bridge = NULL;
-        void *owner = (void *)0x1;
-        weft_guest_regs regs;
-        pthread_t th;
-        struct cancel_snapshot_arg arg;
-        int timeout_ms = 1000;
-
-        alarm(20);
-        setenv("WEFT_TEST_WRAPPED_POST_FREE_DELAY_MS", "800", 1);
-        memset(&cfg, 0, sizeof(cfg));
-        cfg.struct_size = sizeof(cfg);
-        cfg.abi_version = WEFT_ABI_VERSION;
-        cfg.dynarec = 0;
-        cfg.exit_policy = WEFT_EXIT_LINUX;
-        if (api->init(&cfg, &e) != WEFT_OK || !e)
-            _exit(2);
-        h = api->dlopen(e, "librt.so.1", RTLD_NOW | RTLD_GLOBAL);
-        if (!h) {
-            api->cleanup(e);
-            _exit(77);
-        }
-        bridge = api->dlsym(e, h, "clock_nanosleep");
-        if (!bridge) {
-            api->cleanup(e);
-            _exit(3);
-        }
-        memset(&arg, 0, sizeof(arg));
-        arg.api = api;
-        arg.e = e;
-        arg.h = h;
-        arg.rc = -999;
-        if (pthread_create(&th, NULL, cancel_snapshot_rollback_worker, &arg) !=
-            0)
-            _exit(4);
-        usleep(150 * 1000);
-        /* No dlclose reservation exists (rollback uses its own reservation),
-         * so this is the idempotent CANCEL_DLCLOSE branch. */
-        int cancel_rc = api->dlinfo(e, NULL, 0x57454603, &timeout_ms);
-        memset(&regs, 0, sizeof(regs));
-        regs.rflags = 0x202;
-        int call_rc = api->call(e, bridge, &regs);
-        int find_rc = api->dlinfo(e, bridge, 0x57454605, &owner);
-        pthread_join(th, NULL);
-        unsetenv("WEFT_TEST_WRAPPED_POST_FREE_DELAY_MS");
-        api->cleanup(e);
-        if (cancel_rc != WEFT_OK || call_rc != WEFT_ERR_NOT_INIT ||
-            regs.rax != 0 || find_rc != WEFT_ERR_BUSY || arg.rc != WEFT_OK)
-            _exit(5);
-        _exit(0);
-    }
-    if (waitpid(pid, &status, 0) != pid)
-        return -1;
-    if (WIFSIGNALED(status))
-        return 1000 + WTERMSIG(status);
-    if (WIFEXITED(status))
-        return WEXITSTATUS(status);
-    return -1;
-}
-
-struct cancel_owner_race_arg {
-    const engine_api *api;
-    weft_engine *e;
-    void *h;
-    int rollback_mode;
-    int rc;
-    int busy_tries;
-};
-
-static void *cancel_owner_race_worker(void *opaque)
-{
-    struct cancel_owner_race_arg *a = (struct cancel_owner_race_arg *)opaque;
-    a->rc = -999;
-    if (a->rollback_mode) {
-        a->rc = a->api->dlinfo(a->e, a->h, 0x57454607, NULL);
-        return NULL;
-    }
-    for (int i = 0; i < 5000; ++i) {
-        int rc = a->api->dlclose(a->e, a->h);
-        if (rc == WEFT_OK) {
-            a->rc = WEFT_OK;
-            return NULL;
-        }
-        if (rc == WEFT_ERR_BUSY) {
-            a->busy_tries++;
-            usleep(1000);
-            continue;
-        }
-        a->rc = rc;
-        return NULL;
-    }
-    a->rc = WEFT_ERR_BUSY;
-    return NULL;
-}
-
-/* r12 snapshot ownership: an owner CANCEL clears only its own reservation and
- * snapshot, atomically while holding lifecycle_lock. A concurrent new final
- * close/rollback that installs its own snapshot must keep its post-FreeBridge
- * protection until commit completion. */
-static int run_cancel_owner_race_child(const engine_api *api, int rollback_mode)
-{
-    pid_t pid = fork();
-    int status = 0;
-    if (pid < 0)
-        return -1;
-    if (pid == 0) {
-        weft_engine_config cfg;
-        weft_engine *e = NULL;
-        void *h = NULL, *h_res = NULL, *bridge = NULL;
-        void *owner = (void *)0x1;
-        weft_guest_regs regs;
-        pthread_t th;
-        struct cancel_owner_race_arg arg;
-        int timeout = 2000;
-
-        alarm(20);
-        setenv("WEFT_TEST_WRAPPED_POST_FREE_DELAY_MS", "1200", 1);
-        setenv("WEFT_TEST_CANCEL_CLEANUP_DELAY_MS", "300", 1);
-        memset(&cfg, 0, sizeof(cfg));
-        cfg.struct_size = sizeof(cfg);
-        cfg.abi_version = WEFT_ABI_VERSION;
-        cfg.dynarec = 0;
-        cfg.exit_policy = WEFT_EXIT_LINUX;
-        if (api->init(&cfg, &e) != WEFT_OK || !e)
-            _exit(2);
-        h = api->dlopen(e, "librt.so.1", RTLD_NOW | RTLD_GLOBAL);
-        if (!h) {
-            api->cleanup(e);
-            _exit(77);
-        }
-        bridge = api->dlsym(e, h, "clock_nanosleep");
-        if (!bridge) {
-            api->cleanup(e);
-            _exit(3);
-        }
-        h_res = h;
-        if (rollback_mode) {
-            /* Rollback on a different handle waits for the external
-             * reservation instead of taking the same-reservation non-final
-             * path. */
-            h_res = api->dlopen(e, "libm.so.6", RTLD_NOW | RTLD_GLOBAL);
-            if (!h_res) {
-                api->cleanup(e);
-                _exit(77);
-            }
-        }
-        /* Install preflight reservation + its owned snapshot. */
-        if (api->dlinfo(e, h_res, 0x57454602, &timeout) != WEFT_OK) {
-            api->cleanup(e);
-            _exit(4);
-        }
-        memset(&arg, 0, sizeof(arg));
-        arg.api = api;
-        arg.e = e;
-        arg.h = h;
-        arg.rollback_mode = rollback_mode;
-        arg.rc = -999;
-        if (pthread_create(&th, NULL, cancel_owner_race_worker, &arg) != 0)
-            _exit(5);
-        usleep(20 * 1000);
-        /* Owner CANCEL clears the reservation and old snapshot atomically,
-         * then pauses (test hook) while the worker starts a new final
-         * close/rollback and installs its own snapshot. */
-        int cancel_rc = api->dlinfo(e, h_res, 0x57454603, &timeout);
-        int invalid_rc = api->dlclose(e, (void *)(uintptr_t)0xdead2);
-        memset(&regs, 0, sizeof(regs));
-        regs.rflags = 0x202;
-        int call_rc = api->call(e, bridge, &regs);
-        int find_rc = api->dlinfo(e, bridge, 0x57454605, &owner);
-        pthread_join(th, NULL);
-        unsetenv("WEFT_TEST_WRAPPED_POST_FREE_DELAY_MS");
-        unsetenv("WEFT_TEST_CANCEL_CLEANUP_DELAY_MS");
-        int close_res_rc = WEFT_OK;
-        if (rollback_mode)
-            close_res_rc = api->dlclose(e, h_res);
-        api->cleanup(e);
-        int expect_invalid =
-            rollback_mode ? WEFT_ERR_BUSY : WEFT_ERR_INVALID;
-        if (cancel_rc != WEFT_OK || invalid_rc != expect_invalid ||
-            call_rc != WEFT_ERR_NOT_INIT || regs.rax != 0 ||
-            find_rc != WEFT_ERR_BUSY || arg.rc != WEFT_OK ||
-            close_res_rc != WEFT_OK) {
+        if (marker != 6 || g_ucb_cb_count != 1 || g_ucb_last_arg != 5 ||
+            g_ucb_last_ret != 6 || g_ucb_nested_calls != 1 ||
+            g_ucb_nested_ret != 7) {
             fprintf(stderr,
-                    "runtime_thread r12: cancel owner race mode=%d "
-                    "cancel=%d invalid=%d call=%d rax=%llu find=%d worker=%d "
-                    "busy=%d close_res=%d\n",
-                    rollback_mode, cancel_rc, invalid_rc, call_rc,
-                    (unsigned long long)regs.rax, find_rc, arg.rc,
-                    arg.busy_tries, close_res_rc);
-            _exit(6);
+                    "runtime_thread: fini host callback marker=%d cb=%d "
+                    "nested=%d/%d\n",
+                    marker, g_ucb_cb_count, g_ucb_nested_calls,
+                    g_ucb_nested_ret);
+            _exit(8);
+        }
+        api->cleanup(e);
+
+        /* TLS destructor calls host callback + nested guest call during engine
+         * cleanup. */
+        e = NULL;
+        h = add = reg = NULL;
+        if (api->init(&cfg, &e) != WEFT_OK || !e)
+            _exit(9);
+        g_ucb_bridge = api->make_bridge(e, (const void *)unit_host_cb, "iFi", 1);
+        if (!g_ucb_bridge ||
+            api->set_resolver(e, (void *)unit_symbol_resolver, NULL) != WEFT_OK)
+            _exit(10);
+        h = api->dlopen(e, cb_so, RTLD_NOW);
+        if (!h)
+            _exit(11);
+        add = api->dlsym(e, h, "guest_cb_add");
+        reg = api->dlsym(e, h, "guest_register_tls_host_cb");
+        if (!add || !reg)
+            _exit(12);
+        reset_unit_cb_state(api, e, add);
+        marker = -1;
+        if (call_guest_4(api, e, reg, (uint64_t)(uintptr_t)&marker, 0, 0, 0,
+                         &rax) != WEFT_OK || marker != 0)
+            _exit(13);
+        api->cleanup(e);
+        if (marker != 6 || g_ucb_cb_count != 1 || g_ucb_last_arg != 5 ||
+            g_ucb_last_ret != 6 || g_ucb_nested_calls != 1 ||
+            g_ucb_nested_ret != 7) {
+            fprintf(stderr,
+                    "runtime_thread: TLS host callback marker=%d cb=%d "
+                    "nested=%d/%d\n",
+                    marker, g_ucb_cb_count, g_ucb_nested_calls,
+                    g_ucb_nested_ret);
+            _exit(14);
         }
         _exit(0);
     }
@@ -4292,92 +3233,37 @@ static void test_real_engine_integration(void)
                 "runtime_thread 6.7+6.9 fix: failed guarded cleanup rc=%d\n",
                 rc);
     CHECK(rc == 0);
-    rc = run_slow_worker_busy_operations_child(&api, so_path);
+    rc = run_slow_worker_quiet_cleanup_child(&api, so_path);
     if (rc != 0)
         fprintf(stderr,
-                "runtime_thread 6.7+6.9 fix: slow worker BUSY retry rc=%d\n",
-                rc);
+                "runtime_thread: slow worker quiet cleanup rc=%d\n", rc);
     CHECK(rc == 0);
     rc = run_nonfinal_and_final_dlclose_child(&api, so_path, dep_so_path,
                                               dep_main_so_path);
     if (rc != 0)
         fprintf(stderr,
-                "runtime_thread 6.7+6.9 fix: final/non-final dlclose rc=%d\n",
-                rc);
+                "runtime_thread: final/non-final dlclose rc=%d\n", rc);
     CHECK(rc == 0);
     rc = run_fini_tls_cleanup_child(&api, so_path);
     if (rc != 0)
-        fprintf(stderr, "runtime_thread 6.9 fix: fini TLS cleanup rc=%d\n",
-                rc);
+        fprintf(stderr, "runtime_thread: fini TLS cleanup rc=%d\n", rc);
     CHECK(rc == 0);
     rc = run_reverse_fini_tls_child(&api);
     if (rc != 0)
-        fprintf(stderr,
-                "runtime_thread 6.9 fix: reverse fini TLS cleanup rc=%d\n",
+        fprintf(stderr, "runtime_thread: reverse fini TLS cleanup rc=%d\n",
                 rc);
     CHECK(rc == 0);
     rc = run_gnuunique_tls_child(&api, gnuunique_so_path);
     if (rc != 0)
-        fprintf(stderr, "runtime_thread 6.9 fix: GNU_UNIQUE TLS rc=%d\n", rc);
-    CHECK(rc == 0);
-    rc = run_active_call_busy_child(&api, so_path);
-    if (rc != 0)
-        fprintf(stderr,
-                "runtime_thread 6.7+6.9 fix: active guest call BUSY rc=%d\n",
-                rc);
-    CHECK(rc == 0);
-    rc = run_preflight_reservation_child(&api, so_path);
-    if (rc != 0)
-        fprintf(stderr,
-                "runtime_thread 6.7+6.9 fix: preflight reservation rc=%d\n",
-                rc);
+        fprintf(stderr, "runtime_thread: GNU_UNIQUE TLS rc=%d\n", rc);
     CHECK(rc == 0);
     rc = run_large_unload_chain_child(&api);
     if (rc != 0)
-        fprintf(stderr,
-                "runtime_thread 6.9 fix: large unload chain rc=%d\n", rc);
+        fprintf(stderr, "runtime_thread: large unload chain rc=%d\n", rc);
     CHECK(rc == 0);
-    rc = run_wrapped_unloading_window_child(&api);
-    if (rc == 77) {
-        g_skipped++;
-    } else {
-        if (rc != 0)
-            fprintf(stderr,
-                    "runtime_thread 6.9 fix: wrapped unloading window rc=%d\n",
-                    rc);
-        CHECK(rc == 0);
-    }
-    rc = run_cancel_snapshot_window_child(&api);
-    if (rc == 77) {
-        g_skipped++;
-    } else {
-        if (rc != 0)
-            fprintf(stderr,
-                    "runtime_thread 6.9 fix: cancel snapshot window rc=%d\n",
-                    rc);
-        CHECK(rc == 0);
-    }
-    for (int mode = 0; mode < 2; ++mode) {
-        rc = run_cancel_owner_race_child(&api, mode);
-        if (rc == 77) {
-            g_skipped++;
-        } else {
-            if (rc != 0)
-                fprintf(stderr,
-                        "runtime_thread r12: cancel owner race mode=%d rc=%d\n",
-                        mode, rc);
-            CHECK(rc == 0);
-        }
-    }
-    rc = run_callback_reservation_unit_child(&api, cb_so_path, so_path);
+    rc = run_callback_legal_child(&api, cb_so_path);
     if (rc != 0)
-        fprintf(stderr,
-                "runtime_thread 6.7 fix: callback reservation unit rc=%d\n", rc);
-    CHECK(rc == 0);
-    rc = run_reservation_release_child(&api, so_path);
-    if (rc != 0)
-        fprintf(stderr,
-                "runtime_thread 6.7 fix: reservation release rc=%d\n", rc);
+        fprintf(stderr, "runtime_thread: callback fini/TLS rc=%d\n", rc);
     CHECK(rc == 0);
     rc = run_gthread_stack_boundary_child(&api, gthread_so_path);
     if (rc != 0)

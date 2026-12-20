@@ -40,6 +40,50 @@ static int g_skipped = 0;
 #define WEFT_TEST_SKIP_RETURN_CODE 77
 #endif
 
+/* Allocation interposer for the task 4.2 regression: atfork prepare/parent/
+ * child snapshots must be pre-filled/immutable, so fork phases must not call
+ * malloc/calloc/realloc/free. Disabled under sanitizer runtimes, which own
+ * these allocator symbols. */
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#define WEFT_TEST_TRACK_ALLOC 1
+extern void *__libc_malloc(size_t size);
+extern void *__libc_calloc(size_t count, size_t size);
+extern void *__libc_realloc(void *ptr, size_t size);
+extern void __libc_free(void *ptr);
+static volatile int g_track_alloc;
+static volatile int g_alloc_calls;
+
+void *malloc(size_t size)
+{
+    if (__atomic_load_n(&g_track_alloc, __ATOMIC_RELAXED))
+        __atomic_add_fetch(&g_alloc_calls, 1, __ATOMIC_RELAXED);
+    return __libc_malloc(size);
+}
+
+void *calloc(size_t count, size_t size)
+{
+    if (__atomic_load_n(&g_track_alloc, __ATOMIC_RELAXED))
+        __atomic_add_fetch(&g_alloc_calls, 1, __ATOMIC_RELAXED);
+    return __libc_calloc(count, size);
+}
+
+void *realloc(void *ptr, size_t size)
+{
+    if (__atomic_load_n(&g_track_alloc, __ATOMIC_RELAXED))
+        __atomic_add_fetch(&g_alloc_calls, 1, __ATOMIC_RELAXED);
+    return __libc_realloc(ptr, size);
+}
+
+void free(void *ptr)
+{
+    if (__atomic_load_n(&g_track_alloc, __ATOMIC_RELAXED))
+        __atomic_add_fetch(&g_alloc_calls, 1, __ATOMIC_RELAXED);
+    __libc_free(ptr);
+}
+#else
+#define WEFT_TEST_TRACK_ALLOC 0
+#endif
+
 static int test_force_no_engine(void)
 {
     const char *v = getenv("WEFT_FORCE_NO_ENGINE");
@@ -561,6 +605,104 @@ static void test_concurrency(void)
     weft_fork_state_destroy(&st);
 }
 
+/* Task 4.2/4.3 regression: concurrent fork with atfork register/unregister
+ * must use immutable snapshot swap + refcounts, never mutate a published
+ * snapshot or deadlock/use-after-free while a fork is in flight. */
+static void cb_cf_prepare(void *user) { (void)user; }
+static void cb_cf_parent(void *user) { (void)user; }
+static void cb_cf_child(void *user) { (void)user; }
+
+struct cf_reg_arg {
+    weft_fork_state *state;
+    volatile int stop;
+    volatile int fail;
+};
+
+static void *cf_register_worker(void *opaque)
+{
+    struct cf_reg_arg *a = (struct cf_reg_arg *)opaque;
+
+    while (!__atomic_load_n(&a->stop, __ATOMIC_ACQUIRE)) {
+        uint64_t id = 0;
+        if (weft_fork_atfork_register(a->state, cb_cf_prepare, cb_cf_parent,
+                                      cb_cf_child, NULL, &id) != WEFT_OK) {
+            __atomic_store_n(&a->fail, 1, __ATOMIC_RELEASE);
+            break;
+        }
+        if (weft_fork_atfork_unregister(a->state, id) != WEFT_OK) {
+            __atomic_store_n(&a->fail, 1, __ATOMIC_RELEASE);
+            break;
+        }
+    }
+    return NULL;
+}
+
+static int probe_concurrent_fork_atfork_registration(void *unused)
+{
+    enum { WORKERS = 4, FORKS = 60 };
+    weft_fork_state st;
+    pthread_t workers[WORKERS];
+    struct cf_reg_arg arg;
+    int ok = 1;
+    (void)unused;
+
+    memset(&st, 0, sizeof(st));
+    if (weft_fork_state_init(&st) != WEFT_OK)
+        return 2;
+    memset(&arg, 0, sizeof(arg));
+    arg.state = &st;
+    for (int i = 0; i < WORKERS; i++) {
+        if (pthread_create(&workers[i], NULL, cf_register_worker, &arg) != 0) {
+            __atomic_store_n(&arg.stop, 1, __ATOMIC_RELEASE);
+            for (int j = 0; j < i; j++)
+                pthread_join(workers[j], NULL);
+            weft_fork_state_destroy(&st);
+            return 3;
+        }
+    }
+    for (int i = 0; i < FORKS; i++) {
+        pid_t pid;
+        int status = 0;
+        fflush(NULL);
+        pid = fork();
+        if (pid < 0) {
+            ok = 0;
+            break;
+        }
+        if (pid == 0) {
+            alarm(3);
+            _exit(0);
+        }
+        if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) ||
+            WEXITSTATUS(status) != 0) {
+            ok = 0;
+            break;
+        }
+    }
+    __atomic_store_n(&arg.stop, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < WORKERS; i++)
+        pthread_join(workers[i], NULL);
+    if (__atomic_load_n(&arg.fail, __ATOMIC_ACQUIRE))
+        ok = 0;
+    if (weft_fork_atfork_registered_count(&st) != 0)
+        ok = 0;
+    weft_fork_state_destroy(&st);
+    return ok ? 0 : 1;
+}
+
+static void test_concurrent_fork_atfork_registration(void)
+{
+    int rc = run_probe_with_timeout(probe_concurrent_fork_atfork_registration,
+                                    NULL, 10000);
+    if (rc != 0) {
+        fprintf(stderr,
+                "runtime_fork 4.2 RED: concurrent fork + atfork "
+                "register/unregister failed/hung (rc=%d)\n",
+                rc);
+    }
+    CHECK(rc == 0);
+}
+
 /* Task 2.9 red contract: user atfork callbacks must not run with internal
  * fork locks held, and a child callback must re-enter fork APIs safely. */
 static weft_fork_state g_f29_user_state;
@@ -680,6 +822,103 @@ static void test_user_atfork_callback_reentry_red(void)
                 rc);
     }
     CHECK(rc == 0);
+}
+
+/* Task 4.2 regression: immutable/preallocated atfork snapshots mean prepare,
+ * parent and child phases never call malloc/free (nor realloc/calloc), including
+ * user callback dispatch. The child verifies its phase through a pipe report. */
+static volatile int g_alloc_prepare_calls;
+static volatile int g_alloc_parent_calls;
+static volatile int g_alloc_child_calls;
+static int g_alloc_report_fd = -1;
+
+static void cb_alloc_prepare(void *user)
+{
+    (void)user;
+    __atomic_add_fetch(&g_alloc_prepare_calls, 1, __ATOMIC_RELAXED);
+}
+
+static void cb_alloc_parent(void *user)
+{
+    (void)user;
+    __atomic_add_fetch(&g_alloc_parent_calls, 1, __ATOMIC_RELAXED);
+}
+
+static void cb_alloc_child(void *user)
+{
+    int report = 0;
+    (void)user;
+    __atomic_add_fetch(&g_alloc_child_calls, 1, __ATOMIC_RELAXED);
+#if WEFT_TEST_TRACK_ALLOC
+    report = __atomic_load_n(&g_alloc_calls, __ATOMIC_RELAXED);
+#endif
+    if (g_alloc_report_fd >= 0) {
+        ssize_t r = write(g_alloc_report_fd, &report, sizeof(report));
+        (void)r;
+    }
+}
+
+static void test_preallocated_atfork_no_heap(void)
+{
+    weft_fork_state st;
+    int fds[2];
+    uint64_t id = 0;
+    pid_t pid;
+    int status = 0;
+    int child_report = -1;
+    ssize_t n;
+    int parent_alloc_calls = 0;
+
+    CHECK(pipe(fds) == 0);
+    memset(&st, 0, sizeof(st));
+    CHECK_RC(weft_fork_state_init(&st), WEFT_OK);
+    CHECK_RC(weft_fork_atfork_register(&st, cb_alloc_prepare,
+                                       cb_alloc_parent, cb_alloc_child, NULL,
+                                       &id),
+             WEFT_OK);
+    g_alloc_prepare_calls = 0;
+    g_alloc_parent_calls = 0;
+    g_alloc_child_calls = 0;
+    g_alloc_report_fd = fds[1];
+    fflush(NULL);
+#if WEFT_TEST_TRACK_ALLOC
+    __atomic_store_n(&g_alloc_calls, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_track_alloc, 1, __ATOMIC_RELAXED);
+#endif
+    pid = fork();
+    if (pid == 0) {
+#if WEFT_TEST_TRACK_ALLOC
+        __atomic_store_n(&g_track_alloc, 0, __ATOMIC_RELAXED);
+#endif
+        alarm(10);
+        _exit(g_alloc_child_calls == 1 ? 0 : 2);
+    }
+#if WEFT_TEST_TRACK_ALLOC
+    __atomic_store_n(&g_track_alloc, 0, __ATOMIC_RELAXED);
+    parent_alloc_calls = __atomic_load_n(&g_alloc_calls, __ATOMIC_RELAXED);
+#endif
+    CHECK(pid > 0);
+    g_alloc_report_fd = -1;
+    if (pid > 0) {
+        close(fds[1]);
+        n = read(fds[0], &child_report, sizeof(child_report));
+        CHECK(waitpid(pid, &status, 0) == pid);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        CHECK(n == (ssize_t)sizeof(child_report));
+        CHECK(g_alloc_prepare_calls == 1);
+        CHECK(g_alloc_parent_calls == 1);
+        CHECK(g_alloc_child_calls == 0); /* parent copy only sees prepare/parent */
+        CHECK(child_report == 0);
+#if WEFT_TEST_TRACK_ALLOC
+        CHECK(parent_alloc_calls == 0);
+#else
+        (void)parent_alloc_calls;
+#endif
+    } else {
+        close(fds[0]);
+        close(fds[1]);
+    }
+    weft_fork_state_destroy(&st);
 }
 
 /* ---------------- real engine integration ---------------- */
@@ -1199,46 +1438,6 @@ static void *f210_fork_thread(void *p)
     return NULL;
 }
 
-static long g_f210_fork_tid = 0;
-
-struct f210_sync_fork_arg {
-    int start_fd;
-    int ok;
-    int child_exit;
-};
-
-static void *f210_sync_fork_thread(void *p)
-{
-    struct f210_sync_fork_arg *a = (struct f210_sync_fork_arg *)p;
-    pid_t pid;
-    int status = 0;
-    char c = 'G';
-
-    __atomic_store_n(&g_f210_fork_tid, test_current_tid(),
-                     __ATOMIC_RELEASE);
-    if (write(a->start_fd, &c, 1) != 1) {
-        a->ok = 0;
-        return NULL;
-    }
-    fflush(NULL);
-    pid = fork();
-    if (pid < 0) {
-        a->ok = 0;
-        return NULL;
-    }
-    if (pid == 0) {
-        alarm(3);
-        _exit(0);
-    }
-    if (waitpid(pid, &status, 0) != pid) {
-        a->ok = 0;
-        return NULL;
-    }
-    a->child_exit = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-    a->ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
-    return NULL;
-}
-
 static int probe_f210_load_fork_abba(void *arg)
 {
     struct integ_args *a = (struct integ_args *)arg;
@@ -1298,243 +1497,13 @@ static int probe_f210_load_fork_abba(void *arg)
     return ok ? 0 : 5;
 }
 
-/* Task 2.10 review regression: fork while another thread is in final unload
- * cleanup (guest fini blocked) must wait for cleanup to finish; child must not
- * inherit a LIVE half-torn context or double-clean the torn engine. */
-static volatile int g_f210_unload_rc = -999;
-
-struct f210_unload_arg {
-    weft_ctx *w;
-};
-
-static void *f210_unload_thread(void *p)
-{
-    struct f210_unload_arg *a = (struct f210_unload_arg *)p;
-    g_f210_unload_rc = g_api.unload(a->w);
-    return NULL;
-}
-
-struct f210_release_arg {
-    int fd;
-    long wait_tid;
-};
-
-static void *f210_release_thread(void *p)
-{
-    struct f210_release_arg *a = (struct f210_release_arg *)p;
-    char c = 'X';
-    (void)wait_thread_blocked(a->wait_tid, 4000);
-    (void)write(a->fd, &c, 1);
-    return NULL;
-}
-
-static int probe_f210_unload_cleanup_fork(void *arg)
-{
-    struct integ_args *a = (struct integ_args *)arg;
-    weft_config cfg;
-    weft_ctx *w = NULL;
-    void *h = NULL;
-    void *stub;
-    int (*set_fini_fd)(int, int);
-    int notify_p[2];
-    int block_p[2];
-    pthread_t unload_th, release_th;
-    struct f210_unload_arg ua;
-    struct f210_release_arg ra;
-    pid_t pid;
-    int status = 0;
-    char c;
-    int ok = 1;
-
-    if (open_guest(&cfg, a, &w, &h) != 0)
-        return 2;
-    stub = g_api.dlsym_sig_fn(w, h, "guest_set_fini_fd", "iFii");
-    if (stub == NULL)
-        return 3;
-    memcpy(&set_fini_fd, &stub, sizeof(set_fini_fd));
-    if (pipe(notify_p) != 0 || pipe(block_p) != 0)
-        return 4;
-    /* Guest destructor notifies main via notify_p[1] and blocks on
-     * block_p[0] until the releaser writes block_p[1]. */
-    if (set_fini_fd(block_p[0], notify_p[1]) != 42)
-        return 11;
-    g_f210_unload_rc = -999;
-    ua.w = w;
-    if (pthread_create(&unload_th, NULL, f210_unload_thread, &ua) != 0)
-        return 5;
-    if (read(notify_p[0], &c, 1) != 1 || c != 'F')
-        return 6;
-    /* Guest fini is now blocked inside unload cleanup. The releaser waits
-     * deterministically until the forking thread blocks in prepare's unload
-     * wait, then unblocks cleanup. */
-    ra.fd = block_p[1];
-    ra.wait_tid = test_current_tid();
-    if (pthread_create(&release_th, NULL, f210_release_thread, &ra) != 0)
-        return 7;
-    fflush(NULL);
-    pid = fork();
-    if (pid < 0)
-        return 8;
-    if (pid == 0) {
-        int rc;
-        weft_ctx *nw;
-        alarm(4);
-        rc = g_api.unload(w);
-        if (rc != WEFT_ERR_NOT_FOUND)
-            _exit(60);
-        nw = g_api.load(NULL);
-        if (nw == NULL)
-            _exit(61);
-        if (g_api.unload(nw) != WEFT_OK)
-            _exit(62);
-        _exit(0);
-    }
-    pthread_join(release_th, NULL);
-    pthread_join(unload_th, NULL);
-    if (wait_probe_timeout(pid, 6000, &status) != 0)
-        return 9;
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
-        g_f210_unload_rc != WEFT_OK)
-        ok = 0;
-    close(notify_p[0]);
-    close(notify_p[1]);
-    close(block_p[0]);
-    close(block_p[1]);
-    return ok ? 0 : 10;
-}
-
-/* Task 2.10 review regressions:
- * 1) unload cleanup re-enters weft_load while another thread forks
- *    (must not deadlock on g_load_lock / unload condvar);
- * 2) fork during first-load initialization (early child-only atfork reset
+/* Task 2.10 review regressions retained under the simplified lifecycle:
+ * 1) fork during first-load initialization (early child-only atfork reset
  *    must let the child fail safely without hanging on inherited locks);
- * 3) fork from inside this thread's own unload cleanup (torn child must not
- *    reuse half-torn context or clean the partially torn engine). */
-
-/* Run weft_load re-entry on the unload-cleanup thread via a host signal
- * handler (host callback dispatchers reject calls once the context is
- * closing). The handler runs while the context is closing inside cleanup. */
-static volatile sig_atomic_t g_f210_sig_done = 0;
-static volatile sig_atomic_t g_f210_sig_err_ok = 0;
-static weft_ctx *volatile g_f210_sig_nw = NULL;
-
-static void f210_reenter_signal_handler(int sig)
-{
-    weft_ctx *nw;
-    (void)sig;
-    nw = g_api.load(NULL);
-    g_f210_sig_nw = nw;
-    if (nw == NULL) {
-        const char *err = g_api.dlerror_fn(NULL);
-        g_f210_sig_err_ok = err != NULL && err[0] != '\0';
-    } else {
-        (void)g_api.unload(nw);
-    }
-    g_f210_sig_done = 1;
-}
-
-static int probe_f210_cleanup_reentry_load_fork(void *arg)
-{
-    struct integ_args *a = (struct integ_args *)arg;
-    weft_config cfg;
-    weft_ctx *w = NULL;
-    void *h = NULL;
-    void *stub;
-    int (*set_fini_mode)(int, int, int);
-    int notify_p[2], block_p[2], start_p[2];
-    pthread_t unload_th, fork_th;
-    struct f210_unload_arg ua;
-    struct f210_sync_fork_arg fa;
-    struct sigaction sa, old_sa;
-    struct timespec start, now;
-    int sig_done = 0;
-    char c;
-    int ok = 1;
-
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = f210_reenter_signal_handler;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;
-    if (sigaction(SIGUSR1, &sa, &old_sa) != 0)
-        return 13;
-    g_f210_sig_done = 0;
-    g_f210_sig_err_ok = 0;
-    g_f210_sig_nw = NULL;
-    default_cfg(&cfg);
-    cfg.log_path = a->log_path;
-    w = g_api.load(&cfg);
-    if (w == NULL) {
-        (void)sigaction(SIGUSR1, &old_sa, NULL);
-        return 2;
-    }
-    h = g_api.dlopen_fn(w, a->guest, RTLD_NOW);
-    if (h == NULL) {
-        (void)g_api.unload(w);
-        (void)sigaction(SIGUSR1, &old_sa, NULL);
-        return 2;
-    }
-    stub = g_api.dlsym_sig_fn(w, h, "guest_set_fini_mode", "iFiii");
-    if (stub == NULL) {
-        (void)sigaction(SIGUSR1, &old_sa, NULL);
-        return 3;
-    }
-    memcpy(&set_fini_mode, &stub, sizeof(set_fini_mode));
-    if (pipe(notify_p) != 0 || pipe(block_p) != 0 || pipe(start_p) != 0)
-        return 4;
-    if (set_fini_mode(1, block_p[0], notify_p[1]) != 42)
-        return 5;
-    g_f210_unload_rc = -999;
-    ua.w = w;
-    if (pthread_create(&unload_th, NULL, f210_unload_thread, &ua) != 0)
-        return 6;
-    if (read(notify_p[0], &c, 1) != 1 || c != 'F')
-        return 7;
-    memset(&fa, 0, sizeof(fa));
-    fa.start_fd = start_p[1];
-    if (pthread_create(&fork_th, NULL, f210_sync_fork_thread, &fa) != 0)
-        return 8;
-    if (read(start_p[0], &c, 1) != 1 || c != 'G')
-        return 9;
-    if (wait_thread_blocked(__atomic_load_n(&g_f210_fork_tid,
-                                            __ATOMIC_ACQUIRE),
-                            4000) != 0)
-        ok = 0;
-    /* The fork thread is blocked in prepare waiting for unload completion.
-     * Deliver SIGUSR1 to the unload-cleanup thread so the handler re-enters
-     * weft_load on that thread; the old implementation holds g_load_lock in
-     * prepare and deadlocks here, the fixed one releases it while waiting. */
-    (void)pthread_kill(unload_th, SIGUSR1);
-    clock_gettime(CLOCK_MONOTONIC, &start);
-    for (;;) {
-        if (__atomic_load_n(&g_f210_sig_done, __ATOMIC_ACQUIRE)) {
-            sig_done = 1;
-            break;
-        }
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        if ((long long)(now.tv_sec - start.tv_sec) * 1000LL +
-                (long long)(now.tv_nsec - start.tv_nsec) / 1000000LL >=
-            4000)
-            break;
-        sched_yield();
-    }
-    c = 'X';
-    (void)write(block_p[1], &c, 1);
-    pthread_join(fork_th, NULL);
-    pthread_join(unload_th, NULL);
-    if (!sig_done || g_f210_sig_nw != NULL ||
-        !__atomic_load_n(&g_f210_sig_err_ok, __ATOMIC_ACQUIRE))
-        ok = 0;
-    if (g_f210_unload_rc != WEFT_OK || !fa.ok || fa.child_exit != 0)
-        ok = 0;
-    close(notify_p[0]);
-    close(notify_p[1]);
-    close(block_p[0]);
-    close(block_p[1]);
-    close(start_p[0]);
-    close(start_p[1]);
-    (void)sigaction(SIGUSR1, &old_sa, NULL);
-    return ok ? 0 : 10;
-}
+ * 2) fork from inside this thread's own unload cleanup (torn child must not
+ *    reuse half-torn context or clean the partially torn engine).
+ * Fork-vs-unload-wait tests were removed with the active-pin/BUSY wait model;
+ * callers are responsible for lifecycle ordering and torn children fail safe. */
 
 struct f210_first_load_arg {
     const char *fifo;
@@ -1656,7 +1625,7 @@ static int probe_f210_torn_self_fork(void *arg)
         weft_ctx *nw;
         const char *err;
         alarm(4);
-        if (rc != WEFT_ERR_BUSY)
+        if (rc == WEFT_OK)
             _exit(70);
         nw = g_api.load(NULL);
         if (nw != NULL) {
@@ -1666,7 +1635,7 @@ static int probe_f210_torn_self_fork(void *arg)
         err = g_api.dlerror_fn(NULL);
         if (err == NULL || err[0] == '\0')
             _exit(72);
-        if (g_api.unload(w) != WEFT_ERR_BUSY)
+        if (g_api.unload(w) == WEFT_OK)
             _exit(73);
         _exit(0);
     }
@@ -1780,7 +1749,9 @@ int main(void)
     test_atfork_order_and_unregister();
     test_repeated_fork_and_grandchild();
     test_concurrency();
+    test_concurrent_fork_atfork_registration();
     test_user_atfork_callback_reentry_red();
+    test_preallocated_atfork_no_heap();
 
     if (!load_api()) {
         fprintf(stderr, "FAIL: cannot load libweft.so API from build dir\n");
@@ -2040,31 +2011,6 @@ int main(void)
                             "runtime_fork 2.10 RED: concurrent new load + "
                             "fork deadlocked/failed (rc=%d; "
                             "g_fork_lock<->g_load_lock order)\n",
-                            rc210);
-                }
-                CHECK(rc210 == 0);
-            }
-            {
-                int rc210 = run_probe_with_timeout(
-                    probe_f210_unload_cleanup_fork, &args, 6000);
-                if (rc210 != 0) {
-                    fprintf(stderr,
-                            "runtime_fork 2.10 RED: fork during unload "
-                            "cleanup failed/hung (rc=%d; torn context/engine "
-                            "inherited)\n",
-                            rc210);
-                }
-                CHECK(rc210 == 0);
-            }
-            {
-                int rc210 = run_probe_with_timeout(
-                    probe_f210_cleanup_reentry_load_fork, &args, 8000);
-                if (rc210 != 0) {
-                    fprintf(stderr,
-                            "runtime_fork 2.10 RED: unload cleanup re-entry "
-                            "weft_load + concurrent fork deadlocked/failed "
-                            "(rc=%d; prepare held g_load_lock while waiting "
-                            "for unload)\n",
                             rc210);
                 }
                 CHECK(rc210 == 0);

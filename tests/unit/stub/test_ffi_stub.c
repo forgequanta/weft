@@ -1,4 +1,4 @@
-/* Unit tests for Weft host libffi call stub / closure wrapper (task 3.4). */
+/* Unit tests for Weft portable host libffi call stub / closure wrapper. */
 #define _GNU_SOURCE 1
 #include <dlfcn.h>
 #include <malloc.h>
@@ -2002,6 +2002,98 @@ static void test_closures(void)
 #endif
 }
 
+static void test_closure_lifecycle_and_cache_reuse(void)
+{
+#if !defined(FFI_CLOSURES) || !FFI_CLOSURES
+    SKIP("libffi built without closure support (FFI_CLOSURES=0)");
+    return;
+#else
+    enum { N = 128 };
+    weft_sig_parsed *p = NULL;
+    weft_stub_closure *closures[N];
+    add_ctx contexts[N];
+    void *entries[N];
+    weft_stub_cif_cache_stats base;
+    weft_stub_cif_cache_stats st;
+    char err[256];
+    int i;
+
+    CHECK(parse_ok("iFii", &p) == WEFT_OK);
+    if (p == NULL)
+        return;
+    weft_stub_cif_cache_clear();
+    weft_stub_cif_cache_stats_reset();
+    weft_stub_cif_cache_stats_get(&base);
+    memset(closures, 0, sizeof(closures));
+    memset(entries, 0, sizeof(entries));
+    err[0] = '\0';
+
+    /* Many simultaneous closures for one signature share a cached CIF but
+     * each owns its own closure entry/callback binding. */
+    for (i = 0; i < N; i++) {
+        contexts[i].bias = i;
+        CHECK(weft_stub_closure_create(p, cb_add, &contexts[i],
+                                       &closures[i], err, sizeof(err)) ==
+              WEFT_OK);
+        CHECK(closures[i] != NULL);
+        if (closures[i] == NULL)
+            break;
+        entries[i] = weft_stub_closure_entry(closures[i]);
+        CHECK(entries[i] != NULL);
+        if (entries[i] != NULL) {
+            int (*fn)(int, int) = (int (*)(int, int))entries[i];
+            CHECK(fn(2, 3) == 5 + i);
+        }
+        if (i > 0)
+            CHECK(entries[i] != entries[0]);
+    }
+    weft_stub_cif_cache_stats_get(&st);
+    CHECK(st.entries == 1);
+    CHECK(st.misses == 1);
+    CHECK(st.builds == 1);
+    CHECK(st.published == 1);
+    CHECK(st.hits == N - 1);
+    CHECK(st.live_cifs == base.live_cifs + 1);
+
+    /* Destroying all closures releases their CIF pins; only the cache entry
+     * remains until clear/eviction. */
+    for (i = 0; i < N; i++)
+        weft_stub_closure_destroy(closures[i]);
+    weft_stub_cif_cache_stats_get(&st);
+    CHECK(st.live_cifs == base.live_cifs + 1);
+    weft_stub_cif_cache_clear();
+    weft_stub_cif_cache_stats_get(&st);
+    CHECK(st.entries == 0);
+    CHECK(st.live_cifs == base.live_cifs);
+
+    /* Repeated create/call/destroy cycles reuse the cached CIF and do not
+     * accumulate closures or CIF objects. */
+    for (i = 0; i < 200; i++) {
+        weft_stub_closure *cl = NULL;
+        contexts[0].bias = 10;
+        CHECK(weft_stub_closure_create(p, cb_add, &contexts[0], &cl, err,
+                                       sizeof(err)) == WEFT_OK);
+        if (cl == NULL)
+            break;
+        {
+            int (*fn)(int, int) =
+                (int (*)(int, int))weft_stub_closure_entry(cl);
+            CHECK(fn(4, 5) == 19);
+        }
+        weft_stub_closure_destroy(cl);
+    }
+    weft_stub_cif_cache_stats_get(&st);
+    CHECK(st.live_cifs == base.live_cifs + 1);
+    /* First iteration after the earlier clear rebuilds once; the remaining
+     * 199 iterations reuse the cached CIF. */
+    CHECK(st.hits >= N - 1 + 199);
+    weft_stub_cif_cache_clear();
+    weft_stub_cif_cache_stats_get(&st);
+    CHECK(st.live_cifs == base.live_cifs);
+    weft_sig_free(p);
+#endif
+}
+
 int main(void)
 {
     test_type_mapping();
@@ -2013,6 +2105,7 @@ int main(void)
     test_cif_cache_concurrency_and_clear();
     test_cif_cache_after_fork_and_leak();
     test_closures();
+    test_closure_lifecycle_and_cache_reuse();
 
     printf("ffi_stub tests: %d passed, %d failed, %d skipped\n",
            g_pass, g_fail, g_skip);

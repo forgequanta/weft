@@ -38,8 +38,10 @@ a small test resolver callback:
   exercises `weft_register_hostfunc` / `weft_register_hostdata` /
   `weft_unregister_hostfunc` with the same guest fixtures, verifying public
   resolver/dispatcher wiring, hostdata read/write and hostdata-not-callable,
-  duplicate/conflict/invalid registration, tombstoned old bridge safe failure,
-  and stale-context calls failing safely after `weft_unload`.
+  duplicate/conflict/invalid registration, unregister immediately removing
+  symbol resolution visibility, and stale-context calls failing after
+  `weft_unload`. Old bridge pointers after unregister/unload are UB and are
+  not exercised as a safe-failure contract.
 
 ## Lock-ordering note
 

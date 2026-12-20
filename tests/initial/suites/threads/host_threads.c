@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1112,15 +1113,12 @@ static int case_mt_tls_cleanup_race(void)
         pthread_cond_wait(&st.cv, &st.mu);
     pthread_mutex_unlock(&st.mu);
 
-    /* Release workers to exit while unload/cleanup tears down DSOs. */
+    /* Let every worker exit and run its TLS destructors while the context
+     * is still live, then unload after all host threads are quiescent. */
     pthread_mutex_lock(&st.mu);
     st.phase = 2;
     pthread_cond_broadcast(&st.cv);
     pthread_mutex_unlock(&st.mu);
-    if (unload_guest(w, lib, name) != 0)
-        rc = 1;
-    w = NULL;
-    lib = NULL;
     for (i = 0; i < NT; i++)
         pthread_join(tids[i], NULL);
     if (st.errors != 0) {
@@ -1134,6 +1132,10 @@ static int case_mt_tls_cleanup_race(void)
             rc = 1;
         }
     }
+    if (unload_guest(w, lib, name) != 0)
+        rc = 1;
+    w = NULL;
+    lib = NULL;
 done:
     pthread_cond_destroy(&st.cv);
     pthread_mutex_destroy(&st.mu);
@@ -1161,9 +1163,18 @@ static int case_guest_worker_cleanup(void)
                                        &markers[2], 5000) != 0) {
         TEST_FAIL(name, "failed to spawn guest pthread workers");
         rc = 1;
-    } else if (unload_guest(w, lib, name) != 0) {
-        rc = 1;
     } else {
+        /* Caller guarantees guest threads have finished before teardown:
+         * wait for all detached workers to run their TLS destructors while
+         * the DSOs are still mapped. */
+        int waited;
+        for (waited = 0; waited < 1000; waited++) {
+            if (markers[0] == 0x6b6b && markers[1] == 0x6b6b &&
+                markers[2] == 0x6b6b)
+                break;
+            struct timespec ts = {0, 5 * 1000 * 1000};
+            nanosleep(&ts, NULL);
+        }
         for (i = 0; i < 3; i++) {
             if (markers[i] != 0x6b6b) {
                 TEST_FAIL(name, "guest worker %d TLS dtor marker 0x%x", i,
@@ -1171,6 +1182,8 @@ static int case_guest_worker_cleanup(void)
                 rc = 1;
             }
         }
+        if (unload_guest(w, lib, name) != 0)
+            rc = 1;
     }
     return rc != 0 || weft_test_failures != 0;
 }
@@ -1350,9 +1363,9 @@ static int case_failed_create_guarded_rollback(void)
     return rc != 0 || weft_test_failures != 0;
 }
 
-static int case_slow_worker_busy_dlclose(void)
+static int case_slow_worker_quiesced_unload(void)
 {
-    const char *name = "threads.slow_worker_busy_dlclose";
+    const char *name = "threads.slow_worker_quiesced_unload";
     struct guest_api api;
     weft_ctx *w;
     void *lib;
@@ -1362,7 +1375,7 @@ static int case_slow_worker_busy_dlclose(void)
 
     if (load_guest(NULL, name, &w, &lib, &api) != 0)
         return 1;
-    if (api.guest_spawn_slow_worker(&dtor_count, &started, &finished, 3000) != 0) {
+    if (api.guest_spawn_slow_worker(&dtor_count, &started, &finished, 200) != 0) {
         TEST_FAIL(name, "failed to spawn slow guest worker");
         unload_guest(w, lib, name);
         return 1;
@@ -1372,60 +1385,17 @@ static int case_slow_worker_busy_dlclose(void)
         unload_guest(w, lib, name);
         return 1;
     }
-    ASSERT_EQ(weft_dlclose(w, lib), WEFT_ERR_BUSY, name);
-    ASSERT_EQ(dtor_count, 0, name);
-    ASSERT_EQ(api.thread_add(20, 21), 41, name);
+    /* The caller waits for the guest worker to finish and run its TLS
+     * destructor before closing the DSO or unloading the context. */
     if (wait_test_flag(&finished, 1, 7000) != 0 ||
         wait_test_flag(&dtor_count, 1, 3000) != 0 || dtor_count != 1) {
         TEST_FAIL(name, "worker did not finish/destruct once (finished=%d dtor=%d)",
                   finished, dtor_count);
         rc = 1;
     } else {
-        struct timespec ts = {0, 20 * 1000 * 1000};
-        nanosleep(&ts, NULL);
         ASSERT_EQ(weft_dlclose(w, lib), WEFT_OK, name);
         ASSERT_EQ(dtor_count, 1, name);
         ASSERT_EQ(weft_unload(w), WEFT_OK, name);
-    }
-    return rc != 0 || weft_test_failures != 0;
-}
-
-static int case_slow_worker_busy_unload(void)
-{
-    const char *name = "threads.slow_worker_busy_unload";
-    struct guest_api api;
-    weft_ctx *w;
-    void *lib;
-    volatile int started = 0, finished = 0;
-    int dtor_count = 0;
-    int rc = 0;
-
-    if (load_guest(NULL, name, &w, &lib, &api) != 0)
-        return 1;
-    if (api.guest_spawn_slow_worker(&dtor_count, &started, &finished, 3000) != 0) {
-        TEST_FAIL(name, "failed to spawn slow guest worker");
-        unload_guest(w, lib, name);
-        return 1;
-    }
-    if (wait_test_flag(&started, 1, 3000) != 0) {
-        TEST_FAIL(name, "slow worker did not start");
-        unload_guest(w, lib, name);
-        return 1;
-    }
-    ASSERT_EQ(weft_unload(w), WEFT_ERR_BUSY, name);
-    ASSERT_EQ(dtor_count, 0, name);
-    /* Context must remain valid/usable after BUSY rollback. */
-    ASSERT_EQ(api.thread_add(20, 22), 42, name);
-    if (wait_test_flag(&finished, 1, 7000) != 0 ||
-        wait_test_flag(&dtor_count, 1, 3000) != 0 || dtor_count != 1) {
-        TEST_FAIL(name, "worker did not finish/destruct once (finished=%d dtor=%d)",
-                  finished, dtor_count);
-        rc = 1;
-    } else {
-        struct timespec ts = {0, 20 * 1000 * 1000};
-        nanosleep(&ts, NULL);
-        ASSERT_EQ(weft_unload(w), WEFT_OK, name);
-        ASSERT_EQ(dtor_count, 1, name);
     }
     return rc != 0 || weft_test_failures != 0;
 }
@@ -1502,16 +1472,15 @@ static void *active_stub_worker(void *opaque)
     return NULL;
 }
 
-static int case_active_call_busy_dlclose(void)
+static int case_active_call_then_unload(void)
 {
-    const char *name = "threads.active_call_busy_dlclose";
+    const char *name = "threads.active_call_then_unload";
     struct guest_api api;
     weft_ctx *w;
     void *lib;
     volatile int started = 0;
     struct active_stub_arg a;
     pthread_t tid;
-    int rc = 0;
 
     if (load_guest(NULL, name, &w, &lib, &api) != 0)
         return 1;
@@ -1527,57 +1496,15 @@ static int case_active_call_busy_dlclose(void)
         TEST_FAIL(name, "active guest call did not start");
         pthread_cancel(tid);
         pthread_join(tid, NULL);
+        unload_guest(w, lib, name);
         return 1;
     }
-    ASSERT_EQ(weft_dlclose(w, lib), WEFT_ERR_BUSY, name);
-    ASSERT_EQ(api.thread_add(20, 1), 21, name);
+    /* Join the guest caller before teardown: caller ensures quiescence. */
     pthread_join(tid, NULL);
     ASSERT_EQ(a.ret, 321, name);
-    {
-        struct timespec ts = {0, 20 * 1000 * 1000};
-        nanosleep(&ts, NULL);
-    }
     ASSERT_EQ(weft_dlclose(w, lib), WEFT_OK, name);
     ASSERT_EQ(weft_unload(w), WEFT_OK, name);
-    return rc != 0 || weft_test_failures != 0;
-}
-
-static int case_active_call_busy_unload(void)
-{
-    const char *name = "threads.active_call_busy_unload";
-    struct guest_api api;
-    weft_ctx *w;
-    void *lib;
-    volatile int started = 0;
-    struct active_stub_arg a;
-    pthread_t tid;
-    int rc = 0;
-
-    if (load_guest(NULL, name, &w, &lib, &api) != 0)
-        return 1;
-    memset(&a, 0, sizeof(a));
-    a.api = &api;
-    a.started = &started;
-    if (pthread_create(&tid, NULL, active_stub_worker, &a) != 0) {
-        TEST_FAIL(name, "failed to start active guest call");
-        unload_guest(w, lib, name);
-        return 1;
-    }
-    if (wait_test_flag(&started, 1, 3000) != 0) {
-        TEST_FAIL(name, "active guest call did not start");
-        pthread_cancel(tid);
-        pthread_join(tid, NULL);
-        return 1;
-    }
-    ASSERT_EQ(weft_unload(w), WEFT_ERR_BUSY, name);
-    pthread_join(tid, NULL);
-    ASSERT_EQ(a.ret, 321, name);
-    {
-        struct timespec ts = {0, 20 * 1000 * 1000};
-        nanosleep(&ts, NULL);
-    }
-    ASSERT_EQ(weft_unload(w), WEFT_OK, name);
-    return rc != 0 || weft_test_failures != 0;
+    return weft_test_failures != 0;
 }
 
 static int case_fini_tls_cleanup(void)
@@ -1611,9 +1538,9 @@ static int case_fini_tls_cleanup(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* Frame-aware reservation: host callbacks / nested engine calls from   */
-/* active guest frames and fini/TLS dtors must complete; loader APIs on */
-/* another handle must not deadlock against callback execution.         */
+/* Host callbacks / nested engine calls from active guest frames and    */
+/* fini/TLS dtors must complete; loader APIs on another handle must not */
+/* deadlock against callback execution.                                 */
 /* ------------------------------------------------------------------ */
 
 static pthread_mutex_t g_cb_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -1747,9 +1674,9 @@ static void *probe_cb_worker(void *opaque)
     return NULL;
 }
 
-static int case_active_call_host_cb_busy_dlclose(void)
+static int case_host_cb_nested_loader(void)
 {
-    const char *name = "threads.active_call_host_cb_busy_dlclose";
+    const char *name = "threads.host_cb_nested_loader";
     weft_ctx *w;
     void *other = NULL, *target = NULL;
     void *p_nested = NULL, *p_sleep = NULL;
@@ -1758,7 +1685,6 @@ static int case_active_call_host_cb_busy_dlclose(void)
     struct probe_cb_arg arg;
     int (*nested_add)(int, int) = NULL;
     int (*sleep_fn)(int, volatile int *) = NULL;
-    int rc = 0;
 
     if (!g_guest_cb_path) {
         TEST_FAIL(name, "WEFT_THREADS_GUEST_CB_SO missing");
@@ -1821,9 +1747,8 @@ static int case_active_call_host_cb_busy_dlclose(void)
         weft_unload(w);
         return 1;
     }
-    /* dlclose must wait active guest call; its host callback and nested guest
-     * call must complete during reservation instead of being rejected. */
-    ASSERT_EQ(weft_dlclose(w, target), WEFT_OK, name);
+    /* Legal order: let the guest call and its host callback complete (including
+     * nested guest call and loader API on another handle), then close. */
     pthread_join(tid, NULL);
     ASSERT_EQ(arg.ret, 8, name);
     ASSERT_EQ(g_cb_count, 1, name);
@@ -1836,8 +1761,10 @@ static int case_active_call_host_cb_busy_dlclose(void)
         ASSERT_EQ(weft_dlclose(w, g_cb_opened_handle), WEFT_OK, name);
         g_cb_opened_handle = NULL;
     }
+    ASSERT_EQ(weft_dlclose(w, target), WEFT_OK, name);
+    ASSERT_EQ(weft_dlclose(w, other), WEFT_OK, name);
     ASSERT_EQ(weft_unload(w), WEFT_OK, name);
-    return rc != 0 || weft_test_failures != 0;
+    return weft_test_failures != 0;
 }
 
 static int run_fini_tls_host_cb_phase(const char *name, int use_tls,
@@ -2004,9 +1931,10 @@ struct target_isolation_arg {
     weft_ctx *w;
     const char *target_path;
     const char *other_path;
+    void *target_handle;
     void *other_handle;
     int target_open_rejected;
-    int target_sym_rejected;
+    int target_handle_sym_rejected;
     int other_sym_ok;
     int other_open_ok;
     void *other_open_handle;
@@ -2036,8 +1964,10 @@ static void *target_isolation_worker(void *opaque)
     if (h != NULL) {
         (void)weft_dlclose(a->w, h);
     }
-    p = weft_dlsym_with_signature(a->w, RTLD_DEFAULT, "target_fn", "iFi");
-    a->target_sym_rejected = (p == NULL);
+    /* Explicit resolution on the closing handle is rejected; unrelated
+     * handles and paths remain usable during the guest fini callback. */
+    p = weft_dlsym_with_signature(a->w, a->target_handle, "target_fn", "iFi");
+    a->target_handle_sym_rejected = (p == NULL);
 
     p = weft_dlsym_with_signature(a->w, a->other_handle, "thread_add",
                                   "iFii");
@@ -2093,6 +2023,7 @@ static int run_target_isolation_phase(const char *name, int use_tls)
     a.w = w;
     a.target_path = g_guest_cb_path;
     a.other_path = g_guest_path;
+    a.target_handle = target;
     a.other_handle = other;
     if (pthread_create(&tid, NULL, target_isolation_worker, &a) != 0) {
         TEST_FAIL(name, "pthread_create failed");
@@ -2103,7 +2034,7 @@ static int run_target_isolation_phase(const char *name, int use_tls)
     ASSERT_EQ(weft_dlclose(w, target), WEFT_OK, name);
     pthread_join(tid, NULL);
     ASSERT_TRUE(a.target_open_rejected, name);
-    ASSERT_TRUE(a.target_sym_rejected, name);
+    ASSERT_TRUE(a.target_handle_sym_rejected, name);
     ASSERT_TRUE(a.other_sym_ok, name);
     ASSERT_TRUE(a.other_open_ok, name);
     ASSERT_EQ(g_cb_count, 1, name);
@@ -2111,6 +2042,8 @@ static int run_target_isolation_phase(const char *name, int use_tls)
     ASSERT_EQ(marker, 6, name);
     if (a.other_open_handle != NULL)
         ASSERT_EQ(weft_dlclose(w, a.other_open_handle), WEFT_OK, name);
+    ASSERT_NULL(weft_dlsym_with_signature(w, RTLD_DEFAULT, "target_fn",
+                                          "iFi"), name);
 
     /* After the unload commits the same path can be loaded afresh and used. */
     void *fresh = weft_dlopen(w, g_guest_cb_path, RTLD_NOW);
@@ -2180,8 +2113,9 @@ static int case_global_stub_unload_lifetime(void)
         ASSERT_EQ(target_fn(5), 15, name);
     }
     ASSERT_EQ(weft_dlclose(w, target), WEFT_OK, name);
-    if (target_fn != NULL)
-        ASSERT_TRUE(target_fn(5) != 15, name);
+    /* Old target_fn pointers are invalid after final close (UB to call). */
+    ASSERT_NULL(weft_dlsym_with_signature(w, RTLD_DEFAULT, "target_fn",
+                                          "iFi"), name);
     ASSERT_NULL(weft_dlsym(w, RTLD_DEFAULT, "target_fn"), name);
     stub = weft_dlsym_with_signature(w, other, "thread_add", "iFii");
     ASSERT_NOT_NULL(stub, name);
@@ -2217,38 +2151,32 @@ static void *close_call_worker(void *opaque)
     return NULL;
 }
 
-static int case_committing_nonfinal_busy_retry(void)
+static int case_fini_reentrant_nonfinal_close(void)
 {
-    const char *name = "threads.committing_nonfinal_busy_retry";
+    const char *name = "threads.fini_reentrant_nonfinal_close";
     weft_ctx *w;
     void *target_a = NULL, *b1 = NULL, *b2 = NULL;
     void *p_reg = NULL, *stub_b = NULL;
     int (*reg_fn)(int *) = NULL;
     int (*b_add)(int, int) = NULL;
     int marker = -1;
-    pthread_t tid;
-    struct close_call_arg ca;
-    int rc = 0;
 
     if (!g_guest_cb_path) {
         TEST_FAIL(name, "WEFT_THREADS_GUEST_CB_SO missing");
         return 1;
     }
     reset_cb_state();
-    g_cb_block_mode = 1;
     w = weft_load(NULL);
     if (!w)
         return 1;
     if (weft_register_hostfunc(w, (const void *)host_probe_cb,
                                "probe_host_cb", "iFi") != WEFT_OK) {
-        target_isolation_release();
         weft_unload(w);
         return 1;
     }
     target_a = weft_dlopen(w, g_guest_cb_path, RTLD_NOW);
     if (!target_a) {
         TEST_FAIL(name, "dlopen target A failed");
-        target_isolation_release();
         weft_unload(w);
         return 1;
     }
@@ -2256,7 +2184,6 @@ static int case_committing_nonfinal_busy_retry(void)
                                       "guest_register_fini_host_cb", "iFp");
     if (!p_reg) {
         TEST_FAIL(name, "dlsym register failed");
-        target_isolation_release();
         weft_unload(w);
         return 1;
     }
@@ -2266,7 +2193,6 @@ static int case_committing_nonfinal_busy_retry(void)
     b2 = weft_dlopen(w, g_guest_path, RTLD_NOW);
     if (!b1 || !b2 || b1 != b2) {
         TEST_FAIL(name, "dlopen B refcount setup failed");
-        target_isolation_release();
         weft_unload(w);
         return 1;
     }
@@ -2276,46 +2202,21 @@ static int case_committing_nonfinal_busy_retry(void)
         memcpy(&b_add, &stub_b, sizeof(b_add));
         ASSERT_EQ(b_add(4, 5), 9, name);
     }
+    /* During A's guest fini callback, close one B reference (non-final),
+     * which must succeed without touching B's still-valid stub. */
     g_cb_do_reentrant_close = 1;
     g_cb_loader_ctx = w;
     g_cb_reentrant_close_handle = b1;
     g_cb_reentrant_close_rc = -999;
-    memset(&ca, 0, sizeof(ca));
-    ca.w = w;
-    ca.handle = target_a;
-    if (pthread_create(&tid, NULL, close_call_worker, &ca) != 0) {
-        TEST_FAIL(name, "pthread_create A close failed");
-        target_isolation_release();
-        weft_unload(w);
-        return 1;
-    }
-    if (wait_test_flag(&g_cb_entered, 1, 3000) != 0) {
-        TEST_FAIL(name, "A fini callback did not enter");
-        target_isolation_release();
-        pthread_join(tid, NULL);
-        weft_unload(w);
-        return 1;
-    }
-    /* B is a non-final close (nelfs==0) while A is committing: preflight
-     * must return BUSY before tombstoning B's stub or altering refcounts. */
-    ASSERT_EQ(weft_dlclose(w, b1), WEFT_ERR_BUSY, name);
-    if (b_add != NULL)
-        ASSERT_EQ(b_add(10, 20), 30, name);
-    target_isolation_release();
-    pthread_join(tid, NULL);
-    ASSERT_EQ(ca.rc, WEFT_OK, name);
+    ASSERT_EQ(weft_dlclose(w, target_a), WEFT_OK, name);
     ASSERT_EQ(marker, 6, name);
-    ASSERT_EQ(g_cb_reentrant_close_rc, WEFT_ERR_BUSY, name);
+    ASSERT_EQ(g_cb_reentrant_close_rc, WEFT_OK, name);
+    ASSERT_EQ(g_cb_count, 1, name);
     if (b_add != NULL)
         ASSERT_EQ(b_add(1, 2), 3, name);
-    ASSERT_EQ(weft_dlclose(w, b1), WEFT_OK, name);
-    if (b_add != NULL)
-        ASSERT_EQ(b_add(5, 6), 11, name);
-    ASSERT_EQ(weft_dlclose(w, b1), WEFT_OK, name);
-    if (b_add != NULL)
-        ASSERT_TRUE(b_add(5, 6) != 11, name);
+    ASSERT_EQ(weft_dlclose(w, b2), WEFT_OK, name);
     ASSERT_EQ(weft_unload(w), WEFT_OK, name);
-    return rc != 0 || weft_test_failures != 0;
+    return weft_test_failures != 0;
 }
 
 struct unload_call_arg {
@@ -2330,9 +2231,9 @@ static void *unload_call_worker(void *opaque)
     return NULL;
 }
 
-static int case_unload_commit_no_late_busy(void)
+static int case_unload_fini_callback_reload(void)
 {
-    const char *name = "threads.unload_commit_no_late_busy";
+    const char *name = "threads.unload_fini_callback_reload";
     weft_ctx *w, *w2;
     void *other = NULL, *target = NULL, *p_reg = NULL, *stub = NULL;
     int (*reg_fn)(int *) = NULL;
@@ -2340,7 +2241,6 @@ static int case_unload_commit_no_late_busy(void)
     int marker = -1;
     pthread_t tid;
     struct unload_call_arg ua;
-    int rc = 0;
 
     if (!g_guest_cb_path) {
         TEST_FAIL(name, "WEFT_THREADS_GUEST_CB_SO missing");
@@ -2353,7 +2253,6 @@ static int case_unload_commit_no_late_busy(void)
         return 1;
     if (weft_register_hostfunc(w, (const void *)host_probe_cb,
                                "probe_host_cb", "iFi") != WEFT_OK) {
-        target_isolation_release();
         weft_unload(w);
         return 1;
     }
@@ -2361,14 +2260,12 @@ static int case_unload_commit_no_late_busy(void)
     target = weft_dlopen(w, g_guest_cb_path, RTLD_NOW);
     if (!other || !target) {
         TEST_FAIL(name, "dlopen failed");
-        target_isolation_release();
         weft_unload(w);
         return 1;
     }
     p_reg = weft_dlsym_with_signature(w, target,
                                       "guest_register_fini_host_cb", "iFp");
     if (!p_reg) {
-        target_isolation_release();
         weft_unload(w);
         return 1;
     }
@@ -2380,12 +2277,14 @@ static int case_unload_commit_no_late_busy(void)
         memcpy(&other_add, &stub, sizeof(other_add));
         ASSERT_EQ(other_add(2, 3), 5, name);
     }
+    /* Start final unload on one thread; the main thread only waits on the
+     * host callback condition and does not touch any Weft API until unload
+     * has returned. */
     memset(&ua, 0, sizeof(ua));
     ua.w = w;
     ua.rc = -999;
     if (pthread_create(&tid, NULL, unload_call_worker, &ua) != 0) {
         TEST_FAIL(name, "pthread_create unload failed");
-        target_isolation_release();
         weft_unload(w);
         return 1;
     }
@@ -2395,20 +2294,13 @@ static int case_unload_commit_no_late_busy(void)
         pthread_join(tid, NULL);
         return 1;
     }
-    /* While cleanup is committing, new root APIs/stubs are gated and must not
-     * resurrect work or leave the engine half-unloaded. */
-    ASSERT_NULL(weft_dlopen(w, g_guest_path, RTLD_NOW), name);
-    ASSERT_NULL(weft_dlsym_with_signature(w, other, "thread_add", "iFii"),
-                name);
-    if (other_add != NULL)
-        ASSERT_TRUE(other_add(2, 3) != 5, name);
     target_isolation_release();
     pthread_join(tid, NULL);
     ASSERT_EQ(ua.rc, WEFT_OK, name);
     ASSERT_EQ(marker, 6, name);
     ASSERT_EQ(g_cb_count, 1, name);
 
-    /* Commit completed cleanly: reload must succeed with no leaked engine. */
+    /* Unload completed cleanly: reload must succeed with no leaked engine. */
     w2 = weft_load(NULL);
     ASSERT_NOT_NULL(w2, name);
     if (w2 != NULL) {
@@ -2426,99 +2318,34 @@ static int case_unload_commit_no_late_busy(void)
         }
         ASSERT_EQ(weft_unload(w2), WEFT_OK, name);
     }
-    return rc != 0 || weft_test_failures != 0;
+    return weft_test_failures != 0;
 }
 
-static int case_dlclose_unrelated_dlopen_gated(void)
+static int case_slow_init_constructor_host_cb(void)
 {
-    const char *name = "threads.dlclose_unrelated_dlopen_gated";
+    const char *name = "threads.slow_init_constructor_host_cb";
     weft_ctx *w;
-    void *target = NULL, *p_sleep = NULL, *slow_h = NULL;
+    void *slow_h = NULL;
     void *p_probe = NULL;
-    int (*sleep_fn)(int, volatile int *) = NULL;
     int (*slow_probe)(void) = NULL;
-    volatile int started = 0;
-    pthread_t cb_tid, close_tid;
-    struct probe_cb_arg cb_arg;
-    struct close_call_arg ca;
-    int rc = 0;
 
-    if (!g_guest_cb_path || !g_guest_slow_init_path) {
-        TEST_FAIL(name, "thread fixture paths missing");
+    if (!g_guest_slow_init_path) {
+        TEST_FAIL(name, "WEFT_THREADS_GUEST_SLOW_INIT_SO missing");
         return 1;
     }
-    reset_cb_state();
     reset_slow_state();
-    g_slow_block_mode = 1;
     w = weft_load(NULL);
     if (!w)
         return 1;
-    if (weft_register_hostfunc(w, (const void *)host_probe_cb,
-                               "probe_host_cb", "iFi") != WEFT_OK ||
-        weft_register_hostfunc(w, (const void *)slow_init_host_cb,
+    if (weft_register_hostfunc(w, (const void *)slow_init_host_cb,
                                "slow_init_host_cb", "iFi") != WEFT_OK) {
         TEST_FAIL(name, "register_hostfunc failed");
         weft_unload(w);
         return 1;
     }
-    target = weft_dlopen(w, g_guest_cb_path, RTLD_NOW);
-    if (!target) {
-        TEST_FAIL(name, "dlopen target failed");
-        weft_unload(w);
-        return 1;
-    }
-    p_sleep = weft_dlsym_with_signature(w, target,
-                                        "guest_sleep_then_host_cb", "iFip");
-    if (!p_sleep) {
-        TEST_FAIL(name, "dlsym sleep failed");
-        weft_unload(w);
-        return 1;
-    }
-    memcpy(&sleep_fn, &p_sleep, sizeof(sleep_fn));
-    memset(&cb_arg, 0, sizeof(cb_arg));
-    cb_arg.fn = sleep_fn;
-    cb_arg.started = &started;
-    if (pthread_create(&cb_tid, NULL, probe_cb_worker, &cb_arg) != 0) {
-        TEST_FAIL(name, "pthread_create active call failed");
-        weft_unload(w);
-        return 1;
-    }
-    if (wait_test_flag(&started, 1, 3000) != 0) {
-        TEST_FAIL(name, "active call did not start");
-        pthread_cancel(cb_tid);
-        pthread_join(cb_tid, NULL);
-        weft_unload(w);
-        return 1;
-    }
-    memset(&ca, 0, sizeof(ca));
-    ca.w = w;
-    ca.handle = target;
-    ca.rc = -999;
-    if (pthread_create(&close_tid, NULL, close_call_worker, &ca) != 0) {
-        TEST_FAIL(name, "pthread_create dlclose failed");
-        pthread_join(cb_tid, NULL);
-        weft_unload(w);
-        return 1;
-    }
-    /* Give final dlclose time to install its preflight reservation while it
-     * waits for the 500ms active call. */
-    {
-        struct timespec ts = {0, 80 * 1000 * 1000};
-        nanosleep(&ts, NULL);
-    }
-    slow_h = weft_dlopen(w, g_guest_slow_init_path, RTLD_NOW);
-    ASSERT_NULL(slow_h, name);
-    ASSERT_EQ(g_slow_entered, 0, name);
-    pthread_join(cb_tid, NULL);
-    pthread_join(close_tid, NULL);
-    ASSERT_EQ(ca.rc, WEFT_OK, name);
-    ASSERT_EQ(cb_arg.ret, 8, name);
-    ASSERT_EQ(g_cb_count, 1, name);
-
-    /* After commit the unrelated DSO opens normally (no stale gate). */
-    g_slow_block_mode = 0;
     slow_h = weft_dlopen(w, g_guest_slow_init_path, RTLD_NOW);
     ASSERT_NOT_NULL(slow_h, name);
+    ASSERT_EQ(g_slow_count, 1, name);
     if (slow_h != NULL) {
         p_probe = weft_dlsym_with_signature(w, slow_h, "slow_init_probe",
                                             "iFv");
@@ -2530,22 +2357,36 @@ static int case_dlclose_unrelated_dlopen_gated(void)
         ASSERT_EQ(weft_dlclose(w, slow_h), WEFT_OK, name);
     }
     ASSERT_EQ(weft_unload(w), WEFT_OK, name);
-    return rc != 0 || weft_test_failures != 0;
+    return weft_test_failures != 0;
 }
 
 struct race_arg {
     weft_ctx *w;
-    pthread_barrier_t *barrier;
+    int *ready;
+    int *go;
     void *stub;
+    int failed;
 };
 
 static void *global_race_worker(void *opaque)
 {
     struct race_arg *a = (struct race_arg *)opaque;
-    (void)pthread_barrier_wait(a->barrier);
+    __atomic_add_fetch(a->ready, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(a->go, __ATOMIC_ACQUIRE))
+        sched_yield();
     a->stub = weft_dlsym_with_signature(a->w, RTLD_DEFAULT, "target_fn",
                                         "iFi");
+    a->failed = (a->stub == NULL);
     return NULL;
+}
+
+static int call_target_fn_stub(void *stub, int arg)
+{
+    int (*fn)(int) = NULL;
+    if (stub == NULL)
+        return -999;
+    memcpy(&fn, &stub, sizeof(fn));
+    return fn(arg);
 }
 
 static int case_global_owner_race(void)
@@ -2567,54 +2408,85 @@ static int case_global_owner_race(void)
         weft_unload(w);
         return 1;
     }
-    for (int i = 0; i < 120 && rc == 0; ++i) {
+    /* Legal concurrency: two threads resolve RTLD_DEFAULT target_fn while the
+     * owning target handle stays live; the main thread concurrently closes an
+     * unrelated handle. Both workers are joined before the target's final
+     * close, so final close never overlaps guest lookup/use. */
+    for (int i = 0; i < 60 && rc == 0; ++i) {
         void *h = weft_dlopen(w, g_guest_cb_path, RTLD_NOW | RTLD_GLOBAL);
-        if (!h) {
+        void *other = weft_dlopen(w, g_guest_path, RTLD_NOW);
+        struct race_arg ra[2];
+        pthread_t tids[2];
+        int ready = 0;
+        int go = 0;
+        int created = 0;
+
+        if (!h || !other) {
             TEST_FAIL(name, "iteration %d dlopen failed", i);
+            if (other)
+                (void)weft_dlclose(w, other);
+            if (h)
+                (void)weft_dlclose(w, h);
             rc = 1;
             break;
         }
-        pthread_barrier_t bar;
-        if (pthread_barrier_init(&bar, NULL, 2) != 0) {
-            TEST_FAIL(name, "barrier init failed");
-            (void)weft_dlclose(w, h);
-            rc = 1;
-            break;
-        }
-        struct race_arg ra;
-        memset(&ra, 0, sizeof(ra));
-        ra.w = w;
-        ra.barrier = &bar;
-        pthread_t tid;
-        if (pthread_create(&tid, NULL, global_race_worker, &ra) != 0) {
-            TEST_FAIL(name, "pthread_create race failed");
-            pthread_barrier_destroy(&bar);
-            (void)weft_dlclose(w, h);
-            rc = 1;
-            break;
-        }
-        (void)pthread_barrier_wait(&bar);
-        int drc = weft_dlclose(w, h);
-        pthread_join(tid, NULL);
-        pthread_barrier_destroy(&bar);
-        while (drc == WEFT_ERR_BUSY) {
-            drc = weft_dlclose(w, h);
-        }
-        if (drc != WEFT_OK) {
-            TEST_FAIL(name, "iteration %d dlclose rc=%d", i, drc);
-            rc = 1;
-            break;
-        }
-        if (ra.stub != NULL) {
-            int (*fn)(int) = NULL;
-            memcpy(&fn, &ra.stub, sizeof(fn));
-            int r = fn(1);
-            if (r == 11) {
-                TEST_FAIL(name,
-                          "iteration %d stale global stub executed unmapped "
-                          "target (r=%d)", i, r);
+        memset(ra, 0, sizeof(ra));
+        for (int j = 0; j < 2; j++) {
+            ra[j].w = w;
+            ra[j].ready = &ready;
+            ra[j].go = &go;
+            if (pthread_create(&tids[j], NULL, global_race_worker, &ra[j]) !=
+                0) {
+                TEST_FAIL(name, "iteration %d pthread_create failed", i);
                 rc = 1;
                 break;
+            }
+            created++;
+        }
+        if (created == 2) {
+            while (__atomic_load_n(&ready, __ATOMIC_ACQUIRE) < 2)
+                sched_yield();
+        }
+        __atomic_store_n(&go, 1, __ATOMIC_RELEASE);
+        int other_rc = weft_dlclose(w, other);
+        if (created == 2) {
+            for (int j = 0; j < 2; j++)
+                pthread_join(tids[j], NULL);
+            if (other_rc != WEFT_OK) {
+                TEST_FAIL(name, "iteration %d unrelated dlclose rc=%d", i,
+                          other_rc);
+                rc = 1;
+            } else {
+                for (int j = 0; j < 2; j++) {
+                    if (ra[j].failed ||
+                        call_target_fn_stub(ra[j].stub, 1) != 11) {
+                        TEST_FAIL(name,
+                                  "iteration %d global target_fn stub failed",
+                                  i);
+                        rc = 1;
+                        break;
+                    }
+                }
+            }
+        } else {
+            for (int j = 0; j < created; j++)
+                pthread_join(tids[j], NULL);
+            (void)other_rc;
+        }
+        /* All workers are joined and their target stubs are no longer used;
+         * now final close of the owning target handle is legal. */
+        if (weft_dlclose(w, h) != WEFT_OK) {
+            TEST_FAIL(name, "iteration %d target dlclose failed", i);
+            rc = 1;
+        }
+        if (rc == 0) {
+            void *fresh = weft_dlopen(w, g_guest_cb_path, RTLD_NOW);
+            if (!fresh) {
+                TEST_FAIL(name, "iteration %d target reload failed", i);
+                rc = 1;
+            } else if (weft_dlclose(w, fresh) != WEFT_OK) {
+                TEST_FAIL(name, "iteration %d target reload close failed", i);
+                rc = 1;
             }
         }
     }
@@ -2690,8 +2562,8 @@ static int case_unload_commit_many_threads(void)
             rc = 1;
         }
     }
-    /* Public unload detaches all idle host emus without allocation-failure
-     * BUSY and commits fully while the host threads remain alive. */
+    /* All host threads are quiescent on the host condvar before final
+     * unload; unload completes cleanly while those threads remain alive. */
     ASSERT_EQ(weft_unload(w), WEFT_OK, name);
     pthread_mutex_lock(&mu);
     release = 1;
@@ -2762,14 +2634,8 @@ static int case_hostfunc_global_and_pseudo_stub(void)
         ASSERT_EQ(host_fn(5), 6, name);
     }
     ASSERT_EQ(weft_dlclose(w, g), WEFT_OK, name);
-    if (s_p_guest != NULL) {
-        memcpy(&guest_fn, &s_p_guest, sizeof(guest_fn));
-        ASSERT_TRUE(guest_fn(5) != 15, name);
-    }
-    if (s_p_host != NULL) {
-        memcpy(&host_fn, &s_p_host, sizeof(host_fn));
-        ASSERT_TRUE(host_fn(5) != 6, name);
-    }
+    /* Pseudo-handle stubs are invalid after close (UB to call); the
+     * ownerless RTLD_DEFAULT hostfunc stub remains valid. */
     memcpy(&host_fn, &s_def_host, sizeof(host_fn));
     ASSERT_EQ(host_fn(5), 6, name);
     s_h = weft_dlsym_with_signature(w, h, "target_fn", "iFi");
@@ -2785,16 +2651,12 @@ static int case_hostfunc_global_and_pseudo_stub(void)
         ASSERT_EQ(guest_fn(5), 15, name);
     }
     ASSERT_EQ(weft_dlclose(w, h), WEFT_OK, name);
-    if (s_h != NULL) {
-        memcpy(&guest_fn, &s_h, sizeof(guest_fn));
-        ASSERT_TRUE(guest_fn(5) != 15, name);
-    }
-    if (s_g != NULL) {
-        memcpy(&guest_fn, &s_g, sizeof(guest_fn));
-        ASSERT_TRUE(guest_fn(5) != 15, name);
-    }
+    /* Explicit/global guest stubs are invalid after their owner closes (UB
+     * to call); the ownerless hostfunc stub remains valid. */
     memcpy(&host_fn, &s_def_host, sizeof(host_fn));
     ASSERT_EQ(host_fn(5), 6, name);
+    ASSERT_NULL(weft_dlsym_with_signature(w, RTLD_DEFAULT, "target_fn",
+                                          "iFi"), name);
     ASSERT_EQ(weft_unload(w), WEFT_OK, name);
     return rc != 0 || weft_test_failures != 0;
 }
@@ -2810,18 +2672,16 @@ static int case_dlclose_concurrent_same_path_dlopen(void)
     }
     for (int round = 0; round < 3 && rc == 0; ++round) {
         weft_ctx *w;
-        void *target = NULL, *p_sleep = NULL, *p_reg = NULL;
+        void *target = NULL, *p_reg = NULL;
         void *concurrent = NULL, *fresh = NULL, *p_fn = NULL;
-        int (*sleep_fn)(int, volatile int *) = NULL;
         int (*reg_fn)(int *) = NULL;
         int (*target_fn)(int) = NULL;
-        volatile int started = 0;
-        pthread_t active_tid, close_tid;
-        struct probe_cb_arg cb_arg;
+        pthread_t close_tid;
         struct close_call_arg ca;
         int marker = -1;
 
         reset_cb_state();
+        g_cb_block_mode = 1;
         w = weft_load(NULL);
         if (!w) {
             rc = 1;
@@ -2843,59 +2703,42 @@ static int case_dlclose_concurrent_same_path_dlopen(void)
         p_reg = weft_dlsym_with_signature(w, target,
                                           "guest_register_fini_host_cb",
                                           "iFp");
-        p_sleep = weft_dlsym_with_signature(w, target,
-                                            "guest_sleep_then_host_cb", "iFip");
-        if (!p_reg || !p_sleep) {
+        if (!p_reg) {
             TEST_FAIL(name, "round %d dlsym failed", round);
             weft_unload(w);
             rc = 1;
             break;
         }
         memcpy(&reg_fn, &p_reg, sizeof(reg_fn));
-        memcpy(&sleep_fn, &p_sleep, sizeof(sleep_fn));
         ASSERT_EQ(reg_fn(&marker), 0, name);
-        memset(&cb_arg, 0, sizeof(cb_arg));
-        cb_arg.fn = sleep_fn;
-        cb_arg.started = &started;
-        if (pthread_create(&active_tid, NULL, probe_cb_worker, &cb_arg) != 0) {
-            TEST_FAIL(name, "round %d active thread create failed", round);
-            weft_unload(w);
-            rc = 1;
-            break;
-        }
-        if (wait_test_flag(&started, 1, 3000) != 0) {
-            TEST_FAIL(name, "round %d active call did not start", round);
-            pthread_cancel(active_tid);
-            pthread_join(active_tid, NULL);
-            weft_unload(w);
-            rc = 1;
-            break;
-        }
         memset(&ca, 0, sizeof(ca));
         ca.w = w;
         ca.handle = target;
         ca.rc = -999;
         if (pthread_create(&close_tid, NULL, close_call_worker, &ca) != 0) {
             TEST_FAIL(name, "round %d close thread create failed", round);
-            pthread_join(active_tid, NULL);
             weft_unload(w);
             rc = 1;
             break;
         }
-        {
-            struct timespec ts = {0, 100 * 1000 * 1000};
-            nanosleep(&ts, NULL);
+        if (wait_test_flag(&g_cb_entered, 1, 3000) != 0) {
+            TEST_FAIL(name, "round %d fini callback did not enter", round);
+            target_isolation_release();
+            pthread_join(close_tid, NULL);
+            weft_unload(w);
+            rc = 1;
+            break;
         }
-        /* Concurrent public same-path dlopen must fail closed before touching
-         * engine dllib count/refcount (no rollback failure/leak). */
+        /* Same-path dlopen while the target handle is closing is rejected;
+         * the callback has not been released yet, so no stale mapping can be
+         * returned. */
         concurrent = weft_dlopen(w, g_guest_cb_path, RTLD_NOW);
         ASSERT_NULL(concurrent, name);
-        pthread_join(active_tid, NULL);
+        target_isolation_release();
         pthread_join(close_tid, NULL);
         ASSERT_EQ(ca.rc, WEFT_OK, name);
-        ASSERT_EQ(cb_arg.ret, 8, name);
         ASSERT_EQ(marker, 6, name);
-        ASSERT_EQ(g_cb_count, 2, name);
+        ASSERT_EQ(g_cb_count, 1, name);
         ASSERT_EQ(g_cb_last_arg, 5, name);
         ASSERT_EQ(g_cb_last_ret, 6, name);
 
@@ -2974,22 +2817,18 @@ static const struct test_case g_cases[] = {
     {"stack_attr_boundary", case_stack_attr_boundary},
     {"failed_create_rollback", case_failed_create_rollback},
     {"failed_create_guarded_rollback", case_failed_create_guarded_rollback},
-    {"slow_worker_busy_dlclose", case_slow_worker_busy_dlclose},
-    {"slow_worker_busy_unload", case_slow_worker_busy_unload},
+    {"slow_worker_quiesced_unload", case_slow_worker_quiesced_unload},
     {"dlopen_refcount_nodelete_tls", case_dlopen_refcount_nodelete_tls},
-    {"active_call_busy_dlclose", case_active_call_busy_dlclose},
-    {"active_call_busy_unload", case_active_call_busy_unload},
+    {"active_call_then_unload", case_active_call_then_unload},
     {"fini_tls_cleanup", case_fini_tls_cleanup},
-    {"active_call_host_cb_busy_dlclose",
-     case_active_call_host_cb_busy_dlclose},
+    {"host_cb_nested_loader", case_host_cb_nested_loader},
     {"fini_tls_host_cb", case_fini_tls_host_cb},
     {"callback_loader_lock_sync", case_callback_loader_lock_sync},
     {"target_unloading_isolation", case_target_unloading_isolation},
     {"global_stub_unload_lifetime", case_global_stub_unload_lifetime},
-    {"committing_nonfinal_busy_retry", case_committing_nonfinal_busy_retry},
-    {"unload_commit_no_late_busy", case_unload_commit_no_late_busy},
-    {"dlclose_unrelated_dlopen_gated",
-     case_dlclose_unrelated_dlopen_gated},
+    {"fini_reentrant_nonfinal_close", case_fini_reentrant_nonfinal_close},
+    {"unload_fini_callback_reload", case_unload_fini_callback_reload},
+    {"slow_init_constructor_host_cb", case_slow_init_constructor_host_cb},
     {"global_owner_race", case_global_owner_race},
     {"unload_commit_many_threads", case_unload_commit_many_threads},
     {"hostfunc_global_and_pseudo_stub",

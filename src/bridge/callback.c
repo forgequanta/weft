@@ -483,11 +483,6 @@ static int validate_callback_meta(const weft_reg_entry *meta,
                   "bridge: variadic signature requires callback metadata");
         return WEFT_ERR_UNSUPPORTED;
     }
-    if (!weft_registry_entry_is_valid(meta)) {
-        set_error(errbuf, errlen,
-                  "bridge: hostfunc entry is tombstoned/unregistered");
-        return WEFT_ERR_NOT_FOUND;
-    }
     if (meta->c_entry == NULL || meta->c_parsed == NULL) {
         set_error(errbuf, errlen,
                   "bridge: callback metadata missing c_entry/c_parsed");
@@ -682,11 +677,6 @@ int weft_bridge_call_direct(const void *entry, const weft_sig_parsed *parsed,
                   "bridge: NULL entry/signature/input/output frame");
         return WEFT_ERR_INVALID;
     }
-    if (meta != NULL && !weft_registry_entry_is_valid(meta)) {
-        set_error(errbuf, errlen,
-                  "bridge: hostfunc entry is tombstoned/unregistered");
-        return WEFT_ERR_NOT_FOUND;
-    }
     local_in = *in;
     use_in = &local_in;
 
@@ -738,12 +728,6 @@ int weft_bridge_call_entry(const weft_reg_entry *entry,
         set_error(errbuf, errlen, "bridge: NULL entry/input/output frame");
         return WEFT_ERR_INVALID;
     }
-    if (!weft_registry_entry_is_valid(entry)) {
-        set_error(errbuf, errlen,
-                  "bridge: hostfunc entry '%s' is tombstoned/unregistered",
-                  entry->name != NULL ? entry->name : "(unknown)");
-        return WEFT_ERR_NOT_FOUND;
-    }
     if (entry->kind != WEFT_REG_KIND_FUNC) {
         set_error(errbuf, errlen,
                   "bridge: hostdata entry '%s' is not callable",
@@ -783,8 +767,8 @@ int weft_bridge_dispatch_frame(weft_registry *reg, uint32_t token,
     }
     rc = weft_registry_find_by_token_acquire(reg, token, &entry);
     if (rc != WEFT_OK || entry == NULL) {
-        set_error(errbuf, errlen,
-                  "bridge: unknown hostfunc token %u", (unsigned)token);
+        set_error(errbuf, errlen, "bridge: unknown hostfunc token %u",
+                  (unsigned)token);
         return WEFT_ERR_NOT_FOUND;
     }
     rc = weft_bridge_call_entry(entry, in, out, errbuf, errlen);

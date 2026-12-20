@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Signals / crash diagnostics suite (task 6.3a contract, currently expected RED).
+# Signals / crash diagnostics suite (host coexistence, conditional restore,
+# handler chaining, ucontext and crash diagnostics contracts).
 #
 # Usage:
 #   run.sh [--compile] [--no-fork]

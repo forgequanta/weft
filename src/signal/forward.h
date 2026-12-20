@@ -26,8 +26,8 @@ extern "C" {
 int weft_signal_forward_validate(const weft_ctx *w, int sig,
                                  const siginfo_t *info, const ucontext_t *uc);
 
-/* Resolve/cache the engine weft_engine_handle_signal hook state (weak symbol
- * or $ORIGIN/libweft-engine.so). Called by weft_load() for pre-resolution;
+/* Resolve/cache the engine weft_engine_handle_signal hook state from the
+ * pre-resolved engine bridge. Called by weft_load() for pre-resolution;
  * repeated calls after a failure do not retry dlopen, while a later resolved
  * engine bridge (new load/retry) refreshes the cache. Returns 1 when available.
  * This function is NOT async-signal-safe; weft_handle_signal() only reads the

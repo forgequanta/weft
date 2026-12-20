@@ -51,8 +51,8 @@ Weft 宿主桥接子系统负责把宿主函数与数据符号暴露给 x86_64 g
 - **THEN** 宿主计数与返回值正确，无线程串扰、崩溃或竞态
 
 #### Scenario: 错误路径不崩溃
-- **WHEN** 宿主回调返回错误码/NULL 或 guest 传入已注销回调指针调用
-- **THEN** 上层能检测错误且进程不产生 SIGSEGV；已注销指针调用返回安全失败或明确错误
+- **WHEN** 宿主回调返回错误码/NULL 或 guest 传入 NULL 回调指针
+- **THEN** 上层能检测错误且进程不产生 SIGSEGV
 
 ### Requirement: 按名字的符号解析回退
 
@@ -96,16 +96,16 @@ guest 未定义符号与 GOT/PLT 重定位解析 SHALL 按优先级 `guest 已�
 
 ### Requirement: 注销与生命周期安全
 
-`weft_unregister_hostfunc` SHALL 使后续符号解析与调用不再成功使用被注销入口，同时 MUST NOT 释放仍可能被 guest/JIT 缓存的 bridge 导致 UAF；被注销函数指针的调用 MUST 返回安全失败或可诊断错误。引擎卸载或相关库卸载后，关联回调注册状态与缓存 MUST 被正确清理。
+`weft_unregister_hostfunc` SHALL 立即移除对应注册条目，使后续符号解析失败且不再返回该入口；注销前调用方 MUST 保证没有在途或后续分发会使用该回调。注销后旧函数指针立即失效，再次调用属于调用方 UB，可能崩溃；系统 MUST NOT 承诺旧指针继续可调用、返回安全失败或永久保留 bridge 记录。引擎卸载或上下文清理后关联注册状态与缓存 MUST 被释放且不泄漏；box64 无法删除的 alternate 映射残留属于实现层限制，不构成旧指针可调用保证。
 
 #### Scenario: 注销后按名字解析失败
 - **WHEN** 注销已注册 hostfunc 后新加载引用该名字的 guest 库
 - **THEN** 符号解析失败并报告缺失，不回退到已注销入口
 
 #### Scenario: 注销后旧指针调用安全失败
-- **WHEN** guest 保留已注销宿主函数指针并在注销后调用
-- **THEN** 不跳转到失效/释放代码，返回明确失败或可诊断错误而非 SIGSEGV
+- **WHEN** 宿主注销 hostfunc 后仍通过旧指针调用并越过调用方顺序要求
+- **THEN** 行为属于未定义，可能崩溃；契约不要求安全失败、可诊断错误或零值，测试不将该调用结果作为行为保证
 
 #### Scenario: 卸载清理
 - **WHEN** 宿主调用 `weft_unload` 释放最后上下文引用
-- **THEN** 注册表、bridge 映射与关联缓存被清理，后续重新 `weft_load` 行为正常
+- **THEN** 注册表、bridge 记录与关联缓存被释放，后续重新 `weft_load` 行为正常

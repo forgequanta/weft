@@ -2,14 +2,16 @@
 #define WEFT_RUNTIME_FORK_H
 
 /*
- * Weft runtime fork/zygote state helpers (task 6.5b, internal).
+ * Weft runtime fork/zygote state helpers (task 6.5b, simplified in 4.2).
  *
  * Pure/manageable fork state for Weft contexts plus a small pthread_atfork
  * proxy implementing POSIX registration ordering (prepare callbacks run in
  * reverse registration order; parent/child callbacks run in registration
- * order). On a host fork child, registered states are marked non-creator,
- * worker counters and lock-reset flags are reset, and engine generation is
- * advanced before user child callbacks execute.
+ * order). Callback registries are stored as immutable, reference-counted
+ * snapshots updated only by register/unregister; prepare/parent/child do not
+ * allocate or free heap memory. On a host fork child, registered states are
+ * marked non-creator, worker counters and lock-reset flags are reset, and
+ * engine generation is advanced before user child callbacks execute.
  *
  * No public weft_* symbols are defined by this module. Task 6.6 can create a
  * per-context state with weft_fork_state_init(), register cleanup/lock reset

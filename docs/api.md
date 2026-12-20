@@ -1,14 +1,42 @@
 # Weft API 契约
 
-本文档是 Weft 公开 C API 的契约说明，依据 `include/weft.h` / `include/weft_types.h` / `include/weft_engine.h`（`openspec/changes/weft-generic-nbl/design.md` D8 及 `openspec/changes/weft-runtime-hardening/design.md` D8–D11）编写。接口字段与函数原型以头文件为准；实现按 `tasks.md` 逐阶段推进，文中会标注当前实现状态与安全边界。文档明确：guest 与宿主共享进程地址空间，Weft **不是安全沙箱**，不能抵御恶意 guest；边界检查存在 TOCTOU/平台限制（见第 6 节）。
+本文档描述 Weft 公开 C API 的契约（公开层）及必要的实现边界说明，字段与函数原型以
+`include/weft.h`、`include/weft_types.h` 为准；内部引擎接口（`include/weft_engine.h`、
+`include/weft_engine_protocol.h`）与实现细节在文末“内部接口与实现边界”一节仅作概要说明，
+不属于面向应用的稳定 API。
 
-所有公开符号使用 C ABI（`extern "C"` 保护），公开 API 使用 `weft_` 前缀并显式接收 `weft_ctx *w`，内部引擎 API 使用 `weft_engine_` 前缀。除特别说明外：
+所有公开符号使用 C ABI（`extern "C"` 保护），公开 API 使用 `weft_` 前缀并显式接收
+`weft_ctx *w`。除特别说明外：
 
 - 返回指针的 API 失败返回 `NULL`；
 - 返回 `int` 的 API 成功返回 `WEFT_OK`（0），失败返回 `weft_status` 负值错误码；
-- 失败时可通过 `weft_dlerror(w)` 获取线程局部的可读错误文本；
-- 所有 `w`、`entry` 等参数在头文件契约下都需要合法非空（除特别声明允许 `NULL` 的配置指针、`RTLD_DEFAULT` 伪句柄与 `weft_dlerror(NULL)`），非法参数返回错误而不是崩溃。
-- 句柄规则：`weft_dlsym`/`weft_dlsym_with_signature` 接受 POSIX 伪句柄 `RTLD_DEFAULT`（glibc 中数值为 `NULL`）在全局作用域查找；`weft_dlopen(w, NULL 或 "", flags)` 返回代表全局/主程序作用域的全局伪句柄，按该上下文引用计数管理（每次成功 open 需对应一次 `dlclose`；引用归零后再次 `dlclose` 返回 `WEFT_ERR_NOT_FOUND`，`dlclose` 后对旧伪句柄 `dlsym` 失败，`dlinfo` 对全局伪句柄返回 `WEFT_ERR_UNSUPPORTED`）；`RTLD_NEXT` 在公开 `weft_dlsym`/`weft_dlsym_with_signature` 中始终无 caller link map、返回 `WEFT_ERR_UNSUPPORTED`。
+- 失败时可通过 `weft_dlerror(w)` 获取线程局部的可读错误文本（读取后消费，符合 POSIX
+  `dlerror` 习惯）；
+- 参数需要合法非空（除特别声明允许 `NULL` 的配置指针、`RTLD_DEFAULT` 伪句柄与
+  `weft_dlerror(NULL)` 等）；非法参数返回错误而不是崩溃。
+
+## 0. 总原则：Bridge 透明与 Linux 生命周期
+
+1. **bridge 透明**：注册并调用宿主函数时，guest 经 bridge 观察到的参数传递、返回值、
+   错误传播、重入与 ABI 结果，与按同一签名直接调用宿主函数一致。bridge 只做 ABI
+   适配，不引入不同于普通 Linux 函数指针的额外生命周期或兜底语义；除明确的签名不支持、
+   参数非法或注册冲突错误外，不得因经过 bridge 改变调用结果。
+2. **函数指针/handle/上下文只在目标有效期内有效**：
+   - `weft_unregister_hostfunc` 立即移除注册与符号解析可见性（后续按名字解析失败）；
+     调用方必须在注销前保证没有在途或后续分发仍使用该入口；
+   - 最后一次成功 `weft_dlclose` 释放目标库/引用，最后一次成功 `weft_unload` 释放上下文；
+   - 注销/卸载成功后，旧 guest 回调指针、旧 bridge、旧调用桩、旧 handle 与旧 `weft_ctx *`
+     立即失效；再次使用属于调用方未定义行为（UB），可能崩溃。系统不承诺检测、等待、
+     安全失败、可诊断错误或约定零值，也不为其保留永久记录。
+3. **调用方负责生命周期顺序**：最后一次 `weft_unload`、最终 `dlclose` 或注销操作必须
+   在调用方已保证无并发 guest 调用、回调或信号处理使用目标时执行；与调用/回调/信号/
+   其它线程重叠属于调用方 UB，不返回 `WEFT_ERR_BUSY` 协商，也不等待在途调用。
+4. **合法并发下的内部线程安全**：多线程调用 guest、并发注册/查询/注销不同 hostfunc
+   条目、加载不同库、引用计数、foreach/prune 安全快照与锁外回调仍由内部锁/引用计数
+   保护，不产生内部数据竞争、UAF 或死锁。单个条目的注销与分发重叠、同一条目的并发生命
+   周期冲突仍由调用方顺序保证。
+5. **不是安全沙箱**：guest 与宿主共享同一 Linux 进程地址空间；Weft 的内存边界用于防止
+   guest 经 libc/syscall 路径误伤宿主映射，不是恶意代码隔离边界（见第 6 节）。
 
 ## 1. 错误码 `weft_status`
 
@@ -33,16 +61,18 @@ typedef enum {
 | `WEFT_ERR_INVALID` (-1) | 非法参数/非法配置（NULL 上下文、空名称、无效句柄、非法枚举值等） |
 | `WEFT_ERR_NOMEM` (-2) | 内存/资源不足 |
 | `WEFT_ERR_NOT_FOUND` (-3) | 未找到库、符号、注册项或句柄 |
-| `WEFT_ERR_UNSUPPORTED` (-4) | 当前不支持的特性（如 `_Complex`、不支持的 `dlinfo` 请求、不支持的布局组合） |
-| `WEFT_ERR_BUSY` (-5) | 资源正被占用/仍有未清零引用或并发约束冲突 |
-| `WEFT_ERR_NOT_INIT` (-6) | 引擎/上下文未初始化或已卸载 |
+| `WEFT_ERR_UNSUPPORTED` (-4) | 当前不支持的特性（`_Complex`、不支持的 `dlinfo` 请求、不支持的布局/签名组合等） |
+| `WEFT_ERR_BUSY` (-5) | 合法并发/重入冲突的防御性拒绝（例如同一上下文的 `weft_unload` 清理重入、同一 handle 正在关闭或解析、同路径 pending open 冲突、嵌套调用深度超限）。**不是卸载等待/在途调用协商协议**，不会因其它线程在调用 guest 而等待或返回 BUSY |
+| `WEFT_ERR_NOT_INIT` (-6) | 引擎/上下文未初始化、已卸载，或卸载/关闭期间新公开入口被拒绝 |
 | `WEFT_ERR_IO` (-7) | I/O 或文件打开失败（如日志路径、库文件读取） |
 | `WEFT_ERR_SIGNATURE` (-8) | 签名语法或语义非法 |
-| `WEFT_ERR_CONFLICT` (-9) | 注册冲突（同指针/同名不同签名等） |
+| `WEFT_ERR_CONFLICT` (-9) | 注册冲突（同指针/同名不同签名、kind 冲突等） |
 
-错误文本为线程局部，`weft_dlerror(w)` 返回最近一次错误说明。`w == NULL` 时返回当前线程针对无上下文/全局操作（特别是 `weft_load` 失败）的最近错误文本；存在错误时返回非空可读字符串，无错误时返回 `NULL`。错误读取遵循 POSIX `dlerror` 习惯：读取后清除该线程对应上下文的错误状态；成功调用通常清除/不保留旧错误。
-
-错误存储采用**每线程固定 32 槽 TLS 表**，按 `uintptr_t` 上下文键（`NULL` 为全局键）索引，不创建永久全局 dl_api 节点/链表；伪造或已卸载句柄只写入当前线程临时槽，槽满时按 LRU 淘汰。失败的 `weft_load` 写入全局键，成功的 `weft_load` 会清除当前线程的全局键与 ctx 键旧错误。其它线程针对同一持久 handle 地址的旧槽无法在无锁前提下同步清除，是该模型的已知边界：该线程下一次 `set/get/peek` 会覆盖或消费它。
+错误文本为线程局部有界存储：每个线程只有全局槽（`w == NULL`）与当前上下文槽两个固定
+槽位，按 `NULL`/非 `NULL` 选择，不按任意指针建表、不创建永久全局节点、不随伪造/已卸载
+指针调用增长。错误槽是线程局部状态，其它线程各自独立；`weft_load` 成功时清除当前线程
+的旧槽，避免把上一代错误带入新实例。对已卸载/伪造上下文指针的再次使用属于调用方 UB，
+不承诺安全返回；但错误读取本身不会解引用上下文指针。
 
 ## 2. 配置与枚举
 
@@ -66,17 +96,21 @@ typedef struct weft_config {
 
 | 字段 | 默认值（`weft_load(NULL)`） | 说明 |
 | --- | --- | --- |
-| `library_paths` | `NULL`/空/纯空白/全空项 → 文档默认搜索集 | 显式冒号分隔库搜索目录；显式配置时仅与 ELF RPATH/RUNPATH/`$ORIGIN` 配合，不追加主机默认目录、不读取宿主 loader 环境；详见 2.4 |
+| `library_paths` | `NULL`/空/纯空白 → 文档默认搜索集 | 显式冒号分隔库搜索目录；显式配置时仅与 ELF RPATH/RUNPATH/`$ORIGIN` 配合，不追加主机默认目录、不读取宿主 loader 环境；详见 2.4 |
 | `dynarec` | `-1`（默认，引擎选择） | `0`=仅解释器，`1`=dynarec，`-1`=默认；其它值非法 |
 | `trace` | `0` | `0`/`1` 跟踪开关；其它值非法 |
 | `log_path` | `NULL` → stderr/不写文件 | 日志输出路径 |
-| `exit_policy` | `WEFT_EXIT_LINUX` | 退出策略，见 2.2 |
+| `exit_policy` | `WEFT_EXIT_LINUX` | 退出策略，见 2.2 与 `docs/exit.md` |
 | `host_dispatch_signal` | `0` | `0`=引擎管理同步异常并按 guest 修改保存/恢复信号 disposition；`1`=不安装 engine handler，由宿主显式转发给 `weft_handle_signal`；其它值非法 |
-| `guest_stack_size` | `0` → 默认 32MB | 每个线程 guest 栈可用大小；显式值范围 64 KiB..1 GiB（按宿主页对齐并保留 guard 页），越界/非法返回 `NULL` + 错误。guest `pthread_attr_setstacksize`/`setstack` 与 GThread/SDL 线程创建同样受 `WEFT_PTHREAD_STACK_MAX=1 GiB` 校验，超限返回 `EINVAL` 且不创建线程 |
-| `struct_size` | `sizeof(weft_config)` | **ABI 握手字段**；显式配置必须等于当前结构尺寸，否则 `weft_load` 返回 `NULL` |
-| `abi_version` | `WEFT_ABI_VERSION`（当前为 `1`） | **ABI 版本字段**；显式配置必须等于 `WEFT_ABI_VERSION`，否则 `weft_load` 返回 `NULL` |
+| `guest_stack_size` | `0` → 默认 32MB | 每线程 guest 栈可用大小；显式值范围 64 KiB..1 GiB（按宿主页对齐并保留 guard 页），越界/非法返回 `NULL` + 错误；guest 线程属性尺寸受同一 1 GiB 上限校验 |
+| `struct_size` | `sizeof(weft_config)` | ABI 握手字段；显式配置必须等于当前结构尺寸，否则 `weft_load` 返回 `NULL` |
+| `abi_version` | `WEFT_ABI_VERSION`（当前为 `1`） | ABI 版本字段；显式配置必须等于 `WEFT_ABI_VERSION`，否则 `weft_load` 返回 `NULL` |
 
-`weft_load(NULL)` 等价于使用上表默认值，并自动填充 `struct_size`/`abi_version`。显式传入 `cfg != NULL` 时必须先设置 `cfg->struct_size = sizeof(*cfg)` 与 `cfg->abi_version = WEFT_ABI_VERSION`；引擎层 `weft_engine_config` 具有同样尾部 ABI 字段，`weft_engine_init(NULL)` 同样填充默认值并用显式字段校验。配置字符串在 `weft_load` 返回后由上下文持有独立副本，调用方可在返回后释放/修改原字符串。配置校验失败（ABI 不匹配、非法枚举、过大 `guest_stack_size` 等）时 `weft_load` 返回 `NULL`，并记录可读错误，不崩溃。
+`weft_load(NULL)` 等价于上表默认值，并自动填充 `struct_size`/`abi_version`。显式传入
+`cfg != NULL` 时必须先设置 `cfg->struct_size = sizeof(*cfg)` 与
+`cfg->abi_version = WEFT_ABI_VERSION`。配置字符串在 `weft_load` 返回后由上下文持有独立
+副本，调用方可在返回后释放/修改原字符串。配置校验失败时 `weft_load` 返回 `NULL` 并
+记录可读错误，不崩溃。
 
 ### 2.2 退出策略 `weft_exit_policy`
 
@@ -88,10 +122,17 @@ typedef enum {
 } weft_exit_policy;
 ```
 
-- `WEFT_EXIT_LINUX`（默认）：guest `_exit`/`_Exit` 直接终止整个进程且不执行 guest atexit/fini/TLS cleanup；guest `exit(code)` 在调用线程执行 guest per-ELF/context-wide atexit/`__cxa_atexit` cleanup 后调用宿主 `exit(code)`；不调用 `endBox64()` 全局销毁。多线程并发 `exit`/`__cxa_finalize(NULL)` 通过 `cleanup_mutex` 与进程级 gate 串行/等待在途 cleanup，不会提前截断或重复执行；同一线程在 atexit 回调内重入 `exit` 直接终止、不重跑 cleanup。
-- `WEFT_EXIT_PARK`：调试用。guest `exit` 使调用线程进入 `usleep(1000000)` 循环挂起，不清理、不终止进程、不做全局销毁；调用方需自行终止进程/线程。
-- `WEFT_EXIT_RETURN_ERROR`：调试/测试用。记录可读诊断（`weft_internal_note_exit_error`）并返回调用方，不清理、不终止进程；guest 会继续执行后续路径，不应用于生产。
-- **`_exit`/`_Exit` 在三种策略下均直接终止进程，不执行 guest atexit/`__cxa_atexit`/fini/TLS cleanup，不受 PARK/RETURN_ERROR 影响**。后两者仅在配置显式选择时生效；完整退出契约、红→绿证据与限制见 `docs/exit.md`。
+- `WEFT_EXIT_LINUX`（默认）：guest `_exit`/`_Exit` 直接终止整个进程且不执行 guest
+  atexit/fini/TLS cleanup；guest `exit(code)` 在调用线程执行 guest per-ELF/context-wide
+  cleanup 后调用宿主 `exit(code)`，不调用 box64 全局销毁。并发 `exit`/`__cxa_finalize(NULL)`
+  通过清理锁与进程级 gate 串行/等待在途清理，不提前截断或重复执行；同线程回调内重入
+  `exit` 直接终止、不重跑清理。
+- `WEFT_EXIT_PARK`：调试用。guest `exit` 使调用线程进入 `usleep(1000000)` 循环挂起，
+  不清理、不终止进程；调用方需自行终止进程/线程。
+- `WEFT_EXIT_RETURN_ERROR`：调试/测试用。记录可读诊断并返回调用方，不清理、不终止进程；
+  guest 会继续执行后续路径，不应用于生产。
+- `_exit`/`_Exit` 在三种策略下均直接终止进程，不执行 guest atexit/`__cxa_atexit`/fini/TLS
+  cleanup，不受 PARK/RETURN_ERROR 影响。完整退出契约、红→绿证据与限制见 `docs/exit.md`。
 
 ### 2.3 变参策略 `weft_vaargs_policy`
 
@@ -103,39 +144,99 @@ typedef enum {
 ```
 
 - `WEFT_VAARGS_NONE` (0)：无特殊变参终止策略（需配合运行时签名回调或显式签名）。
-- `WEFT_VAARGS_NULL_TERMINATED` (1)：变参部分以 NULL 指针结尾；**仅支持 `vaargs_type='p'` 与 V 尾签名**，由 `include_terminator`（0/1）控制是否把终止符计入/传给宿主回调（语义与 NBL `with_vaargs_policy` 对齐）。该限制在**注册阶段**即校验：`vaargs_type` 为其它类型（即使语法上是合法 NBL 类型字符）直接返回 `WEFT_ERR_UNSUPPORTED`，不创建 registry 条目/bridge；`WEFT_VAARGS_NONE` 要求 `vaargs_type==0` 且 `include_terminator==0`。`include_terminator=0` 时宿主函数不应在 va_list 中继续读取 NULL 终止符（NBL 兼容注意项）。
+- `WEFT_VAARGS_NULL_TERMINATED` (1)：变参部分以 NULL 指针结尾；仅支持 `vaargs_type='p'`
+  与 `V` 尾签名，由 `include_terminator`（0/1）控制是否把终止符计入/传给宿主回调。该限制
+  在注册阶段校验：`vaargs_type` 为其它类型直接返回 `WEFT_ERR_UNSUPPORTED`，不创建注册
+  条目/bridge；`WEFT_VAARGS_NONE` 要求 `vaargs_type==0` 且 `include_terminator==0`。
 
 ### 2.4 Loader 搜索路径、分类策略与 ELF/IFUNC 限制
 
 **搜索路径**
 
-- 显式 `library_paths`（非 `NULL` 且不是空串/纯空白，且至少含一个非空项）：按 `:` 拆分，trim 每项首尾空白并忽略空项；显式目录是唯一非 ELF 搜索源，只与 guest ELF 自身的 `DT_RPATH`/`DT_RUNPATH`/`$ORIGIN`/`${ORIGIN}` 配合，**不追加**主机默认目录，也不会因显式项全部无效/超长而回退默认集合。
+- 显式 `library_paths`（非 `NULL` 且至少含一个非空项）：按 `:` 拆分，trim 每项首尾空白
+  并忽略空项；显式目录是唯一非 ELF 搜索源，只与 guest ELF 自身的
+  `DT_RPATH`/`DT_RUNPATH`/`$ORIGIN`/`${ORIGIN}` 配合，不追加主机默认目录，也不会因显式项
+  全部无效/超长而回退默认集合。
 - `library_paths` 为 `NULL`/空串/纯空白/全空项时使用默认搜索集：
   - 相对路径：`.:lib:lib64:x86_64:bin64:libs64`；
-  - 主机默认目录（仅存在时加入）：`/lib/x86_64-linux-gnu`、`/usr/lib/x86_64-linux-gnu`、`/usr/x86_64-linux-gnu/lib`、`/usr/lib/box64-x86_64-linux-gnu`、`/opt/box64/lib64`、`/usr/gnemul/lat-x86_64/lib/x86_64-linux-gnu`、`/usr/gnemul/lat-x86_64/usr/lib/x86_64-linux-gnu`。
-- 超长显式路径条目（长度 `>= 4095`，超过 box64 `AddPath` 的 4096 字节安全缓冲）会被跳过并写诊断日志；其它有效显式项仍生效。
-- 宿主 `LD_LIBRARY_PATH`/`LD_PRELOAD`/`BOX64_*`/`SDL_VIDEO_GL_DRIVER` 不参与 Weft 的搜索或 wrapped/emulated 分类决策；引擎初始化只清除内部 `BOX64ENV(libgl)` 派生值（来自 `applyCustomRules`/`SDL_VIDEO_GL_DRIVER` 读取），使其不参与搜索/分类，**不修改宿主环境变量**；guest 可见 `environ`/`envp` 仍保留宿主环境（含 guest `getenv` 可见），但不作为库搜索或分类来源。
-- 已知宿主边界：wrapped 宿主库最终仍由宿主 glibc `dlopen` 装载，可能受进程启动时宿主 loader 环境/系统搜索配置影响；Weft 只能保证 guest 依赖路径解析和 wrapped/emulated 类别选择不被上述环境变量改变。
-- 支持 `DT_NEEDED` 递归依赖、`DT_RPATH`/`DT_RUNPATH` 与 `$ORIGIN`、TLS 四模型、weak 符号、符号版本、copy relocation、构造/析构与 `STB_GNU_UNIQUE` 保护。
+  - 主机默认目录（仅存在时加入）：`/lib/x86_64-linux-gnu`、
+    `/usr/lib/x86_64-linux-gnu`、`/usr/x86_64-linux-gnu/lib`、
+    `/usr/lib/box64-x86_64-linux-gnu`、`/opt/box64/lib64`、
+    `/usr/gnemul/lat-x86_64/lib/x86_64-linux-gnu`、
+    `/usr/gnemul/lat-x86_64/usr/lib/x86_64-linux-gnu`。
+- 超长显式路径条目（长度 `>= 4095`，超过内部路径缓冲安全上限）会被跳过并写诊断日志；
+  其它有效显式项仍生效。
+- 宿主 `LD_LIBRARY_PATH`/`LD_PRELOAD`/`BOX64_*`/`SDL_VIDEO_GL_DRIVER` 不参与 Weft 的
+  搜索或 wrapped/emulated 分类决策；引擎初始化只清除内部派生值，不修改宿主环境变量；
+  guest 可见 `environ`/`envp` 仍保留宿主环境，但不作为库搜索或分类来源。
+- 已知宿主边界：wrapped 宿主库最终仍由宿主 glibc `dlopen` 装载，可能受进程启动时宿主
+  loader 环境/系统搜索配置影响；Weft 保证 guest 依赖路径解析和类别选择不被上述环境变量
+  改变。
+- 支持 `DT_NEEDED` 递归依赖、`DT_RPATH`/`DT_RUNPATH` 与 `$ORIGIN`、TLS 四模型、weak
+  符号、符号版本、copy relocation、构造/析构与 `STB_GNU_UNIQUE` 保护。
 
-**wrapped/emulated 唯一分类策略**
+**wrapped/emulated 单一策略路径**
 
-- 唯一生产路径：Weft core 通过内部可选字段 `weft_engine_config.library_policy`/`library_policy_user` 安装策略回调（每次建 policy 快照调用 `weft_loader_decide()`）；box64 `NewLibrary` 仅按该 hook 返回的单一路径加载 wrapped 或 emulated，失败不静默尝试另一类别。未新增公开导出，`libweft.so`/`libweft-engine.so` 仍为 16/13 导出。
-- 不提供公开的 `forced_wrapped`/`forced_emulated`/`optional_*`/隐式 fallback 配置；未接入真实加载的 `dl_lifecycle` 模块与 policy forced/optional 分支已删除。直接调用引擎 API 且未提供 hook 时，box64 `NewBox64Context` 使用与 `src/loader/policy.c` 同构的内置默认表（`weft_default_library_policy()`）；`loader.direct_engine_policy` 锁定全表 **75 项**与 box64 默认表逐项一致（含 `libxcb-render.so.0`/`libxcb-render-util.so.0` 在 root policy 与 direct engine no-hook 默认均为 emulated），并覆盖代表类别与严格匹配边界。
-- 默认 wrapped 表共 **75 个精确 `.so` token**（`src/loader/policy.c::k_default_wrapped`）：
-  - 基础系统库：`libc.so`、`libm.so`、`libpthread.so`、`libdl.so`、`librt.so`、`ld-linux-x86-64.so`、`libresolv.so`、`libutil.so`、`libanl.so`、`libcrypt.so`、`libnsl.so`、`libmvec.so`、`libatomic.so`、`libbsd.so`；
-  - X11：`libX11.so`、`libXext.so`、`libXrender.so`、`libXrandr.so`、`libXfixes.so`、`libXcursor.so`、`libXi.so`、`libXinerama.so`、`libXxf86vm.so`、`libXft.so`、`libXss.so`、`libXpm.so`、`libXau.so`、`libXdmcp.so`、`libX11-xcb.so`、`libXtst.so`、`libXt.so`、`libXaw.so`、`libXcomposite.so`、`libXdamage.so`、`libXpresent.so`、`libXmu.so`、`libSM.so`、`libICE.so`；
-  - xkb/xcb 显式表项：`libxkbcommon.so`、`libxkbcommon-x11.so`、`libxkbfile.so`、`libxkbregistry.so`、`libxcb.so`、`libxcb-cursor.so`、`libxcb-xfixes.so`、`libxcb-shape.so`、`libxcb-shm.so`、`libxcb-randr.so`、`libxcb-present.so`、`libxcb-image.so`、`libxcb-keysyms.so`、`libxcb-xtest.so`、`libxcb-glx.so`、`libxcb-dri2.so`、`libxcb-dri3.so`、`libxcb-icccm.so`、`libxcb-util.so`、`libxcb-res.so`、`libxcb-sync.so`、`libxcb-xinerama.so`、`libxcb-xinput.so`、`libxcb-xkb.so`（固定表项，不是 wildcard；其它 `libxcb-*` 变体归 emulated）；`libxcb-render.so` 与 `libxcb-render-util.so` 不在此表：box64 wrapped 表导出不完整（`wrappedlibxcbrender_private.h` 仅保留 14 项 GO、`wrappedlibxcbrenderutil_private.h` 仅 2 项 GO，缺少 `libcairo` 需要的 `xcb_render_composite_glyphs_8/16/32` 等），默认归 emulated（box64 `f30ab73a3` 与 `src/loader/policy.c` 同步）；
-  - GL/音频/Vulkan/tcmalloc：`libGL.so`、`libGLX.so`、`libGLX_nvidia.so`、`libEGL.so`、`libGLESv2.so`、`libGLU.so`、`libOpenGL.so`、`libasound.so`、`libpulse.so`、`libpulse-simple.so`、`libpulse-mainloop-glib.so`、`libvulkan.so`、`libtcmalloc_minimal.so`。
-- 其余所有 x86 库（包括应用自带库、`libstdc++.so.*`、`libgcc_s.so.*`、未列出的库）归 emulated。版本匹配严格：token 只匹配完全相同 basename，或 basename 后接一个/多个 `.<digits>` 段（`libc.so.6` 命中 `libc.so`；`libc.so.6.bad`、`libc.so.6x`、`libc` 均归 emulated）。
+- 每个库只经过一条显式策略路径选择 wrapped native 或 emulated x86：核心通过内部策略
+  回调安装分类决策，box64 加载器只按返回类别执行对应一条加载路径；wrapped 加载/符号
+  失败不静默回退到另一类别。
+- 不提供公开的强制 wrapped/emulated 分类配置、`optional_*` 或隐式 fallback 配置。默认
+  分类表与默认搜索集由根级共享头（`include/weft_default_policy_table.h`）作为单一
+  来源，Weft loader 与引擎无 hook 时的内置默认表引用同一份定义，不能手工分成两份漂移。
+- 默认 wrapped 表共 **75 个精确 `.so` token**：
+  - 基础系统库：`libc.so`、`libm.so`、`libpthread.so`、`libdl.so`、`librt.so`、
+    `ld-linux-x86-64.so`、`libresolv.so`、`libutil.so`、`libanl.so`、`libcrypt.so`、
+    `libnsl.so`、`libmvec.so`、`libatomic.so`、`libbsd.so`；
+  - X11：`libX11.so`、`libXext.so`、`libXrender.so`、`libXrandr.so`、`libXfixes.so`、
+    `libXcursor.so`、`libXi.so`、`libXinerama.so`、`libXxf86vm.so`、`libXft.so`、
+    `libXss.so`、`libXpm.so`、`libXau.so`、`libXdmcp.so`、`libX11-xcb.so`、
+    `libXtst.so`、`libXt.so`、`libXaw.so`、`libXcomposite.so`、`libXdamage.so`、
+    `libXpresent.so`、`libXmu.so`、`libSM.so`、`libICE.so`；
+  - xkb/xcb 显式表项：`libxkbcommon.so`、`libxkbcommon-x11.so`、`libxkbfile.so`、
+    `libxkbregistry.so`、`libxcb.so`、`libxcb-cursor.so`、`libxcb-xfixes.so`、
+    `libxcb-shape.so`、`libxcb-shm.so`、`libxcb-randr.so`、`libxcb-present.so`、
+    `libxcb-image.so`、`libxcb-keysyms.so`、`libxcb-xtest.so`、`libxcb-glx.so`、
+    `libxcb-dri2.so`、`libxcb-dri3.so`、`libxcb-icccm.so`、`libxcb-util.so`、
+    `libxcb-res.so`、`libxcb-sync.so`、`libxcb-xinerama.so`、`libxcb-xinput.so`、
+    `libxcb-xkb.so`（固定表项，不是 wildcard）；`libxcb-render.so` 与
+    `libxcb-render-util.so` 归 emulated（box64 wrapped 导出集不完整，缺少 `libcairo`
+    需要的 `xcb_render_composite_glyphs_*` 等）；
+  - GL/音频/Vulkan/tcmalloc：`libGL.so`、`libGLX.so`、`libGLX_nvidia.so`、
+    `libEGL.so`、`libGLESv2.so`、`libGLU.so`、`libOpenGL.so`、`libasound.so`、
+    `libpulse.so`、`libpulse-simple.so`、`libpulse-mainloop-glib.so`、
+    `libvulkan.so`、`libtcmalloc_minimal.so`。
+- 其余所有 x86 库（应用自带库、`libstdc++.so.*`、`libgcc_s.so.*`、未列出的库）归
+  emulated。版本匹配严格：token 只匹配相同 basename，或 basename 后接一个/多个
+  `.<digits>` 段（`libc.so.6` 命中 `libc.so`；`libc.so.6.bad`、`libc.so.6x`、`libc`
+  均归 emulated）。
 
 **IFUNC、ELF 解析与 resolver 错误语义**
 
-- IFUNC eager fixup：`weft_dlopen` 在 `RTLD_NOW` 或真实 link_map 链中任一 guest ELF 含 `DT_BIND_NOW`/`DF_BIND_NOW`/`DF_1_NOW` 时执行；收集真实 link_map 链（含依赖库）中的 IFUNC/重定位槽。容量上限为 `link_map=4096`、IFUNC 记录 `65536`，超限明确返回错误，不静默截断。
-- 记录与修补按对象 base、符号名、resolver 与 `is_irelative` 区分：普通 `JUMP_SLOT`/`GLOB_DAT`/`64` 使用 `old=resolver+addend`、`new=impl+addend`；`R_X86_64_IRELATIVE` 使用 `old=resolver`、`new=impl`。`R_X86_64_IRELATIVE` 槽若在收集阶段已不是 resolver（已是 impl），跳过记录、不二次调用 resolver；普通 `STT_GNU_IFUNC` 符号仍在每次 eager fixup 收集并调用 resolver，仅在写入阶段当前槽已等于 impl 时跳过实际写入；当前没有跨 `weft_dlopen` 的 resolver 结果缓存（已知限制）。支持同名多库/父库依赖 IFUNC、跨页 GOT 槽与 IRELATIVE；跨页写经 `weft_engine_config.memory_ops.write_guest` 临时启用/恢复页权限并同步 box64 保护树/`memprot` flags。
-- resolver 在 loader 锁外调用：调用前后复核 context live/generation/closing，使用 `weft_runtime_call_enter/leave` 计数，完成后重新快照并核对 link_map；`fns->call` 失败或返回 impl=0 会使 `weft_dlopen` 失败、清理已加载 handle 并设置 `weft_dlerror`，不留下半修补状态。
-- ELF 元数据/版本/图分析基于 ELF64 program header + `PT_DYNAMIC`，无节头（sstrip）库仍可解析 IFUNC、版本与 bind-now；畸形、IO 错误、越界、依赖循环或超限返回负错误，不静默成功。当前资源上限：单文件 `512 MiB`；`PT_LOAD` 段 `128`；`PT_DYNAMIC` 项 `8192`；dynsym `1<<20`；符号图深度 `512`、visited `4096`；`DT_VERNEEDNUM` 与单条 `vn_cnt` `4096`；版本诊断 `DT_NEEDED` 上限 `4096`；依赖版本缺失时 `weft_dlerror` 尽量列出所需版本/库名。
-- Resolver 硬错误（类型/种类冲突、注册冲突、解析失败等非 `NOT_FOUND`）立即终止当前重定位并保留 symbol/请求库/reason 诊断，不继续其它 scope、不 fallback wrapped/emulated；仅 `kind == WEFT_SYM_KIND_FUNC` 应用 `getAlternate` bridge，`DATA`/`UNKNOWN`（含 guest `dlsym` 命中 hostdata）保留原始数据地址，hostdata 作为函数解析返回冲突失败；缺失符号失败在 `weft_dlerror` 中包含请求库名与符号名。已知限制：box64 `dlprivate_t.last_msg` 固定 `ERROR_LEN=512` 字节上限（box64 `fb387b49b` 从 128 提升，修复长临时路径下 `registry.hard_resolver_error` 截断），超过 512 字节的极长 resolver/库诊断文本仍会被截断（Weft loader 错误仍带路径/操作上下文）。
+- IFUNC eager fixup 在 `weft_dlopen` 的 `RTLD_NOW` 或真实 link_map 链中任一 guest ELF
+  含 `DT_BIND_NOW`/`DF_BIND_NOW`/`DF_1_NOW` 时执行；收集真实 link_map 链（含依赖）中的
+  IFUNC/重定位槽。容量上限为 `link_map=4096`、IFUNC 记录 `65536`，超限明确返回错误，
+  不静默截断。
+- 记录与修补按对象 base、符号名、resolver 与 `is_irelative` 区分：普通
+  `JUMP_SLOT`/`GLOB_DAT`/`64` 使用 `old=resolver+addend`、`new=impl+addend`；
+  `R_X86_64_IRELATIVE` 使用 `old=resolver`、`new=impl`。IRELATIVE 槽若在收集阶段已不是
+  resolver，则跳过记录、不二次调用 resolver；普通 IFUNC 符号仍在每次 eager fixup 调用
+  resolver，仅写入阶段当前槽已等于 impl 时跳过写入；当前没有跨 `weft_dlopen` 的
+  resolver 结果缓存（已知限制）。支持同名多库/父库依赖 IFUNC、跨页 GOT 槽与 IRELATIVE；
+  跨页写经受控 guest 内存写回调临时启用/恢复页权限并同步保护树。
+- resolver 在 loader 锁外调用；失败使 `weft_dlopen` 失败、按普通清理回滚已加载 handle
+  并设置 `weft_dlerror`，不留下半修补状态。
+- ELF 元数据/版本/图分析基于 ELF64 program header + `PT_DYNAMIC`，无节头（sstrip）库
+  仍可解析；畸形、IO 错误、越界、依赖循环或超限返回负错误，不静默成功。当前资源上限：
+  单文件 `512 MiB`；`PT_LOAD` 段 `128`；`PT_DYNAMIC` 项 `8192`；dynsym `1<<20`；符号图
+  深度 `512`、visited `4096`；`DT_VERNEEDNUM` 与单条 `vn_cnt` `4096`；版本诊断
+  `DT_NEEDED` 上限 `4096`；依赖版本缺失时 `weft_dlerror` 尽量列出所需版本/库名。
+- Resolver 硬错误（类型/种类冲突、注册冲突、解析失败等非 `NOT_FOUND`）立即终止当前
+  重定位并保留 symbol/请求库/reason 诊断，不继续其它 scope、不 fallback wrapped/emulated；
+  仅 `kind == WEFT_SYM_KIND_FUNC` 应用 hostfunc bridge，`DATA`/`UNKNOWN`（含 guest
+  `dlsym` 命中 hostdata）保留原始数据地址，hostdata 作为函数解析返回冲突失败；缺失符号
+  失败在 `weft_dlerror` 中包含请求库名与符号名。已知限制：box64 内部
+  `dlprivate_t.last_msg` 固定 `ERROR_LEN=512` 字节上限，超过 512 字节的极长诊断仍会
+  截断（Weft loader 错误仍带路径/操作上下文）。
 
 ## 3. 公开 API 原型与语义
 
@@ -148,28 +249,56 @@ int       weft_unload(weft_ctx *w);
 
 生命周期遵循**进程级单例 `weft_ctx` 引用计数**契约：
 
-- `weft_load(cfg)`：`cfg == NULL` 使用默认配置；显式配置先做 `struct_size`/`abi_version` ABI 校验，再做字段范围与深比较校验。首次成功 load 初始化引擎并返回持久单例 handle；之后相同配置（所有字段及 `library_paths`/`log_path` 字符串内容完全一致）的 `weft_load` 返回**同一 `weft_ctx *` 指针**并递增引用计数，不重复初始化引擎/日志。配置与活动上下文不一致时返回 `NULL`，设置包含 `configuration conflict`/`mismatch` 的可读错误，已有活动上下文保持不变。
-- `weft_unload(w)`：释放一个引用。非最后引用仅递减计数并返回 `WEFT_OK`；最后引用触发单次清理（调用桩失效、guest 库/fini/dlclose、回调/符号注册状态、信号 handler 条件恢复与引擎清理）。`w == NULL` 返回 `WEFT_ERR_INVALID`；未知/已卸载上下文返回 `WEFT_ERR_NOT_FOUND` 并设置可读错误，旧句柄的使用不产生 UAF。
-- **持久 handle 地址复用**：单例 `weft_ctx` 与 core 存储为静态持久对象。最后一次 `weft_unload` 成功后旧指针失效（`live==0`）；下一次成功 `weft_load` 复用同一地址作为新实例。该模型**不提供永久 ABA/generation-token 安全**：跨 unload/reload 保存的旧指针不能用于区分新旧实例，必须重新通过 `weft_load` 获取句柄。
-- **活动调用与 BUSY（frame/owner-aware）**：guest 调用/调用桩、callback dispatch、`weft_handle_signal`、loader 公共 API（`weft_dlopen/dlsym/dlclose/dlinfo`）在引擎/模块入口增加活动引用（pin）。reservation/cleanup **只阻断新的 root 调用/其它线程新调用**；已进入的 active call/callback、fini/TLS cleanup 回调及其同线程嵌套 `weft_engine_call`、host callback 必须允许完成（由 `weft_call_depth`/线程局部 active 计数/`weft_teardown_depth` 的 `weft_in_active_frame` 区分，等待在途帧归零后提交）。若当前线程自身处于 root active guest/callback 帧，再调用最终 unload/dlclose/cleanup 直接返回 BUSY，避免自等死锁或 unmap 正在执行的 DSO。`weft_runtime_ctx_pin_callback`/`weft_runtime_call_enter_callback` 允许 CLOSING 但 callback state 尚未销毁时的合法回调 pin（loader fini/TLS 回调），完全 unloaded/reloaded 拒绝。最后一个引用调用 `weft_unload` 时若仍有活动操作，返回 `WEFT_ERR_BUSY` 并保留活动/生命周期状态；closing 期间新 root API 调用被拒绝（`int` 返回 `WEFT_ERR_BUSY`，指针返回 `NULL` 并记录错误，`weft_handle_signal` 返回 `WEFT_SIGNAL_INVALID`）；在途帧完成后重试 unload 完成清理。回调内重入 `weft_unload` 返回 `WEFT_ERR_BUSY`。
-  - **unload preflight reservation/取消与不可失败提交**：最后引用 unload 在破坏性状态修改前经 `weft_runtime_ctx_teardown` 内部 `WEFT_ENGINE_DI_PREFLIGHT_UNLOAD`（`0x57454601`）记录 owner 线程并设置 `unload_reserved=1`/retiring，并等待其它线程 active guest calls/callbacks、guest worker、在途 destroy、pending TLS cleanup；等待失败回滚 reservation/retiring 返回 BUSY，`context.c` 完整恢复 LIVE/closing/in-progress，ctx 有效可重试；preflight 任意非 `WEFT_OK`（BUSY/INVALID/ENOMEM 等）均完整回滚 LIVE/closing/in-progress 并返回错误。成功后 reservation 保持到 engine cleanup 提交：`unload_reserved`/`callback_shutting_down` 窗口拒绝非 active-frame 的新 root direct engine `dlopen`/`dlsym`，允许 active call/fini/TLS frame/嵌套调用与 teardown 自身 engine dlclose 的 guest fini；`weft_thread_detach_nodes` 以固定 32 项栈上批量循环替代 `box_malloc`，消除 reserved unload 提交阶段分配失败/OOM 点；cleanup 不可逆阶段对已门禁 active frames/guest workers 无界等待，公共 unload 无 OOM/不可失败提交、不再 late BUSY/半失败（`threads.unload_commit_many_threads` 40 线程 >32 批验证 unload/reload 无泄漏）；直接 engine cleanup（无 reservation）保留 bounded BUSY 回滚。`WEFT_ENGINE_DI_CANCEL_UNLOAD`（`0x57454604`）仅 reservation owner 线程且非 `callback_shutting_down` cleanup commit 相位可取消（无 reservation 幂等 OK）；非 owner 返回 `WEFT_ERR_BUSY` 且保留 unload reservation/retiring。`context.c`/`core_release_storage` 已移除 cleanup 后对已释放 engine 调用 `dlerror(e)` 的字符串检测与 late BUSY 半重置分支，不忽略最终 cleanup 失败、不泄漏 core log/paths、不留 active engine+dead ctx。
-- **清理顺序与锁**：最后一次成功的 `weft_unload` 在状态锁内仅完成状态转移/所有权摘除，随后在锁外按固定顺序 teardown：
-  1. **旧调用桩失效**：立即阻断新 stub 调用并 tombstone 旧桩（先于任何 guest fini/dlclose，保证已保存的旧函数指针不再进入即将卸载的代码）；
-  2. **loader 清理/关闭库与 guest fini**：在 `loader_lock` 内摘除上下文 loader state 并取出 handles/fns → 解锁后先调用 `weft_dlapi_clear_ops(w)` 等待在途 dl_api ops hook 退出（返回后释放 ops/loader user）→ 释放 loader state → 逐个注销 handle 并调用 engine `dlclose`；`weft_engine_dlclose` 用动态容量 `weft_dlclose_final_targets` 递归模拟引用计数计算真正最终卸载目标（ELF 集合 + wrapped library 集合；0 成功/-1 invalid/-2 ENOMEM，无固定 64/128 上限；任何负返回 fail-closed 不调用 `my_dlclose`，映射为 `WEFT_ERR_INVALID`/`WEFT_ERR_NOMEM`；测试专用 `WEFT_TEST_FORCE_OOM_DLCLOSE_FINAL_ELFS=1` 只用于 NOMEM fail-closed 回归）。最终目标集合非空时以 frame-aware reservation + **保守全量 active-call 等待**（等待其它线程全部非豁免 active guest call / nested frame / active callback；仅 ROLLBACK/OPEN `CALL_FIXUP` 直接 resolver 调用帧及其同步 direct callback（且不在嵌套 callback 中）豁免，内部 `CALL_FIXUP 0x57454609`，不增公开导出/保持 16/13；不传播线程局部标志，嵌套 call/callback 非豁免；固定 128 项 OOM-free tracked entry 仅记录 tid/exempt，溢出/未知 `untracked_calls>0` 保守回退全量等待；不按 entry 地址证明无关，`loader.active_indirect`、`loader.fixup_escape`；rollback 仅等待其它线程并扣除当前线程自身 non-exempt active callback 与自身 overflow/untracked call frame，`loader.rollback_callback`；无关 pending-open resolver close 如 dup alias 仍快速 OK）等待 active 帧归零/quiescent 与目标 ELF pending TLS cleanup，仅对最终卸载 ELF 执行当前线程 `CallThreadCleanupForElf`；wrapped-only 最终关闭同样进入 quiesce/commit/unloading/root gate/range 流程（不再因无 ELF 走非最终 `nelfs==0` 旁路），wrapped 初始 `refcnt=0` 使最后 close 真正释放 wrapper/bridge、普通非最终 close 正常；wrapped libc 不再永久驻留/跳过 `WrappedLib_FinishFini`：`wrappedlibc.c` `CUSTOM_FINI` 仅 `freeMy()`，`_fini` 继续 `WrappedLib_FinishFini` 释放 host dlopen handle/alt/needed/bridge，host libc 系统库本身由宿主进程保留但 wrapper 资源正常释放；wrapped bridge unloading 期间 root gate 拒绝进入其新调用，system/callback/hostfunc bridge 保持 ownerless 不误当 wrapped 目标；`op_lock` 仅在短暂设置/校验/提交状态更新时持有，等待 active/quiescent 在 `op_lock` 外，执行 TLS/fini 回调前临时释放 `op_lock` 与递归 box64 lib-loader 锁（`librarian.c` depth release/reacquire；`cleanup.c`/`RunElfFini` wrapper；`cleanup_mutex` 始终锁外）；preflight/wait reservation 阶段拒绝非 active-frame 无关 root `weft_engine_dlopen`/`weft_engine_dlsym`；仅 reservation owner 线程可对同 reservation handle 路径并发 `dlopen` 以触发引用变化重算，非 owner 同路径/root `dlopen` fail-closed 且不修改 dllib count/refcount；在途 active call/fini/TLS frame 内 loader API 放行（`threads.dlclose_unrelated_dlopen_gated` 验证阻塞构造函数的无关 DSO 被立即拒绝不挂死、完成后可正常加载调用；`threads.dlclose_concurrent_same_path_dlopen` 验证非 owner 同路径并发 `dlopen` 返回 NULL 且无泄漏）。public `weft_dlopen` 保存/合并 handle 与 pending open 的别名集合：强身份 `P:`(canonical realpath)/`W:`(wrapped library name)，弱别名 `S:`(ELF DT_SONAME 或无 slash bare soname/basename；`weft_loader_elf_soname`)/`R:`(无法 canonicalize 时的 fallback 展开 request key)，覆盖 library_paths/默认搜索/$ORIGIN/symlink/相对路径/../soname。重叠规则：双方均有强身份时只比较强身份，弱 `S:`/`R:` 不单独导致跨库冲突——不同目录同 basename 或同 SONAME 的独立库可并存且无关 close 返回 OK（`loader.path_alias_independent` 覆盖同 base 同 soname、异 base 同 soname、同 base 异 soname）；仅一方有强身份时允许其 `S:` 匹配已加载库记录的 SONAME/basename，使未解析 bare soname（无 canonical/P）仍保持 full path + DT_SONAME 同库 close 排斥；双方均无强身份时只比较 `R:`，未解析绝对路径不跨目录按 basename 误配；同库 full path + soname 经 library_paths/symlink/相对路径/.. 等仍 BUSY。closing handle 匹配别名 open 返回 NULL，pending alias open 期间 `weft_dlclose` 返回 `WEFT_ERR_BUSY` 不提前 last_ref 注销/tombstone stub（`loader.path_alias_close_busy`）；engine active/fini/TLS frame 对 reserved/committing handle 同库别名 dlopen 也 fail-closed。弱别名匹配不是反向 inode 证明，但不会让不同 canonical 库仅因相同 basename/SONAME 相互冲突。engine dlopen 成功后 IFUNC eager fixup 或 handle 注册失败时 public rollback 先经内部 `WEFT_ENGINE_DI_ROLLBACK_PREPARE`（`0x57454608`，不新增公开导出/保持 16/13）建立独立 rollback reservation，再查询 `DLCLOSE_RANGES` 使 global/pseudo stub 失效，最后提交 `ROLLBACK_DLOPEN`（`0x57454607`）；实际 final 卸载前保守等待其它线程全部非豁免 active call/callback/线程清理（仅 ROLLBACK/OPEN `CALL_FIXUP` 直接 resolver 调用帧及同步 direct callback（且不在嵌套 callback 中）豁免（不传播线程局部标志，嵌套 call/callback 非豁免），rollback 额外扣除当前线程自身 non-exempt active callback 与自身 overflow/untracked call frame 并跳过自身 tracked frame，2000ms 超时 BUSY；其它线程溢出/未知回退全量等待）、标记 unloading ELF/wrapped lib、走 commit epoch/unloading 清理且不修改外层 reservation/commit 状态，与外部 close reservation/commit/unload 串行等待/协调；same-handle 外部 close reservation 仅非 final rollback 不触碰外层状态；mock engine 兼容原回滚；rollback 失败显式写入错误返回而不静默忽略/泄漏（修复旧并发 probe 泄漏/destructor 时机；`loader.rollback_shared_dependency`）；commit 阶段不再等待无关活动并允许其它存活 handle 的 `dlsym`/`dlopen`。提交前标记目标卸载批 `unloading`：同路径 `weft_dlopen`/`my_dlopen`/`AddNeededLib` fail-closed 返回 `NULL`、不修改 dllib count/refcount、不加载第二份映射，`my_dlsym`（局部/全局/递归）与 `GetAnySymbolStartEnd`/`GetSymTabStartEnd` 跳过 unloading ELF；无关 handle/路径仍可用；失败回滚清理 unloading 标记，卸载完成后同路径可重新 `dlopen` 新映射。`DLCLOSE_RANGES` 对 wrapped library bridge 通过 `BridgeCollectRanges` 返回 brick 区间一并失效；任何首次/后续 range 查询非 OK（含 NOMEM/INVALID/NOT_READY）、`q.count<0`、第二次 `q.count>q.capacity` 或分配失败均保守 tombstone 全部 global/pseudo stub（不截断部分失效），`WEFT_TEST_FORCE_OOM_DLCLOSE_RANGES=1`/`WEFT_TEST_FORCE_DLCLOSE_RANGES_MISMATCH=1` 仅测试注入（`loader.dlclose_ranges_oom`）。reservation 仅在非 committing 的提前返回路径按 owner 清理（集合计算失败、等待/active BUSY、取消）；进入 committing 后 `release_dlclose_reservation` 拒绝清理，early return/重入不清理外层 reservation；`dlclose_committing_handle` 提交期间同句柄重入 `weft_engine_dlclose` 返回 `WEFT_ERR_BUSY` 不触碰外层状态，提交完成是唯一原子清理点。`other_reservation`/`was_committing` 检查先于非最终分支（`nlibs==0 && nelfs==0`）及释放自身 reservation/解锁/`my_dlclose`：外部 reservation/commit 期间（包括递归 fini 内关闭外层目标 handle、非最终依赖 handle 或 wrapped-only handle）返回 BUSY、不调用 `my_dlclose`、不消耗引用、不触碰外层状态，外层提交完成后可重试（扩展 `threads.committing_nonfinal_busy_retry` 验证 B 引用不消耗且仍可调用）；`PREFLIGHT_DLCLOSE` 对非最终关闭也设置短期 reservation（自身 preflight 后并发 owner dlopen 使目标集变 0 的合法路径释放自身 reservation 并完成）；`WEFT_ENGINE_DI_CANCEL_DLCLOSE`（`0x57454603`）仅 reservation owner 线程、非 committing、匹配 handle 可取消，无 reservation 幂等 OK，非 owner 返回 `WEFT_ERR_BUSY` 且保留 owner reservation；仅 owner 实际清除本线程 `dlclose_reserved` preflight reservation 时在同一 `lifecycle_lock` 临界区按 reservation handle 与 owner/token 匹配原子清除其 commit snapshot，无 reservation 的幂等 CANCEL 完全不触碰 snapshot；`CANCEL_UNLOAD` 不触碰 commit snapshot；rollback commit 独立 `rollback_reserved`/committing 期间幂等 CANCEL 不清 post-FreeBridge/post-map-remove 保护快照（`WEFT_TEST_CANCEL_CLEANUP_DELAY_MS` 仅测试注入放大清理后交错窗口；unit cancel snapshot window/cancel_owner_race 回归：rollback delay 窗口 CANCEL 返回 OK 后 FIND_OWNER 仍 BUSY、root call `WEFT_ERR_NOT_INIT`；invalid direct dlclose 不影响新 snapshot）。非最终 `my_dlclose` 在 `op_lock` 外、`weft_teardown_depth` frame 内执行，防并发引用变化意外 final unload 回调同线程重入 loader API 死锁；意外 final 仍由 unloading 标记/root gate 阻止进入目标 ELF/wrapped bridge；wrapped-only 最终关闭走同一 quiesce/commit/unloading/root gate/range 流程，释放 bridge 前保守等待其它线程全部非豁免 active call/callback 与 quiescent（仅 ROLLBACK/OPEN `CALL_FIXUP` 直接 resolver 调用帧及同步 direct callback（且不在嵌套 callback 中）豁免（不传播线程局部标志，嵌套 call/callback 非豁免），溢出/未知回退全量等待），超时 `WEFT_ERR_BUSY` 保留可重试，最后 close 真正释放 wrapper（`loader.wrapped_quiesce`）。`library.c` 将 deferred ELF 批处理拆分清理与 unmap：链内 `weft_run_deferred_elf_cleanup(emu,0)` 仅执行 pending TLS 析构而不 unmap（wrapped fini 前同样只做 TLS 清理，保持依赖/wrapped bridge 映射存活）；顶层 `weft_flush_deferred_elfs`（`final_unmap=1`）在全部 FiniLibrary/RunElfFini/`.fini_array`/`.fini` 完成并执行剩余 TLS 析构后统一 `FreeElfHeader` unmap（单次 4096 项/最多 64 轮为异常/恶意自注册保护上限而非常态语义，超限诊断并安全丢弃残余目标项；dep→main 反向注册回归：B fini 注册位于 A 的 TLS 析构，A 执行析构时仍 mapped 且恰好一次）；`Free1Library` 在 fini/TLS 回调前保存稳定 `lib`+`dlopen_idx` 并清空调用方 `*the_lib` 槽位，`RemoveDlopen` 按稳定 idx 清 `dllibs[idx]`，A（NEEDED libc.so.6）fini 内重入 `dlopen` B（无 libc）触发 `dllibs` realloc 且预开无关 C 时，A/B/C handle/dllib/B stub/close/reopen 正常；普通依赖卸载 wrapped libdl 不关闭其它存活 handle（64/32 位 `CUSTOM_FINI closeAllDLOpened()` 已移除，仅 engine cleanup 显式 `closeAllDLOpened` 提交点关闭全部 handles；`loader.realloc_fini_reentry`）；wrapped `Free1Library` 在释放依赖/wrapped bridge 前以 cleanup(emu,0) 清理 fini/TLS 析构、fini 回调释放 lib-loader 锁执行且保持 wrapped 在 maps 至 `FreeBridge` 完成；无 emu 时先尝试 `thread_get_emu_no_create`/`thread_get_emu`，仍无则输出错误级诊断（`LOG_NONE`/`Error:`）而非静默跳过。重复 `dlopen` 非最终关闭/`RTLD_NODELETE`/gnu-unique/仍被引用不等待 active call、不提前执行/不移除析构。`elfloader.c` 识别 `STB_GNU_UNIQUE` 设置 `h->gnuunique=1`，GNU_UNIQUE DSO 视为非最终卸载，最终 engine cleanup 才执行析构且恰好一次；
-  3. **callback state destroy**：从可见状态摘除并阻断新 resolver/dispatch，等待在途 resolver/dispatch 的 state 引用 drain，逐个失效已注册 callback bridge，再销毁 callback registry，最后清除 engine 侧 resolver/dispatcher hook（`set_resolver(..., NULL, NULL)`、`set_dispatcher(..., NULL, NULL)`）；`g_cb_lock` 持有期间不调用任何 engine hook（hook 调用只发生在解锁后），用户回调也在无内部锁状态执行。loader teardown/fini 回调期间 CLOSING 但 callback state 尚未销毁可通过 callback pin 合法执行，完全 unloaded/reloaded 拒绝；
-  4. **signature/fork/dl_api 清理**：销毁 signature 上下文状态（再次等待在途 ops hook）、fork state、dl_api error/ops 状态；
-  5. **engine cleanup**：`weft_engine_cleanup()` 公开 `void` ABI 不变（导出仍 16/13）；引擎阻断新 root engine call/bridge 调用但暂保留 `initialized` 让已进入帧完成嵌套调用，经 `weft_engine_wait_active_calls` 等待其它线程 active guest call/callback 退出（从 active 帧内发起清理直接 BUSY），再**先**等待其它线程/guest worker/在途 destroy/其它线程 pending TLS cleanup（`weft_thread_cleanup_others`；直接 engine cleanup 超时保留 bounded BUSY 回滚，不释放/不摘除 emu/et/cleanup/node、不关 DSO、不释放 context；公共 unload reservation 下不可逆阶段无界等待不 abort）；成功后置 `weft_teardown_depth++`（允许当前线程 `CallThreadCleanup`/`CallAllCleanup`/`closeAllDLOpened` 的 fini/TLS/host 回调及同线程嵌套 `weft_engine_call` 合法完成）→ `CallThreadCleanup` → `CallAllCleanup` → 再次 drain 当前线程 TLS → 再次确认 active frames 归零后 `closeAllDLOpened`（递归 fini 链内 `weft_run_deferred_elf_cleanup(emu,0)` 仅 TLS drain、不 unmap，顶层 `weft_flush_deferred_elfs` 统一 `FreeElfHeader` unmap）→ `weft_thread_context_end` → `thread_set_emu(NULL)` → `weft_teardown_depth--`，并清理 `unload_reserved`/retiring/lifecycle；其它存活线程 TLS 析构仍由各自 owner 线程执行（不代跑）。公开卸载调用链为 `src/runtime/context.c::weft_unload` → `src/api/runtime_api.c::weft_runtime_ctx_teardown`（preflight reservation `0x57454601`/失效旧 stub）→ `src/api/loader_api.c::weft_loader_ctx_destroy` → `core_release_storage` engine cleanup；未新增公开导出。
-  清理期间 `weft_dlerror` 可安全重入，清理线程内重入 `weft_load` 按 closing 规则安全失败而不死锁，其它线程的并发 `weft_load` 或 fork prepare 等待清理完成后继续/重新初始化。若 fork 发生在当前线程自身的 unload 清理中或首次 load 初始化未完成的窗口，子进程将 context 安全失效：后续 `weft_load` 返回 `NULL` 并记录可读错误，`weft_unload` 返回 `WEFT_ERR_BUSY`，不重用半撕裂状态也不对部分释放的引擎执行 cleanup。closing 期间再次调用 `weft_unload` 返回 `WEFT_ERR_BUSY`。
-- 卸载完成后旧句柄、旧调用桩的再次使用必须安全失败（返回错误或安全默认值，不访问已解除映射内存、不崩溃）。
+- `weft_load(cfg)`：`cfg == NULL` 使用默认配置；显式配置先做 `struct_size`/`abi_version`
+  ABI 校验与字段范围/深比较校验。首次成功 load 初始化引擎并返回持久单例 handle；之后
+  相同配置（所有字段及 `library_paths`/`log_path` 字符串内容完全一致）返回**同一
+  `weft_ctx *` 指针**并递增引用计数，不重复初始化引擎/日志。配置与活动上下文不一致时
+  返回 `NULL`，设置含 `configuration conflict`/`mismatch` 的可读错误，已有活动上下文
+  保持不变。
+- `weft_unload(w)`：释放一个引用。非最后引用仅递减计数并返回 `WEFT_OK`；最后引用在
+  调用方已保证静默（无并发 guest 调用、回调、信号处理或其它 Weft API 使用该上下文）
+  的前提下执行单次清理并释放资源。
+- **旧句柄与持久地址复用**：最后一次成功 `weft_unload` 后旧指针失效（liveness 清除）；
+  下一次成功 `weft_load` 复用同一地址作为新实例。该模型**不提供跨 unload/reload 的
+  ABA/generation-token 区分保证**：保存的旧 `weft_ctx *` 不能在重载后继续使用，再次
+  使用属于调用方 UB；必须重新通过 `weft_load` 获取句柄。`weft_unload(NULL)` 返回
+  `WEFT_ERR_INVALID`；对未知/已卸载上下文调用 `weft_unload` 返回错误并写可读诊断，
+  不因伪造地址创建永久状态或解引用旧上下文。
+- **无 active pin/BUSY 卸载协商**：不维护活动调用计数、不等待在途调用，也不通过
+  `WEFT_ERR_BUSY` 协商卸载。最后一次 `weft_unload` 在调用方静默前提下直接执行清理；
+  与调用/回调/信号处理重叠、或在回调内重入最终 `weft_unload`，属于调用方顺序错误
+  （UB）或同线程重入被防御性拒绝为 `WEFT_ERR_BUSY`；不要求系统检测、等待或安全失败。
+  清理开始后上下文处于 `UNLOADING` 状态：新公开解析/加载/注册入口被拒绝（返回
+  `NULL`/`WEFT_ERR_NOT_INIT` 等明确错误，或按接口语义返回 `WEFT_SIGNAL_INVALID`），
+  清理期间的 guest fini/TLS 回调仍按内部回调生命周期规则合法执行。
+- **清理顺序（公开契约视角）**：
+  1. 先阻止本次关闭目标的新解析入口，再执行 guest 库清理/卸载 DSO（包括
+     `__cxa_atexit`/`__cxa_exit`、fini 与 owner 线程 TLS 析构），期间 guest fini/TLS 回调
+     仍能看到仍有效的 callback/resolver 状态；
+  2. 确认库关闭成功后，释放对应调用桩、callback bridge/注册表状态与上下文模块状态
+     （signature、fork、dl_api/error 状态），最后清理引擎上下文；
+  3. 清理后释放注册表、bridge 记录与关联缓存，不泄漏；后续重新 `weft_load` 正常。
+  - 若 guest DSO 的关闭失败，仍有效的 handle/库及其解析可见性与既有调用桩保持有效
+    （见 3.2）；最终上下文清理按 best-effort 完成并失效上下文。有效上下文的
+    `weft_runtime_ctx_teardown` 返回 `WEFT_OK`，`weft_loader_ctx_destroy` 不回报
+    per-handle `dlclose` 失败并直接释放 loader 状态；不宣称回报 teardown 错误状态，也不
+    留下半 torn 的 live 上下文。
+- **错误与关闭期间调用**：清理开始后的新公开入口按接口返回类型拒绝（指针 API 返回
+  `NULL`、`int` API 返回错误码、`weft_handle_signal` 返回 `WEFT_SIGNAL_INVALID` 并写
+  诊断）；清理期间 `weft_dlerror` 可安全重入；清理线程内重入 `weft_load` 被拒绝并写
+  错误而不死锁；其它线程并发的 `weft_load` 等待清理完成后继续。
 
-**BREAKING 迁移**（相对早期“每次 load 独立 ctx、首个配置静默生效”模型）：
+**迁移说明**：
 
-1. 不要把每次 `weft_load` 当独立上下文或独立配置命名空间；并发/重复 load 共享单例引擎，配置不一致会得到 `NULL` + 冲突错误，而不是静默忽略新配置。
-2. 同一个 `weft_unload` 失败返回 `WEFT_ERR_BUSY` 时表示仍有在途调用/正在关闭，或 preflight 检测到其它线程 active guest call/callback、guest worker、在途 destroy、pending TLS cleanup 超时；预检失败/取消会完整回滚 reservation/retiring/closing/LIVE 并保持 ctx 有效可重试；成功后 reservation 保持到 cleanup 提交以避免 late BUSY，已移除 late cleanup BUSY 半重置分支。停止发起新调用，待现有调用/worker 返回或清理完成后重试 `weft_unload`，不要假定第一次返回 BUSY 时已完成清理。
-3. 不要在 unload 后长期缓存并通过旧 `weft_ctx *` 判断“是否还是同一实例”；reload 会复用同一地址且不提供永久 generation-token 防混淆保证，应重新保存新 `weft_load` 返回值。
-4. 显式构造 `weft_config` 的代码必须增加 `struct_size = sizeof(cfg)` 与 `abi_version = WEFT_ABI_VERSION`；旧结构布局初始化（未填尾部字段）会被 ABI 握手拒绝。
+1. 不要把每次 `weft_load` 当独立上下文或配置命名空间；活动期间重复 load 共享单例引擎，
+   配置不一致返回 `NULL` + 冲突错误。
+2. 不要依赖 `weft_unload` 返回 `WEFT_ERR_BUSY` 作为“仍有在途调用，稍后重试”协议；调用
+   方必须在最终 unload 前自行停止/汇合所有 guest 调用、回调与信号处理。
+3. 不要在 unload 后长期缓存旧 `weft_ctx *` 或旧调用桩/回调指针；卸载/注销后使用属 UB。
+4. 显式构造 `weft_config` 的代码必须设置 `struct_size = sizeof(cfg)` 与
+   `abi_version = WEFT_ABI_VERSION`；旧布局会被 ABI 握手拒绝。
 
-**单例/冲突/BUSY 示例**（与 `tests/unit/runtime/test_context.c`、`tests/initial/suites/fork/` 回归对应）：
+**单例/引用计数示例**：
 
 ```c
 weft_config cfg = {0};
@@ -182,15 +311,12 @@ weft_ctx *w1 = weft_load(&cfg);
 weft_ctx *w2 = weft_load(&cfg);          /* w2 == w1，引用计数=2 */
 weft_config other = cfg;
 other.library_paths = "/opt/weft/other";
-weft_ctx *bad = weft_load(&other);        /* NULL + configuration conflict 错误，活动上下文不变 */
+weft_ctx *bad = weft_load(&other);        /* NULL + configuration conflict */
 
 weft_unload(w1);                          /* 仅递减引用 */
-int rc = weft_unload(w2);                 /* 最后引用；有活动调用/worker/pending TLS cleanup 超时时为 WEFT_ERR_BUSY（预检失败会回滚 closing，ctx 仍有效） */
-/* 停止发起新调用，等待在途 guest/callback/loader 操作或 guest worker/TLS cleanup 完成并退出后重试 */
-while (rc == WEFT_ERR_BUSY) { /* 应用自身静默/等待策略 */ rc = weft_unload(w2); }
-if (rc == WEFT_OK) {
-    /* 旧指针 w1/w2 失效；后续重新 weft_load 会复用同一地址作为新实例 */
-}
+/* 调用方先汇合所有 guest 调用/回调/信号处理 */
+int rc = weft_unload(w2);                 /* 最后引用：静默前提下执行清理 */
+/* rc == WEFT_OK 后 w1/w2 均失效；后续 weft_load 会复用同一地址作为新实例 */
 ```
 
 ### 3.2 动态加载
@@ -206,45 +332,89 @@ int         weft_dlinfo(weft_ctx *w, void *handle, int request, void *arg);
 const char *weft_dlerror(weft_ctx *w);
 ```
 
-- `weft_dlopen(w, path, flags)`：加载 x86_64 ELF 共享库（或按 2.4 的唯一策略选择 wrapped/emulated），支持 `RTLD_NOW`/`RTLD_LAZY`/`RTLD_LOCAL`/`RTLD_GLOBAL`/`RTLD_NOLOAD`/`RTLD_DEEPBIND`/`RTLD_NODELETE`（语义见下）。搜索路径/默认搜索集/分类表/IFUNC 与版本限制见 2.4。`path == NULL` 或空字符串返回代表全局/主程序作用域的引用计数伪句柄（不加载新库；`dlsym` 按全局作用域解析）。成功返回句柄；失败返回 `NULL` 并设置 `weft_dlerror`（缺失/冲突符号、resolver 硬错误、IFUNC eager fixup 失败、版本需求缺失、畸形/超限 ELF 等均返回明确错误，不返回野指针/半加载状态）。支持 `DT_NEEDED` 递归依赖、`DT_RPATH`/`DT_RUNPATH` 与 `$ORIGIN`、构造/析构、`RTLD_NOW` 及任一依赖带 BIND_NOW 时的 IFUNC/IRELATIVE eager fixup。
-- `weft_dlclose(w, handle)`：减少库引用计数；同一库重复 `dlopen` 共享句柄并维持库引用/依赖引用，直到最后一个引用归还才进入最终卸载。归零时执行清理（guest `__cxa_atexit`/`.fini_array`/`.fini`、移除该 ELF 注册的 atfork 项、清理 JIT block、解除映射）；guest `pthread_atfork`/`__register_atfork` 项按回调或 `dso_handle` 的 ELF 归属移除，`RTLD_NODELETE` 或多引用库在仍有引用时保留 atfork/构造/析构直到最终卸载。`RTLD_NODELETE` 库保持映射/符号可解析/可调用，`dlclose` 只减引用；`RTLD_NOLOAD` 未加载时返回 `NULL` 并报错、加载后不重新加载而返回已有句柄。`dlopen(NULL)` 返回的全局伪句柄按上下文引用计数关闭（归零后再次关闭返回 `WEFT_ERR_NOT_FOUND`）；未知/已关闭/伪造句柄返回错误。
-  - **最终卸载判定、GNU_UNIQUE、unloading 隔离与 TLS 析构范围**：`wrappedlibdl.c::weft_dlclose_final_targets` 使用动态数组（libs/refs/done/output 无固定 64/128 上限）按 box64 引用计数递归模拟 `DT_NEEDED` 依赖，计算本次最终卸载目标（ELF 集合 + wrapped library 集合；返回 0 成功/-1 invalid handle/-2 ENOMEM，含依赖间接卸载；>64 层链真实回归覆盖旧上限；`weft_dlclose_final_elfs` 为保留兼容入口）；`weft_engine_dlclose` 与 preflight 对任何负返回 fail-closed，绝不调用 `my_dlclose`，保留 handle/DSO/cleanup 并映射 `WEFT_ERR_INVALID`/`WEFT_ERR_NOMEM`；测试专用 `WEFT_TEST_FORCE_OOM_DLCLOSE_FINAL_ELFS=1` 仅用于 NOMEM fail-closed 回归，不改变生产行为。wrapped-only 最终关闭不再因无 ELF 走 `nelfs==0` 旁路，而是进入 quiesce/commit/unloading/root gate/range；wrapped library 初始 `refcnt=0` 使最后 close 真正释放 wrapper 并释放/失效 bridge，普通非最终 close 正常减引用；wrapped libc 不再永久驻留/跳过 `WrappedLib_FinishFini`（`CUSTOM_FINI` 仅 `freeMy()`，`_fini` 继续释放 host dlopen handle/alt/needed/bridge；host libc 系统库由宿主保留与 wrapper 资源释放区分，`loader.wrapped_resource_cycle` 50 轮 open/close rwxp 不增长，dynarec=0 差值 0，r8 差值区分 dynarec 代码缓存与 bridge 泄漏）；wrapped libdl（64/32 位）移除 `CUSTOM_FINI closeAllDLOpened()`，普通依赖卸载 wrapped libdl 不关闭其它存活 handle，仅 engine/context teardown `weft_engine_cleanup` 显式 `closeAllDLOpened` 提交点关闭全部 handles；preflight final close 在 stub 失效前通过 `weft_unloading_track_libs(engine, &token)` 安装 **commit 生命周期独立快照**（每次安装生成唯一单调 `uint64_t token` 并绑定 owner=engine；`weft_unloading_track_clear_owned`/`weft_unloading_track_owned_by` 仅匹配/清除自己的 token+owner，旧无条件 `weft_unloading_track_clear()` 已移除；不依赖 maplib/local_maplib 或 per-library unloading 标记）；preflight snapshot 安装与 reservation handle 归属校验在同一 `lifecycle_lock` 临界区原子完成，防并发 CANCEL 遗留无主 snapshot；engine `unload_snapshot_token`/`unload_snapshot_handle` 受 `lifecycle_lock`/`op_lock` 保护；`weft_unloading_track_libs` 分配失败返回失败/NOMEM 并清空部分快照，不静默降级：preflight OOM 清理 reservation、返回 NOMEM、不提前 tombstone handle/stub、不卸载、恢复后重试成功（`WEFT_TEST_FORCE_OOM_UNLOADING_TRACK=1` 仅测试注入，`loader.unloading_snapshot_oom`/`loader.snapshot_owner_isolation`）；rollback snapshot OOM 清理 rollback reservation/状态并返回 NOMEM、不提交/不触碰外层；engine dlclose 所有 early-return/failure（invalid/NOMEM/other reservation/committing/canceled/nonfinal/failure）不再按全局 `track_active` 锁外无条件 clear，仅拥有者原子清理 token/handle 匹配的 snapshot；commit/rollback 复用已拥有 preflight snapshot，否则在 `op_lock`+`lifecycle_lock` 下安装；正常路径在同一 `lifecycle_lock` 内先清 `dlclose_committing`/reservation/rollback 状态，再释放所属 commit snapshot，最后 broadcast（`dlclose_commit_epoch` 在进入 commit/rollback commit 时单调递增，不在清理时清零）；`CANCEL_DLCLOSE` 仅 owner 实际清除本线程 `dlclose_reserved` 时在同一 `lifecycle_lock` 临界区按 reservation handle 与 owner/token 匹配清其 commit snapshot（无 reservation 幂等 CANCEL 完全不触碰 snapshot；`CANCEL_UNLOAD` 不触碰 commit snapshot；rollback 独立 `rollback_reserved`/committing 期间不清 post-FreeBridge 保护快照；`WEFT_TEST_CANCEL_CLEANUP_DELAY_MS` 仅测试注入放大清理后交错窗口，unit cancel snapshot window/cancel_owner_race 与 `loader.snapshot_owner_isolation` 回归）；`Free1Library` 在 fini/FinishFini 后才移出 maps，map 移除/`FreeBridge` 后至 commit 清理前 `weft_address_in_unloading_elf`/`weft_any_unloading_elf`/FIND_OWNER 仍按 commit snapshot 拒绝旧 bridge 地址（root call `WEFT_ERR_NOT_INIT`、FIND_OWNER `WEFT_ERR_BUSY`；`WEFT_TEST_WRAPPED_POST_FREE_DELAY_MS` 仅测试注入 post-FreeBridge/post-map-remove 延迟窗口），失败/完成清理后同路径 reload 得到新 bridge 正常（unit wrapped unloading window 覆盖 post-FreeBridge/post-map-remove + reload）；system/callback/hostfunc bridge 保持 ownerless 不当 wrapped 目标；释放 bridge 前保守等待其它线程全部非豁免 active call/callback 与 quiescent（仅 ROLLBACK/OPEN `CALL_FIXUP` 直接 resolver 调用帧及同步 direct callback（且不在嵌套 callback 中）豁免（不传播线程局部标志，嵌套 call/callback 非豁免），溢出/未知回退全量等待），超时 `WEFT_ERR_BUSY` 保留可重试，最终关闭使显式/全局 stub 安全失效（`loader.wrapped_quiesce`）。`elfloader.c` 加载时扫描动态符号表识别 `STB_GNU_UNIQUE` 设置 `h->gnuunique=1`；GNU_UNIQUE DSO 视为非最终卸载，公共 `dlclose` 不提前执行/不移除 TLS 析构、DSO 保持映射，最终 engine cleanup 才执行且恰好一次；真实 `@gnu_unique_object` fixture 覆盖。最终卸载批（本库+同批递归依赖/deferred ELF/wrapped）在释放 lib-loader 锁执行 fini/TLS 回调前标记 `unloading`：期间同路径 `my_dlopen`/public `weft_dlopen`/`AddNeededLib` fail-closed 返回 `NULL`，不修改 dllib count/refcount、不返回将卸载 handle/不加载第二份映射；`my_dlsym` 局部/全局/递归查找与 `GetAnySymbolStartEnd`/`GetSymTabStartEnd` 跳过 unloading ELF；无关 handle/路径的 `dlsym`/`dlopen` 仍可完成（锁外回调防死锁保持）；失败回滚清理 unloading 标记，卸载完成后同路径可重新 `dlopen` 新映射。仅对最终卸载 ELF 执行当前线程 `CallThreadCleanupForElf`；`library.c` 将 deferred ELF 批处理拆分为链内 `weft_run_deferred_elf_cleanup(emu,0)`（仅执行 pending TLS 析构、不 unmap；wrapped fini 前同样只做 TLS 清理）与顶层 `weft_flush_deferred_elfs`（`final_unmap=1`）：在全部 FiniLibrary/RunElfFini/`.fini_array`/`.fini` 完成并执行剩余 TLS 析构后统一 `FreeElfHeader` unmap（单次 4096 项/最多 64 轮是异常/恶意自注册的资源保护上限而非常态语义，超限明确诊断并安全丢弃残余目标项，不遗留指向已 unmap 的 cleanup）；dep→main 反向注册（B fini 注册位于 A 的 TLS 析构，A 执行时仍 mapped、恰好一次）回归；`Free1Library` 在任何 fini/TLS 回调前保存稳定 `lib` + `dlopen_idx` 并清空调用方 `*the_lib` 槽位，`RemoveDlopen` 按稳定 idx 清 `dllibs[idx]`（A（NEEDED libc.so.6）fini 内重入 `dlopen` B（无 libc）触发 `dllibs` realloc 且预开无关 C 后 A/B/C handle/dllib/B stub/close/reopen 正常、B/C 存活，`loader.realloc_fini_reentry`）；该 flush 若 `emu==NULL` 先尝试 `thread_get_emu_no_create`/`thread_get_emu`，仍无 emu 输出错误级诊断（`LOG_NONE`/`Error:`）而非静默跳过。覆盖公共 `weft_dlclose`、`weft_unload`/`closeAllDLOpened`、依赖递归。重复 `dlopen` 非最终关闭、`RTLD_NODELETE`、gnu-unique、仍被其它 handle/依赖引用时不等待 active call、不提前执行/不移除 cleanup 项；最终关闭（含依赖间接卸载）执行且恰好一次。其它存活线程的 TLS 析构仍须由线程自身退出时在 owner 线程执行，不代跑（其它线程 pending 仍等待/BUSY）。
-  - **active call 保守等待、PREFLIGHT_DLCLOSE 与 frame/owner-aware reservation**：最终卸载 `dlclose`/`PREFLIGHT_DLCLOSE`/`dlinfo` 与 rollback **保守等待其它线程全部非豁免 active guest call / nested frame / active callback**：仅 ROLLBACK/OPEN `CALL_FIXUP` 直接 resolver 调用帧及其同步 direct callback（且不在嵌套 callback 中）豁免（内部 `WEFT_ENGINE_DI_CALL_FIXUP`/`CALL_FIXUP` `0x57454609`，不新增公开导出/保持 16/13；不传播线程局部标志，嵌套 `weft_engine_call`/嵌套 callback/嵌套 guest call 内 callback 一律非豁免）；固定容量 128 项 OOM-free tracked entry 只记录 owning tid/exempt 标志，跟踪数组溢出 `untracked_calls>0` 或未知 active call 保守回退全量等待；**绝不按 entry 地址只等待目标库**——跨 ELF 间接调用（A 调用 B 的 dlsym/函数指针）不产生新 `weft_engine_call` 边界，entry-only 无法证明 B 无关（`loader.active_indirect` 验证 A 调 B 期间关闭 B BUSY，调用完成后重试 OK）；`loader.fixup_escape` 验证 resolver callback 调用已加载 A stub 阻塞时并发 close A 返回 BUSY、无 UAF、释放后重试正常；rollback 等待仅针对其它线程（`weft_engine_wait_active_calls_rollback` 扣除当前线程自身 non-exempt active callback 与自身 overflow/untracked call frame 并跳过自身 tracked frame；其它线程仍保守等待，2000ms 超时 BUSY），`loader.rollback_callback` 验证宿主 callback 内多次失败 IFUNC dlopen rollback 快速成功无泄漏及其它线程持非豁免 active call/callback 时 timeout BUSY、释放后重试成功。无关 pending-open resolver close（dup alias，`loader.path_alias_independent`）仍快速返回 OK 不阻塞。engine cleanup 仍等待全部其它线程 active guest call/callback（TLS 计数区分其它线程在途与当前线程自身处于 guest/callback）；当前线程自身处于 root active guest/callback 帧发起最终 dlclose/cleanup 直接 BUSY（不自等死锁/不 unmap 正在执行的 DSO）；超时返回 `WEFT_ERR_BUSY`，不释放/不 unmap DSO，保留 handle/DSO/cleanup 可重试；非最终关闭不等待 active call。reservation/cleanup **只阻断新的 root 调用/其它线程新调用**（以及 preflight/wait 阶段非 active-frame 无关 root `weft_engine_dlopen`/`weft_engine_dlsym`；仅 reservation owner 线程可同 reservation handle 路径 `dlopen` 触发引用变化重算，非 owner 同路径/root dlopen fail-closed 且不修改 dllib count/refcount；在途 active call/fini/TLS frame 内 loader API 放行；commit 阶段不再等待无关活动并允许其它存活 handle `dlsym`/`dlopen`），已进入的 active call/callback、fini/TLS cleanup 回调及其同线程嵌套 `weft_engine_call`/host callback 必须允许完成（`weft_call_depth`/线程局部 active 计数/`weft_teardown_depth` 的 `weft_in_active_frame`），等待在途帧归零后提交。公共 `weft_dlclose` 的 `PREFLIGHT_DLCLOSE`（`weft_engine_dlinfo` request `0x57454602`）仅短暂持 `e->op_lock` 设置 reservation（记录所属线程防止误用/误取消），等待 active call/callback/quiescent 完全在 `op_lock` 外：active call 500ms 后的 host callback 可正常调用 public `weft_dlopen`/`weft_dlsym`（不阻塞/不错误 BUSY）；等待后重新持锁校验 handle/重算最终目标（ELF+wrapped library）集合；non-committing preflight/early return 仅 owner 清理 reservation，进入 committing 后 `release_dlclose_reservation` 拒绝清理、所有 early return/重入不清理外层 reservation；`dlclose_committing_handle` 提交期间同句柄重入 `weft_engine_dlclose` 返回 `WEFT_ERR_BUSY` 不触碰外层状态，提交完成是唯一原子清理点。非最终关闭与冲突 BUSY 在 stub 失效前判定；`other_reservation`/`was_committing` 检查先于非最终分支（`nlibs==0 && nelfs==0`）及释放自身 reservation/解锁/`my_dlclose`，外部 reservation/commit 期间（包括递归 fini 内关闭外层目标 handle、非最终依赖或 wrapped-only handle）返回 BUSY、不调用 `my_dlclose`/不消耗引用/不触碰外层状态，外层完成后可重试；`PREFLIGHT_DLCLOSE` 对非最终关闭也设置短期 reservation（自身 preflight 后并发 owner dlopen 使目标集变 0 释放自身 reservation 合法完成）；另一 handle 非最终 close 在 committing 时返回 BUSY 且 stub 可用/可重试；stub tombstone 与 engine commit 原子、无二次 BUSY；`weft_engine_call` 基于 `dlclose_commit_epoch` 与每次 entry 所属 ELF/wrapped bridge unloading 状态独立门禁（不依赖 reservation 存在），拒绝进入卸载目标 ELF/wrapped bridge、允许其它存活 handle stub 可调用。`weft_dlclose_final_targets` 动态容量/0,-1,-2/fail-closed 保持；wrapped-only 最终关闭纳入 quiesce/commit/unloading/root gate/range（wrapped 初始 `refcnt=0`，bridge unloading 拒绝新 root 调用，`loader.wrapped_quiesce`）。回调执行前不持有 engine `op_lock` 或递归 box64 lib-loader 锁：执行当前线程 `CallThreadCleanupForElf`/guest fini/TLS cleanup 前临时释放 `op_lock` 与 lib-loader 锁（`librarian.c` depth release/reacquire；`cleanup.c`/`RunElfFini` wrapper），`cleanup_mutex` 始终锁外；其它线程可对其它 handle 正常 `weft_dlsym`/`dlopen` 不因回调同步而死锁；reservation 在 `weft_engine_dlclose` 非 committing 提前返回路径清理（目标集合计算失败、并发 owner dlopen 使目标集合变空 `nlibs==0 && nelfs==0`、等待/active BUSY、取消），进入 committing 后仅提交完成原子清理（`my_dlclose` 成功或失败后）；`WEFT_ENGINE_DI_CANCEL_DLCLOSE`（`0x57454603`）仅 owner 线程、非 committing、匹配 handle 可取消，无 reservation 幂等 OK，非 owner 返回 `WEFT_ERR_BUSY` 且保留 owner reservation；仅 owner 实际清除本线程 `dlclose_reserved` preflight reservation 时在同一 `lifecycle_lock` 临界区按 reservation handle 与 owner/token 匹配原子清除其 commit snapshot（无 reservation 幂等 CANCEL 完全不触碰任何 snapshot；`CANCEL_UNLOAD` 不触碰 commit snapshot；rollback commit 独立 `rollback_reserved`/committing 期间幂等 CANCEL 不清 post-FreeBridge/post-map-remove 保护快照；`WEFT_TEST_CANCEL_CLEANUP_DELAY_MS` 仅测试注入；unit cancel snapshot window/cancel_owner_race 与扩展 wrapped window/`loader.snapshot_owner_isolation` 回归）。**preflight 任意非 `WEFT_OK`（BUSY/INVALID/ENOMEM）**都恢复 `rec->closing=0`、不 tombstone stub、不破坏 handle、不调用 `my_dlclose`、不移除 cleanup；失败/取消 reservation 清理后允许重试；非最终关闭不阻塞 active call 且不执行析构；非最终 `my_dlclose` 在 `op_lock` 外、`weft_teardown_depth` frame 内执行，防并发引用变化意外 final unload 回调同线程重入 loader API 死锁，意外 final 仍由 unloading 标记/root gate 阻止进入目标 ELF/wrapped bridge。loader fini/TLS 回调期间 CLOSING 但 callback state 尚未销毁可通过 `weft_runtime_ctx_pin_callback`/`weft_runtime_call_enter_callback` 合法回调，完全 unloaded/reloaded 拒绝。
-  - **精确 stub 失效与全局 stub 生命周期**：
-  - **三类 lookup 与缓存键隔离**：显式 handle（`lookup_kind=0`，key 含 owner handle）、`RTLD_DEFAULT`/`NULL` 全局查找（`lookup_kind=1`，按 `entry+signature` 共享、不绑定单一 owner）、全局伪句柄 `weft_dlopen(w,NULL/"")`（`lookup_kind=2`，key 含伪句柄）互不复用；`weft_method_stub` 无 handle 仍为 `lookup_kind=0`/`owner_handle=NULL`，仅随 `set_ops`/`clear_ops`、`invalidate_stubs` 或 `weft_unload` 失效；
-  - `weft_dlsym_with_signature` 显式 handle 创建的 stub 记录该 owning handle；仅当该 handle 的**最后引用**关闭时，`weft_dlclose` 在 preflight 通过后、调用 engine `dlclose`/guest fini **之前**精确失效该 handle 所属的显式 stub（tombstone 后旧指针永久安全失败）；preflight 任意非 OK 或失败取消时不进行 stub 失效，handle 仍可用；显式 handle 仍存活时显式与 `RTLD_DEFAULT` 可各自重新创建对应类 stub；
-  - 全局伪句柄创建的 stub（`lookup_kind=2`）在该伪句柄最后引用关闭时同样由 `weft_api_signature_invalidate_handle` 精确 tombstone，旧伪句柄 guest/host stub 关闭后安全返回 0；伪句柄关闭不影响 `RTLD_DEFAULT` 全局类 stub；
-  - `weft_dlsym_with_signature(w, NULL/RTLD_DEFAULT, ...)` 解析到的 entry 经内部 `WEFT_ENGINE_DI_FIND_OWNER`（`0x57454605`，非新公开导出）与 `weft_find_owner_handle_for_addr_ex` 区分：unloading（busy/错误 `-2`）、未映射/不可读地址（not found `-3`，不当作 main/host）、guest ELF 或 wrapped bridge 无存活 owner（not found `-4`）、合法 ownerless `NULL`（box64 system/callback/hostfunc bridge；host 符号先经 `dladdr` 判定，其余 hostdata 地址再以 `/proc/self/maps` 检查真实映射及 `r` 可读权限——支持 `weft_load` 后宿主新增 `mmap`/大块 `malloc`；未映射或 `PROT_NONE` 返回 `-3` NOT_FOUND）、以及实际 owner handle；wrapped library 的 box64 bridge 通过 `BridgeContainsAddress` 搜索匹配并归属其 owner handle（含依赖）；`weft_loader_resolve_entry_owner` 传递明确错误。该检查只验证地址当前处于真实可读映射，不是任意解引用或生命周期保证，调用方须保证 hostdata 在 stub 使用期间有效（`loader.hostdata_runtime` 覆盖静态、runtime mmap/malloc 成功及 PROT_NONE/unmapped 拒绝）。hostfunc bridge 属 ownerless host symbol，`RTLD_DEFAULT` 与伪句柄 hostfunc stub 均可创建/调用（`threads.hostfunc_global_and_pseudo_stub`/`loader.global_hostfunc_pseudo`）。创建全局/伪句柄 stub 时对实际 owner 执行 `weft_loader_handle_claim_resolved`（已注册且未 closing），在 claim 下重新校验 entry 归属/未卸载后发布 stub 再释放 claim：并发 final dlclose 若先 closing 则 claim 失败，若 claim 先取得则 dlclose 返回 BUSY 且不 tombstone/unmap；已卸载/unloading/未映射不可读 entry 不创建 stub（`threads.global_owner_race` 120 轮压力回归）。
-  - `RTLD_DEFAULT`/`NULL` 全局查找创建的是**全局类 stub**，不随首个 root handle 或伪句柄关闭误失效；其失效仅由本次 final dlclose 实际卸载范围（内部 `WEFT_ENGINE_DI_DLCLOSE_RANGES`，`0x57454606`，不新增公开导出，保持 16/13）精确执行：`weft_dlclose_final_ranges` 返回最终卸载 ELF 的 `(base,size)` 与 wrapped library bridge 的 brick 区间（`BridgeCollectRanges`），公共 `weft_dlclose` 在 preflight 成功后、engine commit 前查询区间并由 `signature_api` 按地址区间 tombstone 对应 global/pseudo stub；共享依赖多 owner（A/B 共享 D）关闭 B 不失效 D 的全局 stub（旧 stub 仍返回 41），关闭 A 最终卸载 D 后才失效且旧 stub 安全失败无 SIGSEGV（`loader.global_stub_shared_dependency`）；hostfunc 等 ownerless 全局 stub 不在任何 ELF/wrapped bridge 区间内，伪句柄关闭与普通 handle 关闭后仍保持可调用（`loader.global_hostfunc_pseudo` 验证）；`weft_method_stub` 无 owning handle 仍记 `owner_handle=NULL`，仅随 `set_ops`/`clear_ops`、`invalidate_stubs` 或 `weft_unload` 失效；
-  - **range fail-closed**：任何首次/后续 `DLCLOSE_RANGES` 查询非 OK（含 NOMEM/INVALID/NOT_READY 等）、`q.count<0`、第二次 `q.count > q.capacity`（查询→提交快照集合增长）、或 >256 项时分配失败，均保守 tombstone **全部 global/pseudo stub** 后再继续 commit，不截断部分失效；正常无区间时不额外失效全局 stub（显式 handle stub 仍按 handle last_ref 失效）。`WEFT_TEST_FORCE_OOM_DLCLOSE_RANGES=1` 与 `WEFT_TEST_FORCE_DLCLOSE_RANGES_MISMATCH=1` 仅测试注入、不改变生产正常路径；`loader.dlclose_ranges_oom` 覆盖 NOMEM 与 capacity 增长全失效（close 成功、global+显式 A 失效、无关 B 显式 stub 仍返回 41）。查询→提交集合增长 TOCTOU 由 `other_reservation`/`was_committing` 互斥、`PREFLIGHT_DLCLOSE` 对非最终关闭也设置短期 reservation、engine commit 重算目标集合及上述保守失效覆盖；
-  - 非最后引用关闭同一库、或关闭无关库 B，不会失效仍有效库 A 的 stub；
-  - 即使随后 engine `dlclose` 返回失败，已提前失效的旧 stub 也保持失效（安全优先，不恢复已可能进入卸载流程的入口）；
-  - 注销单个 hostfunc 同样只 tombstone 匹配条目/bridge，不影响其它 hostfunc。
-- `weft_dlsym(w, handle, name)`：按符号名查找，返回 **guest 原始地址**（见 3.3 重要警告）。`handle == NULL`/`RTLD_DEFAULT` 在全局/已加载作用域查找（`RTLD_GLOBAL` 加载的符号可见）；显式非 `NULL` handle 仅按 box64 `recursive_dlsym_lib` 的“该库自身 + `DT_NEEDED` 递归依赖”查找，不进入全局 link-map/resolver scope。`RTLD_NEXT` 在公开 `weft_dlsym`（及 `weft_dlsym_with_signature`）始终返回 `WEFT_ERR_UNSUPPORTED`；返回地址猜测 self 仅属于 guest 侧 box64 `wrappedlibdl` `dlsym` 内部兼容路径，不是公开 API 语义。未知符号返回 `NULL` 并设置非空 `weft_dlerror`（含请求符号名/上下文）；resolver 硬错误和 hostdata 当函数解析会保留冲突诊断并失败，不回退其它 scope。
-- `weft_dlsym_with_signature(w, handle, name, signature)`：按名字解析 guest 符号并按 `signature` 生成/复用**宿主可直接调用的调用桩**，返回宿主函数指针；三类 lookup（显式 handle / `RTLD_DEFAULT`/`NULL` 全局 / 全局伪句柄）使用隔离的缓存键与生命周期：`handle == NULL`/`RTLD_DEFAULT` 在全局作用域查找，解析到的 entry 通过内部 `WEFT_ENGINE_DI_FIND_OWNER`（`0x57454605`）与 `weft_loader_resolve_entry_owner` 区分 unloading（`-2`）、未映射/不可读（`-3` not found）、guest ELF/wrapped bridge 无存活 owner（`-4` not found）、合法 ownerless `NULL`（box64 system/callback/hostfunc bridge；host 符号先 `dladdr`，其余 hostdata 以 `/proc/self/maps` 确认真实可读映射，`weft_load` 后新增 mmap/malloc 可用，PROT_NONE/unmapped 拒绝；边界为真实映射/可读性检查而非任意解引用）与实际 owner handle（guest ELF/wrapped bridge），再在实际 owner claim 下重新验证后原子发布；hostfunc ownerless 的 `RTLD_DEFAULT`/伪句柄 stub 均可创建/调用；`RTLD_DEFAULT` 全局类 stub 按最终卸载 ELF 与 wrapped bridge brick 地址区间（`WEFT_ENGINE_DI_DLCLOSE_RANGES`，`0x57454606`）精确 tombstone 失效（不随首个 handle/伪句柄关闭失效，共享依赖未最终卸载不失效；hostfunc ownerless 全局 stub 不在区间内而保持可调用）；普通 `weft_dlopen(w, NULL/""...)` 返回的全局伪句柄为非 NULL 内部句柄，其伪句柄类 stub 在伪句柄最后引用关闭时精确 tombstone（旧 guest/host stub 安全返回 0）；range 任意查询失败/容量增长/分配失败保守 tombstone 全部 global/pseudo stub（测试注入 `WEFT_TEST_FORCE_OOM_DLCLOSE_RANGES`/`WEFT_TEST_FORCE_DLCLOSE_RANGES_MISMATCH` 仅回归）；entry 属于 unloading/已卸载/未映射不可读时创建前拒绝；失败返回 `NULL` 并设置错误（含非法签名、创建阶段拒绝静态 `V`/任何 `A`、未知符号、`_Complex` 不支持、关闭中 handle `WEFT_ERR_BUSY`、unloading/unmapped/no-owner entry 等）。stub 缓存键 `(ctx, entry, signature, lookup_kind, owner_handle)`：显式路径整个过程持有该 handle active claim，全局查找路径持有解析出的实际 owner claim 并在 claim 下重验证 entry；并发最后 `dlclose` 与它竞争时要么 close 得到 `WEFT_ERR_BUSY`，要么 `weft_dlsym_with_signature` 返回 `NULL`（closing/busy 错误），不会在库已关闭后产出新的可调用 stub。
-- `weft_method_stub(w, signature, entry)`：针对给定 guest 入口 `entry` 和签名生成/复用宿主可调用桩（键为 `(ctx, entry, signature, owner_handle)`；`weft_method_stub` 无 owning handle，仍记为 `owner_handle=NULL`，不同入口即使签名相同也不串用）。无 handle 的 stub 只随 `weft_api_signature_set_ops/clear_ops`、`weft_api_signature_invalidate_stubs` 或上下文卸载失效；失效后必须重新调用 `weft_method_stub` 才能获得新桩。线程安全；卸载后旧桩安全失败。
-- **调用桩生命周期与资源上界**：
-  - 每个 stub 分配一个永久 trampoline 槽位（固定容量 16384，槽位单调分配且**永不复用**；当前每槽 32 字节，固定 512 KiB RWX `mmap` 池，耗尽时返回明确错误/`NULL`）。旧 stub 函数指针始终指向自己的永久 thunk，不会悬空或复用成新条目。
-  - 所有 stub 共享按签名缓存的 libffi closure 入口，缓存上限 1024 个签名；签名解析、closure 创建在 `g_api_lock` 外完成，锁内只做查表/发布。发布前（包括命中已有 closure 与新建 closure 时）在锁内复核调用方捕获的 state `generation`/`serial`、`clearing_ops` 及 `ops.engine_call` 可用性；失效时销毁未发布 closure 并返回明确错误（不发布、也不返回已失效 closure）。并发 miss 产生的 loser closure 在锁外销毁。失效/注销时在生命周期锁内原子清空该槽位的 slot→record 指针并标记记录失效。
-  - 旧 stub 指针被调用时若槽位已 tombstone，固定返回安全零值（`WEFT_ERR_NOT_INIT` 语义，经 libffi 写回零返回），**不进入 engine、不访问新条目、不触碰已释放状态**；并发调用与 retire 通过原子引用计数保护，在途调用结束后才回收。
-  - heavyweight 记录（`api_stub_rec`、解析后的签名、签名字符串）在最后一个 owner/在途引用释放后回收（x87 返回不再生成或保存宿主堆 x86 thunk）；失效代数增长不再累积记录，固定池上界与共享签名 closure 缓存上界即资源硬上界。
-- `weft_dlinfo(w, handle, request, arg)`：支持 `RTLD_DI_LINKMAP`（通过 `arg` 返回链接映射信息）；其它不支持请求返回 `WEFT_ERR_UNSUPPORTED`；未知句柄返回错误。
-- `weft_dlerror(w)`：返回该线程最近一次错误文本（只读、由引擎管理生命周期），无错误时返回 `NULL`。错误文本线程局部隔离。
+- `weft_dlopen(w, path, flags)`：加载 x86_64 ELF 共享库（或按 2.4 唯一策略选择
+  wrapped/emulated），支持 `RTLD_NOW`/`RTLD_LAZY`/`RTLD_LOCAL`/`RTLD_GLOBAL`/
+  `RTLD_NOLOAD`/`RTLD_DEEPBIND`/`RTLD_NODELETE`。`path == NULL` 或空字符串返回代表
+  全局/主程序作用域的引用计数伪句柄（不加载新库；`dlsym` 按全局作用域解析）。成功返回
+  句柄；失败返回 `NULL` 并设置 `weft_dlerror`（缺失/冲突符号、resolver 硬错误、IFUNC
+  eager fixup 失败、版本需求缺失、畸形/超限 ELF 等均返回明确错误，不返回野指针/半加载
+  状态）。支持 `DT_NEEDED` 递归依赖、`DT_RPATH`/`DT_RUNPATH` 与 `$ORIGIN`、构造/析构、
+  `RTLD_NOW` 及任一依赖带 BIND_NOW 时的 IFUNC/IRELATIVE eager fixup。搜索路径与分类
+  策略见 2.4。
+- `weft_dlclose(w, handle)`：减少库引用计数；同一库重复 `dlopen` 共享句柄并维持库引用/
+  依赖引用，直到最后一个引用归还才进入最终卸载。归零时执行清理（guest
+  `__cxa_atexit`/`.fini_array`/`.fini`、移除该 ELF 注册的 atfork 项、清理 JIT block、
+  解除映射）；guest `pthread_atfork`/`__register_atfork` 项按回调或 `dso_handle` 的 ELF
+  归属移除，`RTLD_NODELETE` 或多引用库在仍有引用时保留 atfork/构造/析构直到最终卸载。
+  `RTLD_NODELETE` 库保持映射/符号可解析/可调用，`dlclose` 只减引用；`RTLD_NOLOAD` 未加载
+  时返回 `NULL` 并报错、加载后不重新加载而返回已有句柄。`dlopen(NULL)` 返回的全局伪句柄
+  按上下文引用计数关闭（归零后再次关闭返回 `WEFT_ERR_NOT_FOUND`）；未知/已关闭/伪造
+  句柄返回错误。
+  - **关闭成功才失效调用桩**：最终关闭成功后，归属该 handle 的显式调用桩与该上下文中的
+    相关 bridge/注册状态被释放，旧指针立即失效（再调用属 UB）；非最终关闭、关闭无关库或
+    共享依赖仍被其它 owner 引用，不使仍有效库的调用桩失效。`RTLD_DEFAULT` 全局查找创建的
+    调用桩不随首个 root handle 或伪句柄关闭失效，仅在目标映射真实卸载（或上下文卸载/
+    全局清理）时按实际卸载归属清理。
+  - **关闭失败保留有效对象**：若最终关闭过程中引擎 `dlclose` 返回失败且 handle/库仍保持
+    加载有效，则恢复其解析可见性，既有调用桩保持有效并可继续正常调用，不得因失败的关闭
+    尝试提前释放/失效。该失败尝试不消耗调用方的有效使用权限。
+  - **并发顺序责任**：最终 `dlclose` 必须由调用方保证目标库无其它线程调用/使用，且无
+    并发最终 unload；重叠属 UB。内部对同一 handle 的并发关闭/解析、同路径 pending open
+    等冲突可能防御性返回 `WEFT_ERR_BUSY`（不等待、不保证安全卸载），不构成 API 契约的
+    并发安全承诺。
+- `weft_dlsym(w, handle, name)`：按符号名查找，返回 **guest 原始地址**（见 3.3 重要
+  警告）。`handle == NULL`/`RTLD_DEFAULT` 在全局/已加载作用域查找（`RTLD_GLOBAL` 加载的
+  符号可见）；显式非 `NULL` handle 仅按该库自身 + `DT_NEEDED` 递归依赖查找，不进入全局
+  resolver scope。`RTLD_NEXT` 在公开 `weft_dlsym`/`weft_dlsym_with_signature` 中始终无
+  caller link map、返回 `WEFT_ERR_UNSUPPORTED`。未知符号返回 `NULL` 并设置非空
+  `weft_dlerror`；resolver 硬错误和 hostdata 当函数解析保留冲突诊断并失败。
+- `weft_dlsym_with_signature(w, handle, name, signature)`：按名字解析 guest 符号并按
+  `signature` 生成/复用**宿主可直接调用的调用桩**（普通 libffi closure，无架构专用
+  trampoline），返回宿主函数指针。三类 lookup 缓存键隔离：
+  - 显式 handle（键含该 owner handle）；
+  - `RTLD_DEFAULT`/`NULL` 全局查找（键按 entry+signature，不绑定单一 owner）；
+  - 全局伪句柄 `weft_dlopen(w, NULL/"")`（键含伪句柄）。
+  - `handle == NULL`/`RTLD_DEFAULT` 在全局作用域查找；创建前区分 unloading、未映射/
+    不可读地址、无存活 owner、合法 ownerless host symbol（box64 system/callback/hostfunc
+    bridge 与可读宿主符号）及实际 owner handle；hostdata 作为函数解析返回冲突失败。仅
+    当前地址处于真实可读映射不是任意解引用或生命周期保证，调用方需保证 hostdata/stub
+    在合法使用期内有效。
+  - 调用桩按 `(ctx, entry, signature, lookup/owner)` 缓存且线程安全；重复查询在有效期
+    内语义一致；目标库/上下文最终关闭成功后对应桩释放/失效，再次调用属 UB；关闭失败且
+    目标仍有效时既有桩保持有效。
+  - 拒绝非法签名、`_Complex`、静态 `V` 变参签名与任何 `A` 参数（返回 `NULL`/
+    `WEFT_ERR_UNSUPPORTED`）；创建前拒绝 unloading/已卸载/未映射不可读 entry。
+- `weft_method_stub(w, signature, entry)`：针对给定 guest 入口 `entry` 和签名生成/复用
+  宿主可调用桩（键为 `(ctx, entry, signature, owner_handle)`；无 owning handle，记为
+  `owner_handle=NULL`，不同入口即使同签名也不串用）。无 handle 的 stub 仅随内部
+  signature ops 变更/全局失效或上下文卸载失效；失效后需重新调用 `weft_method_stub` 获取
+  新桩。线程安全；卸载/失效后旧桩指针立即失效，再调用属调用方 UB。
+- **调用桩资源模型**：每个 stub 使用普通 per-stub libffi closure；签名解析、CIF/类型树
+  按内容指纹缓存并引用计数（当前实现为 64 项 LRU、key 上限 16 KiB，锁外创建、锁内发布，
+  并发 miss loser 在锁外释放；注销/上下文卸载清空缓存）。失效/最终关闭成功后直接释放
+  closure、签名解析结果、类型树引用和记录，不设永久 trampoline/共享 closure 槽池、
+  RWX 内存或永久容量上限；成功后再次调用旧指针属 UB。
+- `weft_dlinfo(w, handle, request, arg)`：支持 `RTLD_DI_LINKMAP`（通过 `arg` 返回链接
+  映射信息）；其它不支持请求返回 `WEFT_ERR_UNSUPPORTED`；全局伪句柄无 link map 返回
+  `WEFT_ERR_UNSUPPORTED`；未知句柄返回错误。
+- `weft_dlerror(w)`：返回该线程最近一次错误文本（只读、由引擎管理生命周期），无错误时
+  返回 `NULL`；读取后清除该线程对应错误槽。错误文本线程局部隔离。
 
-**引用计数示例**：同一库连续 `dlopen` 两次，`dlclose` 一次后仍保持加载、符号可查；第二次 `dlclose` 后按卸载规则释放，随后可重新 `dlopen` 并重新执行构造。
-
-上下文 closing/卸载期间，loader API 入口在无锁 pin 阶段失败并返回 `WEFT_ERR_BUSY`（返回指针的 API 返回 `NULL` 并写入 closing/busy 错误）；正常执行期间每个 loader 操作持活动 pin，手柄的 `dlsym`/`dlinfo`/`dlclose` 在解锁调用引擎前取得 in-flight/closing claim 并在重新加锁后复核状态，避免并发关闭/重复关闭已关闭句柄。
+**引用计数示例**：同一库连续 `dlopen` 两次，`dlclose` 一次后仍保持加载、符号可查；第二
+次 `dlclose` 后按卸载规则释放，随后可重新 `dlopen` 并重新执行构造。
 
 ### 3.3 `weft_dlsym` 原始地址警告
 
-> **重要**：`weft_dlsym` 返回的是 **guest x86_64 地址**（guest 地址空间中的符号地址），**不是宿主 LoongArch64 可调用函数指针**。宿主直接调用它会导致跳转到错误指令/崩溃。
+> **重要**：`weft_dlsym` 返回的是 **guest x86_64 地址**（guest 地址空间中的符号地址），
+> **不是宿主 LoongArch64 可调用函数指针**。宿主直接调用它会导致跳转到错误指令/崩溃。
 
 需要从宿主调用 guest 函数时，必须使用：
 
 - `weft_dlsym_with_signature(w, handle, name, signature)`，或
 - `weft_method_stub(w, signature, entry)`（当已有 guest 入口地址时）。
 
-两者返回可在宿主侧像普通 C 函数指针一样调用的桩，由 ABI 编组层完成 LoongArch64 ↔ x86_64 转换。
+两者返回可在宿主侧像普通 C 函数指针一样调用的桩，由 ABI 编组层完成 LoongArch64 ↔
+x86_64 转换。
 
 ### 3.4 宿主函数/数据注册与回调
 
@@ -268,34 +438,98 @@ int weft_unregister_hostfunc(weft_ctx *w, const void *entry, const char *name);
 
 语义：
 
-- `weft_register_hostfunc(w, entry, name, signature)`：注册宿主函数 `entry`（非 NULL），导出名字 `name`（非空）和签名 `signature`（合法签名）。引擎建立 x86 bridge 与宿主指针映射（`AddBridge` + `addAlternate`），使 guest 使用原始宿主函数指针或按名字解析都能调用到宿主管线。参数/返回值由**通用 callback dispatcher** 按解析后的 NBL 签名在 x86_64 与 LoongArch64 之间编组。
-  - **dispatcher 强制与安全白名单**：公共注册路径总会安装通用 dispatcher（`set_callback_dispatcher`）。若直接调用引擎层 `weft_engine_make_callback_bridge()` 而没有安装 dispatcher，则仅显式安全标量白名单 `iFi`、`iFii`、`dFd`、`dFdd` 允许通过对应的直接 C 签名调用实现；其它签名（包括 `iFS`、`iFb`、`iFI`、结构体/聚合体/复杂签名）明确失败（`NULL` + 错误），不创建 bridge。
-  - 已删除“把 NBL 签名字符串直接当 box64 原始 wrapper 名查表调用”的 fallback；**NBL 签名字母与 box64 wrapper 命名空间不互换**。尤其 `iFS`/`iFb`/`iFI` 不得被解释成 `FILE*`/XCB 等特殊 wrapper（不会调用 `io_convert`/XCB 转换）；hostfunc 的 `iFS` 应通过通用 dispatcher 按 `int (uint16_t)` 正常编组。
-  - 清除 dispatcher 后（`set_callback_dispatcher(e, NULL, NULL)`）新建 bridge 被拒绝；已存在的 bridge 在调用时若既无 dispatcher 又不在白名单则安全失败并写诊断。
-- `weft_register_hostfunc_with_callback(...)`：用于变参宿主函数。固定签名需以 `V` 或单个尾部 `A` 表示变参（不可 `V` 与 `A` 混用）；调用时引擎调用宿主回调 `c_entry`（`c_signature` 需解析为 `vFpp` 形态；运行时签名回调返回完整 NBL 签名如 `iFiii`/`vFppp`，不能只给参数部分或带尾部 `V`——运行时返回尾部 `V` 时解析返回 `WEFT_ERR_SIGNATURE`/明确不支持，**不调用宿主函数**），再按该签名编组并调用 `entry`。`ctx` 为最后一个命名固定参数值。
-- `weft_register_hostfunc_with_callback_arg(...)`：从某个固定参数（如格式字符串）推导变参签名；`callback_arg_index` 是命名固定参数的 0-based 索引（尾部 `A` 本身不计入），引擎调用 `c_entry`（`ctx` 为对应固定参数值）获取完整运行时签名并按 `va_list`/变参规则执行。尾部 `A` 的 guest x86_64 va_list 会转换为宿主原生 va_list；当前宿主 va_list 镜像仅支持 **LoongArch64**（编译期断言 `sizeof(va_list)==8` 且 `_Alignof(va_list)==8`，对齐/布局不匹配或非 LoongArch64 平台在调用宿主前返回 `WEFT_ERR_UNSUPPORTED`/明确错误，不调用宿主函数），标量/指针/整数/浮点（提升后）按 8 字节槽写入；聚合体与 `long double` 在 va_list 内返回 `WEFT_ERR_UNSUPPORTED`。缓冲区按 `n` 个声明槽 + **1 个额外 8 字节哨兵槽**分配（上界 `WEFT_SIG_MAX_ARGS` 并检查 `n*8` 溢出），宿主多读一个 `va_arg` 落在哨兵槽内而非越界；更多越界或错误 runtime 签名仍为未定义/不支持场景。`with_vaargs_policy` 的 NULL 终止策略仅支持 `'p'`。
-- **宿主回调 CIF/类型树缓存**：固定签名以及 runtime `V`/A-tail 回调的 libffi CIF/类型树按完整 ret + promoted 参数类型指纹（含 `nargs`/`nfixed`，覆盖嵌套 struct/union/array）缓存；缓存有界（LRU 64 项、key 上限 16 KiB），线程安全，类型树由 CIF 深拷贝自持（不引用 registry AST 生命周期）。miss 时解析/类型树/`ffi_prep_cif*` 在缓存锁外构建，锁内复核并发布（清空/失效 generation 变化时丢弃构建结果）；并发 miss loser 正确释放，调用方通过引用计数 pin 正在使用的 CIF。注销 hostfunc、context destroy/unload/代际切换会清空/失效缓存；fork 子进程 `after_fork` 重置锁并丢弃继承的缓存条目（父进程缓存不受影响）；极端超限/构建失败时安全回退为不缓存路径或返回原错误，不泄漏类型树。
-- `weft_register_hostfunc_with_vaargs_policy(...)`：按策略处理变参，如 `WEFT_VAARGS_NULL_TERMINATED`：指针参数列表以 NULL 结束；`vaargs_type` 指定变参元素类型字符，但当前仅接受 `'p'`（其它类型在注册阶段返回 `WEFT_ERR_UNSUPPORTED`，不创建条目/bridge）；`include_terminator` 控制是否把终止符计入/传递（0/1）。非法策略/类型返回错误。
-- `weft_register_hostdata(w, addr, name)`：注册数据符号地址 `addr`（非 NULL）与名字 `name`（非空）；仅参与 guest 数据符号/GOT 重定位。**hostdata 不可调用**，若 guest 尝试把该地址作为函数调用应产生明确失败/诊断而不是跳转执行。通过 `weft_dlsym_with_signature` 对 hostdata 地址创建 stub 时，ownerless hostdata 判定须在 `dladdr` 之后由 `/proc/self/maps` 确认为真实可读映射（支持 `weft_load` 后新增 mmap/malloc；未映射或 `PROT_NONE` 拒绝），该检查只代表考察时刻映射可读，不是任意解引用/生命周期保证。
-- **注册契约（registry 与公共 callback 注册统一）**：
-  - 注册身份为 `(name, kind, entry, signature 及 callback/vaargs metadata)`；metadata 是身份的一部分。
-  - **重复注册复用**：同 `name` + 同 `entry` + 同 `signature` + 相同 metadata 成功复用现有 active 条目（底层 `*_ex` 注册接口原子返回 `created=0`）；返回条目身份不变。
-  - **冲突（仅针对现有 active 条目）**：与现有 active 条目冲突时——同一 `name` 对应不同 `kind`/`entry`/`signature`，或同一指针以不同 `signature`/`kind` 注册——返回 `WEFT_ERR_CONFLICT` 且不产生可见副作用；重复注册时追加/修改/省略 metadata 与现有条目不一致同样返回 `WEFT_ERR_CONFLICT`。tombstone 条目不参与冲突检查，不阻止不同 signature/kind 重新注册。
-  - **别名与 token 权威模型**：同一指针 + 同一 `signature`（同一 `kind`）以**不同 name** 注册成功，创建别名条目（`*_ex` 返回 `created=1`）。所有别名共享**同一条 engine bridge 记录**，但每个 registry 别名条目拥有各自独立 token；engine bridge 记录当前保存的 dispatch token 指向某个当前活跃别名。注册、注销或重试时在无 callback 锁状态下将该 engine token 重定向到 registry 权威 token（并发重复注册以 registry write-once `set_bridge` 已发布的 token 为权威，失败方在释放 `cb_lock` 后调用 `make_bridge` 将 engine 记录重定向回该权威 token 并确认成功）；注销别名时若仍有其它同 entry+signature 的 active 别名，只重定向到存活别名的 token 并保持 bridge 有效，最后一个别名注销才 invalidate/tombstone bridge。别名 guest 指针在任一别名仍存活时继续可用。
-  - **hostfunc/hostdata 共享名称命名空间**：同一 name 不能同时是函数和数据；函数/数据解析 kind 不匹配返回 `WEFT_ERR_CONFLICT`。
-  - **Tombstone / prune / 延迟回收**：注销/clear 只把条目标记 `valid=0`（tombstone）而不立即释放；tombstone 对注册复用与冲突检查均不可见（不阻止同名/同指针/同签名或不同 signature/kind 的重新注册），重新注册会创建新的 active 条目（`created=1`），旧 token 查找仍可安全失败诊断但对象保留到 `prune()`/`destroy()` 摘除；`prune()`/`destroy()` 摘除条目并等最后一个读者引用释放后回收，旧 token 在 prune 后返回 `WEFT_ERR_NOT_FOUND`，token 永不重用。
-  - **注册原子性与失败回滚**：registry 在同一写锁内完成冲突检查、复用/创建与 `created` 归属判定；`weft_hostfunc_register*` 的绑定/engine bridge 创建失败只回滚本次原子创建且**仍未发布**（`guest_bridge`/`token` 均未设置）的条目（等价 `weft_registry_unregister_if_unbound`），绝不注销并发线程已发布的同名条目；并发重复注册均成功时，engine token 经锁外重定向后必须与 registry 已发布权威 token 一致，随后通过 bridge 的实际分发必须成功。
-  - 无效参数（NULL `w`/`entry`/`addr`、空 `name`、非法签名）返回 `WEFT_ERR_INVALID`/`WEFT_ERR_SIGNATURE` 且不写入注册表；注册表使用读写锁保护，允许 guest 执行期间并发查询与其它线程注册/注销其它符号。
-- `weft_unregister_hostfunc(w, entry, name)`：注销匹配 `entry+name` 的函数条目（未找到返回 `WEFT_ERR_NOT_FOUND`）。注销后：
-  - 后续按名字的符号解析不再命中已注销条目（缺失则明确失败，不回退到已注销入口）；
-  - 旧 bridge **不立即释放**，而是标记失效（tombstone），防止 guest/JIT 缓存悬空访问（UAF）；guest 保留旧指针调用时得到安全失败/可诊断错误（并写 `weft_dlerror`），不产生 SIGSEGV；engine bridge 记录在卸载/cleanup 完成且无在途调用后回收；最终卸载批 `unloading` 隔离期间同路径 dlopen/`AddNeededLib` fail-closed 返回 `NULL`，符号查找跳过 unloading ELF，无关 handle/路径仍可用；
-  - 注销一个 hostfunc 或关闭无关库不影响其它仍有效 hostfunc/stub；同指针别名场景按上述别名规则处理；
-  - 引擎卸载或相关库卸载后，关联注册状态与缓存被清理；之后重新 `weft_load` 可正常使用。
-- **回调失败/注销/清理的返回值语义（含 x87）**：
-  - 已 tombstone 的 hostfunc、缺少 dispatcher 且不在安全白名单的 bridge、或 dispatcher 返回非 `WEFT_OK` 的调用，都走统一安全失败路径：清理通用返回寄存器 `rax`/`rdx` 与 `xmm0`/`xmm1`，写入 `weft_dlerror`，且不调用宿主函数；
-  - 若该 bridge 的返回签名为 x87 类（`D` 标量或精确单 x87 成员的 `H{D}`/`U{D}`/嵌套聚合），失败路径还会使用 guest x87 栈语义压入零返回值（`ST(0)=0.0`）并维护 x87 栈槽，避免 guest 看到调用前残留的 `ST(0)`（例如 guest 预置 `fld1`/`st(0)=1.0` 后调用失效的 `DFD` bridge，返回 0）；`H{D i}`/`H{DD}` 等 MEMORY/sret 聚合以及其它非 x87 签名不触碰 x87 栈；
-  - 引擎 cleanup/guest 卸载的 callback 记录失效与在途调用等待遵循 3.1 清理顺序：`weft_engine_cleanup()` lifecycle gate 等待在途 engine call/bridge 退出后再释放 callback 记录，期间新调用安全失败。
-- 生效时机：`RTLD_NOW` 下 hostfunc 应在 `dlopen` 之前注册（重定位立即解析）；`RTLD_LAZY` 下后注册的函数在首次延迟绑定解析时可见（具体以 loader 实现与测试为准，文档建议始终在 `dlopen` 前注册以行为确定）。
+- `weft_register_hostfunc(w, entry, name, signature)`：注册宿主函数 `entry`（非 NULL）、
+  导出名字 `name`（非空）和签名 `signature`（合法签名）。引擎建立 x86 侧可调用 bridge 与
+  宿主地址映射，使 guest 使用原始宿主函数指针或按名字解析都能调用到宿主管线。参数/返回值
+  由通用 callback dispatcher 按解析后的 NBL 签名在 x86_64 与 LoongArch64 之间编组。
+  - **dispatcher 强制与安全白名单**：公共注册路径总会安装通用 dispatcher。若直接调用
+    引擎层 `weft_engine_make_callback_bridge()` 而没有安装 dispatcher，则仅显式安全标量
+    白名单 `iFi`、`iFii`、`dFd`、`dFdd` 允许通过直接 C 签名调用实现；其它签名（含
+    `iFS`、`iFb`、`iFI`、结构体/聚合/复杂签名）明确失败（`NULL` + 错误），不创建 bridge。
+  - 已删除“把 NBL 签名字符串直接当 box64 原始 wrapper 名查表调用”的 fallback；NBL 签名
+    字母与 box64 wrapper 命名空间不互换（例如 `iFS` 是 `int (uint16_t)`，不是 `FILE*`）。
+  - 清除 dispatcher 后新建 bridge 被拒绝（白名单除外）；已有 bridge 调用时若既无
+    dispatcher 又不在白名单则记录诊断并走内部失败路径（不调用宿主函数）。
+- `weft_register_hostfunc_with_callback(...)`：用于变参宿主函数。固定签名需以 `V` 或
+  单个尾部 `A` 表示变参（不可 `V` 与 `A` 混用）；调用时引擎调用宿主回调 `c_entry`
+  （`c_signature` 需解析为 `vFpp` 形态；运行时签名回调返回完整 NBL 签名如 `iFiii`/
+  `vFppp`，不能只给参数部分或带尾部 `V`——运行时返回尾部 `V` 时返回
+  `WEFT_ERR_SIGNATURE`/明确不支持，**不调用宿主函数**），再按该签名编组并调用 `entry`。
+  `ctx` 为最后一个命名固定参数值。
+- `weft_register_hostfunc_with_callback_arg(...)`：从某个固定参数（如格式字符串）推导
+  变参签名；`callback_arg_index` 是命名固定参数的 0-based 索引（尾部 `A` 本身不计入），
+  引擎调用 `c_entry`（`ctx` 为对应固定参数值）获取完整运行时签名并按 `va_list`/变参规则
+  执行。尾部 `A` 的 guest x86_64 va_list 会转换为宿主原生 va_list；当前宿主 va_list 镜像
+  仅支持 **LoongArch64**（编译期断言 `sizeof(va_list)==8` 且 `_Alignof(va_list)==8`；布局
+  不匹配或非 LoongArch64 平台在调用宿主前返回 `WEFT_ERR_UNSUPPORTED`/明确错误，不调用
+  宿主函数）；标量/指针/整数/浮点（提升后）按 8 字节槽写入；聚合体与 `long double` 在
+  va_list 内返回 `WEFT_ERR_UNSUPPORTED`。缓冲区按 `n` 个声明槽 + 1 个额外 8 字节哨兵槽
+  分配（上界 `WEFT_SIG_MAX_ARGS` 并检查 `n*8` 溢出），宿主多读一个 `va_arg` 落在哨兵槽
+  内而非越界；更多越界或错误 runtime 签名仍为未定义/不支持场景。`with_vaargs_policy` 的
+  NULL 终止策略仅支持 `'p'`。
+- **宿主回调 CIF/类型树缓存**：固定签名以及 runtime `V`/A-tail 回调的 libffi CIF/类型树
+  按完整 ret + promoted 参数类型内容指纹（含 `nargs`/`nfixed`，覆盖嵌套 struct/union/
+  array）缓存；当前 LRU 64 项、key 上限 16 KiB，线程安全，类型树由 CIF 深拷贝自持（不
+  引用 registry AST 生命周期）。miss 时解析/类型树/`ffi_prep_cif*` 在缓存锁外构建，锁内
+  复核并发布；并发 miss loser 正确释放，调用方通过引用计数 pin 正在使用的 CIF。注销
+  hostfunc、context destroy/unload/代际切换清空/失效缓存；fork 子进程 `after_fork` 重置
+  锁并丢弃继承条目；极端超限/构建失败安全回退为不缓存路径或返回原错误，不泄漏类型树。
+- `weft_register_hostfunc_with_vaargs_policy(...)`：按策略处理变参，如
+  `WEFT_VAARGS_NULL_TERMINATED`：指针参数列表以 NULL 结束；`vaargs_type` 指定变参元素
+  类型字符，当前仅接受 `'p'`（其它类型在注册阶段返回 `WEFT_ERR_UNSUPPORTED`，不创建
+  条目/bridge）；`include_terminator` 控制是否把终止符计入/传递（0/1）。非法策略/类型
+  返回错误。
+- `weft_register_hostdata(w, addr, name)`：注册数据符号地址 `addr`（非 NULL）与名字
+  `name`（非空）；仅参与 guest 数据符号/GOT 重定位。**hostdata 不可调用**；通过
+  `weft_dlsym_with_signature` 对 hostdata 地址创建 stub 时，需在 `dladdr` 之后确认其位于
+  真实可读映射（支持 `weft_load` 后新增 mmap/malloc；未映射或 `PROT_NONE` 拒绝），该
+  检查只代表考察时刻映射可读，不是任意解引用/生命周期保证；guest 把 hostdata 当函数
+  解析返回冲突错误。
+- **注册契约**：
+  - 注册身份为 `(name, kind, entry, signature 及 callback/vaargs metadata)`；metadata
+    是身份的一部分。
+  - **重复注册复用**：同 `name` + 同 `entry` + 同 `signature` + 相同 metadata 成功复用
+    现有 active 条目（底层 `*_ex` 接口原子返回 `created=0`）；返回条目身份不变。
+  - **冲突**：与现有 active 条目冲突时——同一 `name` 对应不同 `kind`/`entry`/`signature`，
+    或同一指针以不同 `signature`/`kind` 注册——返回 `WEFT_ERR_CONFLICT` 且不产生可见
+    副作用；重复注册时 metadata 不一致同样返回 `WEFT_ERR_CONFLICT`。
+  - **别名**：同一指针 + 同一 `signature`（同一 `kind`）以不同 name 注册成功，创建别名
+    条目（`created=1`）。所有别名共享同一条 engine bridge 记录，各别名有独立 token；
+    bridge 分发 token 指向某个当前活跃别名。注销别名时若仍有其它同 entry+signature 的
+    active 别名，只重定向 token 并保持 bridge 有效；最后一个别名注销才移除/失效 bridge。
+    别名 guest 指针在任一别名仍存活时继续可用。
+  - **hostfunc/hostdata 共享名称命名空间**：同一 name 不能同时是函数和数据；解析 kind
+    不匹配返回 `WEFT_ERR_CONFLICT`。
+  - **立即回收**：注销/clear 立即从注册表移除条目并释放记录（并发读者通过原子引用计数
+    保护到其快照/查询结束），不保留永久失效记录；旧条目在注销后按名字不再可见，重复注册
+    同/不同签名创建新 active 条目。内部兼容 prune 接口为空操作。
+  - **注册原子性与失败回滚**：registry 在同一写锁内完成冲突检查、复用/创建与 `created`
+    归属判定；绑定/engine bridge 创建失败只回滚本次原子创建且仍未发布的条目，不注销并发
+    线程已发布的同名条目。
+  - 无效参数（NULL `w`/`entry`/`addr`、空 `name`、非法签名）返回 `WEFT_ERR_INVALID`/
+    `WEFT_ERR_SIGNATURE` 且不写入注册表；注册表使用读写锁保护，允许合法并发查询、解析与
+    其它线程注册/注销不同符号。
+- `weft_unregister_hostfunc(w, entry, name)`：注销匹配 `entry+name` 的函数条目（未找到
+  返回 `WEFT_ERR_NOT_FOUND`）。注销成功后：
+  - 后续按名字的符号解析立即不再命中已注销条目（缺失则明确失败，不回退到已注销入口）；
+    新加载/重定位的 guest 代码看不到该注册项；
+  - 调用方必须先保证没有在途或后续分发仍使用该回调；注销后旧 bridge/旧 guest 函数指针
+    立即失效，再次调用属调用方 UB，可能崩溃；系统不承诺其可调用、返回安全失败或写诊断；
+    内部 bridge 记录被移除并释放（若仍有其它 active 别名则只重定向 token）；
+  - 注销一个 hostfunc 或关闭无关库不影响其它仍有效 hostfunc/stub；同指针别名按上述规则；
+  - 引擎卸载或上下文清理后关联注册状态与缓存被释放；之后重新 `weft_load` 可正常使用。
+- **回调 dispatch 失败/清理路径（仅内部失败，不改变合法调用结果）**：
+  - 缺少 dispatcher 且不在安全白名单、dispatcher 返回非 `WEFT_OK`（例如状态正在关闭）、
+    或内部记录/参数错误时，调用走内部失败路径：清理通用返回寄存器 `rax`/`rdx` 与
+    `xmm0`/`xmm1`，写 `weft_dlerror` 诊断，且不调用宿主函数；
+  - 若返回签名为 x87 类（`D` 标量或精确单 x87 成员的 `H{D}`/`U{D}`/嵌套聚合），失败
+    路径还会按 guest x87 栈语义压入零 `ST(0)=0.0` 并维护 x87 栈槽；其它 MEMORY/sret
+    聚合及非 x87 签名不触碰 x87 栈；
+  - 该失败路径仅用于内部错误/清理窗口，不是注销后旧指针可继续调用的保证：注销后旧
+    bridge 记录已释放，调用旧指针属 UB。
+- 生效时机：`RTLD_NOW` 下 hostfunc 应在 `dlopen` 之前注册（重定位立即解析）；
+  `RTLD_LAZY` 下后注册的函数在首次延迟绑定解析时可见（具体以 loader 实现与测试为准，
+  文档建议始终在 `dlopen` 前注册以行为确定）。
 
 ### 3.5 符号解析优先级
 
@@ -309,9 +543,15 @@ guest 未定义符号及 GOT/PLT 重定位按以下顺序解析：
 
 解析细节与限制：
 
-- resolver 返回 `WEFT_ERR_NOT_FOUND`（或无地址的 decline）才继续后续 scope；其它负错误为**硬错误**，首次即终止当前重定位并保留 `weft_dlerror` 中的请求符号/库与原因，不继续其它 scope、不 fallback wrapped/emulated；`weft_dlopen` 失败并清理已部分加载的 handle。
-- 仅 `kind == FUNC`（函数/PLT/JUMP_SLOT）应用 hostfunc bridge 的 `getAlternate`；`DATA` 与 `UNKNOWN`（含 guest `dlsym` 命中 hostdata）返回原始数据地址，不改写为函数 bridge；hostdata 作为函数解析返回冲突/明确失败，诊断包含该符号为 hostdata/不可调用。
-- 缺失符号失败诊断同时保留请求库名与符号名（或要求版本）；已知限制：box64 内部 `dlprivate_t.last_msg` 固定 `ERROR_LEN=512` 字节上限（`fb387b49b` 从 128 提升，修复长临时路径截断），超过 512 字节的极长 resolver/库诊断仍会截断，Weft loader 层补充路径/操作上下文。
+- resolver 返回 `WEFT_ERR_NOT_FOUND`（或无地址的 decline）才继续后续 scope；其它负错误
+  为**硬错误**，首次即终止当前重定位并保留 `weft_dlerror` 中的请求符号/库与原因，不继续
+  其它 scope、不 fallback wrapped/emulated；`weft_dlopen` 失败并清理已部分加载的 handle。
+- 仅 `kind == FUNC`（函数/PLT/JUMP_SLOT）应用 hostfunc bridge；`DATA` 与 `UNKNOWN`（含
+  guest `dlsym` 命中 hostdata）返回原始数据地址，不改写为函数 bridge；hostdata 作为函数
+  解析返回冲突/明确失败，诊断包含该符号为 hostdata/不可调用。
+- 缺失符号失败诊断同时保留请求库名与符号名（或要求版本）；已知限制：box64 内部
+  `dlprivate_t.last_msg` 固定 `ERROR_LEN=512` 字节上限，超过 512 字节的极长诊断仍会截断，
+  Weft loader 层补充路径/操作上下文。
 
 ### 3.6 信号转发
 
@@ -319,33 +559,72 @@ guest 未定义符号及 GOT/PLT 重定位按以下顺序解析：
 int weft_handle_signal(weft_ctx *w, int sig, siginfo_t *info, ucontext_t *uc);
 ```
 
-> 头文件使用 `siginfo_t`/`ucontext_t`，调用方若使用严格 `-std=c11` 等模式，需像其它 POSIX API 一样在包含任何系统头前定义 `_POSIX_C_SOURCE=200809L` 或 `_GNU_SOURCE`；Weft 公共头不会自行定义 feature-test macro 污染调用方环境。
+> 头文件使用 `siginfo_t`/`ucontext_t`，调用方若使用严格 `-std=c11` 等模式，需像其它
+> POSIX API 一样在包含任何系统头前定义 `_POSIX_C_SOURCE=200809L` 或 `_GNU_SOURCE`；
+> Weft 公共头不会自行定义 feature-test macro 污染调用方环境。
 
 返回值约定（也适用于 `weft_engine_handle_signal`）：
 
-- `WEFT_SIGNAL_HANDLED` (0)：引擎已处理该信号（例如交给 guest handler 或完成内部故障恢复），调用方不应再转发；
-- `WEFT_SIGNAL_UNHANDLED` (1)：引擎未处理（含非 guest 故障、宿主上下文故障、guest 无 handler 的致命故障），调用方应转发给宿主原有信号处理链；引擎在可诊断时已写入日志/错误；
-- `WEFT_SIGNAL_INVALID` (负值)：参数无效或上下文不可用。
+- `WEFT_SIGNAL_HANDLED` (0)：引擎已处理该信号（例如交给 guest handler 或完成内部故障
+  恢复），调用方不应再转发；
+- `WEFT_SIGNAL_UNHANDLED` (1)：引擎未处理（含非 guest 故障、宿主上下文故障、guest 无
+  handler 的致命故障），调用方应转发给宿主原有信号处理链；引擎在可诊断时已写入
+  日志/错误；
+- `WEFT_SIGNAL_INVALID` (负值)：参数无效、上下文不可用/卸载中，或引擎信号 API 不可用。
 
-用于 `host_dispatch_signal = 1` 模式（或宿主显式转发）：宿主把信号交给 `weft_handle_signal()`，公开函数校验上下文后**只调用引擎 hook**并返回 `WEFT_SIGNAL_HANDLED`/`WEFT_SIGNAL_UNHANDLED`/`WEFT_SIGNAL_INVALID`；引擎未处理返回 `WEFT_SIGNAL_UNHANDLED` 时由调用方/宿主自行转发给原 handler，公开函数内部不会自动调用宿主链，也不会直接走 `SIG_DFL + raise`。`w` 无效/上下文 closing/unloaded 返回 `WEFT_SIGNAL_INVALID`（负值）。
+用于 `host_dispatch_signal = 1` 模式（或宿主显式转发）：宿主把信号交给
+`weft_handle_signal()`，公开函数校验上下文后只调用引擎 hook 并返回
+`WEFT_SIGNAL_HANDLED`/`WEFT_SIGNAL_UNHANDLED`/`WEFT_SIGNAL_INVALID`；引擎未处理返回
+`WEFT_SIGNAL_UNHANDLED` 时由调用方/宿主自行转发给原 handler，公开函数内部不会自动调用
+宿主链，也不会直接走 `SIG_DFL + raise`。
 
-信号所有权、保存/恢复与转发（6.2 已实现）：
+信号所有权、保存/恢复与转发：
 
-- 默认配置（`host_dispatch_signal=0`）初始化时保存并安装 `SIGSEGV`/`SIGBUS`/`SIGILL`/`SIGABRT` 四个同步异常的 engine handler；`host_dispatch_signal=1` 不安装自身 handler、不保存同步异常原 handler。
-- 当 guest 通过 `sigaction`/`signal`/`rt_sigaction` 修改其它（异步）信号时，引擎在首次覆盖前保存宿主原 disposition，安装 guest wrapper 或按 guest 请求直接写入 `SIG_DFL`/`SIG_IGN`，并记录 Weft 最后写入的 disposition（按 native signal `1..MAX_SIGNAL` 表、seqlock 供 handler 无锁读取、配置写入受锁保护）；fork child 复位该锁。
-- 卸载时仅当当前内核 disposition（`sa_flags`、`sa_mask`、`sa_restorer`、handler，含 `SA_SIGINFO + NULL`）与 Weft 最后写入完全一致时才恢复宿主原 disposition；未涉及的 `SIGTERM`/`SIGUSR1` 等保持宿主设置，宿主在 `weft_load` 后自行替换的 handler 不被覆盖；嵌入式 `FreeBox64Context` 不再统一把信号重置为 `SIG_DFL`。
-- **引擎内部 handler 的链式转发与 host_dispatch 回退**：仅引擎内部安装的 handler / `EmitSignal` 在无 guest handler、非 guest 故障或无法处理时调用 `weft_signal_chain_host` 调用宿主原 handler（兼容 crashpad），跳过 Weft 自身 handler 防递归；默认模式优先已保存原 handler，`host_dispatch_signal=1` 优先实时查询宿主当前 disposition（仅 live 为 Weft handler 或查询失败时回退已保存项）；`SA_SIGINFO` handler 始终收到非 NULL `siginfo_t`/`ucontext_t`；普通 handler 按信号调用、`SIG_IGN` 不调用、只有确认 `SIG_DFL` 才解除阻塞后 `raise`，`SA_RESETHAND` 先重置 `SIG_DFL`。公开 `weft_handle_signal` 不走这条内部链式回退，返回 `WEFT_SIGNAL_UNHANDLED` 后由调用方/宿主转发。
-- `EmitSignal`/引擎内部链式 fallback 为宿主 handler 构造合成 `ucontext_t`（`getcontext` 为基底，x86_64 与 LA64 填入 guest PC/RSP/GPR，其他宿主保留合法 host 上下文）；guest `SA_SIGINFO` handler 路径也提供 guest x86_64 `ucontext`（PC/SP 等）。
+- 默认配置（`host_dispatch_signal=0`）初始化时保存并安装 `SIGSEGV`/`SIGBUS`/`SIGILL`/
+  `SIGABRT` 四个同步异常的 engine handler；`host_dispatch_signal=1` 不安装自身 handler、
+  不保存同步异常原 handler。
+- 当 guest 通过 `sigaction`/`signal`/`rt_sigaction` 修改其它（异步）信号时，引擎在首次
+  覆盖前保存宿主原 disposition，安装 guest wrapper 或按 guest 请求直接写入 `SIG_DFL`/
+  `SIG_IGN`，并记录 Weft 最后写入的 disposition（按 native signal 表、seqlock 供 handler
+  无锁读取、配置写入受锁保护）；fork child 复位该锁。
+- 卸载时仅当当前内核 disposition（`sa_flags`、`sa_mask`、`sa_restorer`、handler，含
+  `SA_SIGINFO + NULL`）与 Weft 最后写入完全一致时才恢复宿主原 disposition；未涉及的
+  `SIGTERM`/`SIGUSR1` 等保持宿主设置，宿主在 `weft_load` 后自行替换的 handler 不被覆盖
+  （条件恢复）。
+- **链式转发与 host_dispatch 回退**：仅引擎内部安装的 handler / `EmitSignal` 在无 guest
+  handler、非 guest 故障或无法处理时调用宿主原 handler（兼容 crashpad），跳过 Weft 自身
+  handler 防递归；默认模式优先已保存原 handler，`host_dispatch_signal=1` 优先实时查询宿主
+  当前 disposition（仅 live 为 Weft handler 或查询失败时回退已保存项）；`SA_SIGINFO`
+  handler 始终收到非 NULL `siginfo_t`/`ucontext_t`；普通 handler 按信号调用、`SIG_IGN`
+  不调用、只有确认 `SIG_DFL` 才解除阻塞后 `raise`，`SA_RESETHAND` 先重置 `SIG_DFL`。公开
+  `weft_handle_signal` 不走这条内部链式回退，返回 `WEFT_SIGNAL_UNHANDLED` 后由调用方/
+  宿主转发。
+- `EmitSignal`/引擎内部链式 fallback 为宿主 handler 构造合成 `ucontext_t`（`getcontext`
+  为基底，x86_64 与 LA64 填入 guest PC/RSP/GPR，其它宿主保留合法 host 上下文）；guest
+  `SA_SIGINFO` handler 路径也提供 guest x86_64 `ucontext`（PC/SP 等）。
 - 诊断日志输出 guest PC 对应的 ELF 路径、符号与偏移。
 
-**异步信号安全注意/限制**：
+**异步信号安全边界（公开层与内部边界分层）**：
 
-- **预解析与缓存（6.4 已实现）**：`weft_load` 调用 `weft_signal_forward_resolve()` 预解析并缓存引擎信号转发状态（`READY`/`UNAVAILABLE`）；直接解析失败后的重复调用不会重试 `dlopen`，后续普通 `weft_load`/新的 bridge 解析成功会刷新缓存为 `READY`，不永久阻止 load 重试。`weft_handle_signal` 只读该缓存状态与已解析 bridge 函数表，信号 handler 路径绝不触发 resolve/`dlopen`/重试。
-- `weft_handle_signal` 在参数与上下文有效且状态为 `READY` 的快路径上通过无锁原子 CAS 增加活动 pin（沿用与 unload/closing 相同的状态机）、读取已缓存函数表并转发引擎；不获取普通互斥锁、不分配内存、不 `dlopen`、不做 libc 格式化。活动 pin 与 closing 检查保护卸载并发：最后引用 `weft_unload` 遇在途信号转发返回 `WEFT_ERR_BUSY` 并置 closing，closing/unloaded 状态 pin 失败时安全返回 `WEFT_SIGNAL_INVALID` 并写入固定 TLS 诊断错误。
-- 参数无效/上下文失效/引擎拒绝等错误路径与诊断写入线程局部固定 32 槽文本槽：经 `weft_error_set_text()` → `weft_dlapi_error_set_text()` 有界直接复制到当前线程槽位，不调用 `vsnprintf`/`snprintf`/`sprintf`、不取普通互斥锁、不分配内存、不 `dlopen`；`weft_dlerror` 仍返回非空可读诊断并按既有语义消费。Weft 公共包装的错误路径本身为 async-signal-safe；日志模块和引擎内部诊断的额外输出仍有下述限制。
-- 引擎内部信号保存/恢复布局（seqlock 发布/读取与 `weft_embed_lock` 配置写入）已支持无锁 handler 快路径。6.4/6.10 明确区分：Weft 公开信号转发层（`src/signal/forward.c`、固定 TLS 错误存储与 bridge 缓存）的验证/有效路径无普通锁/无分配/无 `dlopen`/无格式化；以下 **box64/引擎内部边界仍保留为已知风险**，不宣称已消除：box64 真实信号分发路径中的 `thread_get_emu()` 可能获取 `g_thread_reg_lock`（仅公开 `weft_handle_signal` 包装层的无锁快路径不经过该锁）；`weft_embed_active`/`weft_embed_host_dispatch` 普通标志与另一线程 configure/cleanup 的并发生命周期竞态；`weft_signal_chain_host`/guest 信号循环的严格 TSan/seqlock 语义及引擎内部日志/诊断；TSan 平台/工具链覆盖不能作为这些内部路径严格无竞争的证明。不能据公开层 pin 宣称对任意并发 reload/unload 或任意信号 handler 内部路径严格异步信号安全。
-- 日志模块（`log_path` 文件写入）使用互斥锁；诊断日志不保证异步信号安全，不应当在信号 handler 内依赖日志输出。
-- `weft_load` / `weft_unload` / `weft_dlopen` / `weft_dlclose` 等生命周期与加载 API 不是异步信号安全的，不得在信号 handler 中调用；也不应在信号 handler 内调用会打印/格式化日志或触发 guest callback/loader 的路径。
+- **预解析与缓存**：`weft_load` 预解析并缓存信号转发状态（`READY`/`UNAVAILABLE`）；直接
+  解析失败后的重复调用不重试 `dlopen`，后续普通 `weft_load`/新的 bridge 解析成功会刷新
+  缓存为 `READY`，不永久阻止 load 重试。`weft_handle_signal` 只读缓存状态与已解析函数表，
+  信号 handler 路径不触发 resolve/`dlopen`/重试。
+- **公开转发层**：`weft_handle_signal` 验证/有效快路径不获取普通互斥锁、不堆分配、不
+  `dlopen`、不做 libc 格式化，也不做活动 pin 或等待卸载（上下文并发卸载属调用方顺序责任
+  UB；上下文已卸载/无效返回 `WEFT_SIGNAL_INVALID` 并写固定 TLS 诊断）。错误/诊断路径经
+  `weft_error_set_text()` 有界直接复制到线程局部错误槽，不调用 `vsnprintf`/`snprintf`/
+  `sprintf`、不取普通互斥锁、不分配内存。
+- **已知内部边界（不扩大为完全异步信号安全承诺）**：box64 真实信号分发路径中的
+  `thread_get_emu()` 可能获取内部线程/emu 注册锁；`weft_embed_active`/
+  `weft_embed_host_dispatch` 等普通标志与另一线程 configure/cleanup 存在并发生命周期
+  边界；`weft_signal_chain_host`/guest 信号循环的严格 TSan/seqlock 语义未在 box64 内部
+  全路径证明无竞争；日志模块（`log_path` 写锁）与引擎内部诊断不保证异步信号安全。
+  `weft_load`/`weft_unload`/`weft_dlopen`/`weft_dlclose` 等生命周期与加载 API 不是
+  异步信号安全的，不得在信号 handler 中调用；也不应在信号 handler 内调用会打印/格式化
+  日志或触发 guest callback/loader 的路径。不能据公开转发层无锁快路径宣称对任意并发
+  reload/unload 或任意信号 handler 内部路径完全异步信号安全。详见 `docs/architecture.md`
+  7.4 与 `docs/review-findings.md`。
 
 ## 4. 签名语法
 
@@ -384,63 +663,169 @@ int weft_handle_signal(weft_ctx *w, int sig, siginfo_t *info, ucontext_t *uc);
 
 限制与错误：
 
-- `_Complex` 类型 `C1`/`C2`/`C3` **不支持**，解析返回 `WEFT_ERR_UNSUPPORTED` 并给出明确错误信息。
-- 非法签名（缺少 `F`、未知类型字符、未闭合括号、错误数组计数等）不得 abort/崩溃宿主，API 返回 NULL/错误并设置可读 `weft_dlerror`。
-- 顶层数组计数（返回类型或函数参数位置，如 `i2Fi`、`iFi2`）被拒绝并返回 `WEFT_ERR_SIGNATURE`；数组计数只允许用于结构体/联合体成员。
-- `A`（va_list）只允许作为最后一个参数、不可出现多个，也不可与 `V` 混用；`A` 不可作为返回类型。hostfunc 变参注册路径（`with_callback*`）保留尾部 `A` 的 guest va_list → 宿主 va_list 低层能力，不受 host→guest stub 限制影响；但公开 host→guest 调用桩创建入口 `weft_method_stub`/`weft_dlsym_with_signature` 当前在创建阶段拒绝**任何 `A` 参数**（包括尾部 `A`），返回 `NULL` 并记录 `WEFT_ERR_UNSUPPORTED` 错误。
-- `V` 用于 hostfunc 固定签名尾部表示变参；运行时签名回调返回的签名**严格拒绝尾部 `V`**（返回 `WEFT_ERR_SIGNATURE`/明确不支持且不调用宿主），不能依赖 `weft_sig_parse` 对 `V` 的宽松解析。host→guest 调用桩创建入口 `weft_method_stub`/`weft_dlsym_with_signature` 也在创建阶段拒绝静态 `V` 变参签名（返回 `NULL`/`WEFT_ERR_UNSUPPORTED`）。
-- `weft_vaargs_policy`：`WEFT_VAARGS_NULL_TERMINATED` 仅接受 `vaargs_type='p'`，在注册阶段拒绝其它类型并返回 `WEFT_ERR_UNSUPPORTED`；`WEFT_VAARGS_NONE` 要求 `vaargs_type==0`、`include_terminator==0`。
+- `_Complex` 类型 `C1`/`C2`/`C3` **不支持**，解析返回 `WEFT_ERR_UNSUPPORTED` 并给出明确
+  错误信息。
+- 非法签名（缺少 `F`、未知类型字符、未闭合括号、错误数组计数等）不得 abort/崩溃宿主，
+  API 返回 NULL/错误并设置可读 `weft_dlerror`。
+- 顶层数组计数（返回类型或函数参数位置，如 `i2Fi`、`iFi2`）被拒绝并返回
+  `WEFT_ERR_SIGNATURE`；数组计数只允许用于结构体/联合体成员。
+- `A`（va_list）只允许作为最后一个参数、不可出现多个，也不可与 `V` 混用；`A` 不可作为
+  返回类型。hostfunc 变参注册路径（`with_callback*`）保留尾部 `A` 的 guest va_list →
+  宿主 va_list 低层能力，不受 host→guest stub 限制影响；公开 host→guest 调用桩创建入口
+  `weft_method_stub`/`weft_dlsym_with_signature` 当前在创建阶段拒绝任何 `A` 参数（包括
+  尾部 `A`），返回 `NULL` 并记录 `WEFT_ERR_UNSUPPORTED` 错误。
+- `V` 用于 hostfunc 固定签名尾部表示变参；运行时签名回调返回的签名严格拒绝尾部 `V`
+  （返回 `WEFT_ERR_SIGNATURE`/明确不支持且不调用宿主）；host→guest 调用桩创建入口也在
+  创建阶段拒绝静态 `V` 变参签名（`NULL`/`WEFT_ERR_UNSUPPORTED`）。
+- `weft_vaargs_policy`：`WEFT_VAARGS_NULL_TERMINATED` 仅接受 `vaargs_type='p'`，在注册
+  阶段拒绝其它类型并返回 `WEFT_ERR_UNSUPPORTED`；`WEFT_VAARGS_NONE` 要求
+  `vaargs_type==0`、`include_terminator==0`。
 - 布局按 x86_64 SysV ABI；无法支持的布局组合明确返回不支持错误，不静默错误调用。
-- `D` 在 x87 80-bit 与宿主 binary128 边界按值转换，处理 NaN/Inf/-0/舍入；NaN quiet(bit62↔binary128 frac bit111)/signaling/payload(bits0..61↔bits49..110) 对称保留，binary128 被丢弃的低 49 位 payload 折叠到 x87 sticky bit0 且防止 sNaN 退化为 Infinity。直接 `D` 标量参数/返回值支持；含 `long double` 的聚合体（如 `H{D}`）在 host stub/ffi/va_list 转换路径返回 `WEFT_ERR_UNSUPPORTED`（不做静默位拷贝），但 guest→host 回调 dispatcher 对 x87 返回类（`D`/`H{D}`/`U{D}`/嵌套单 x87 成员）支持经 `x87_ret` 传回，失败/注销路径压入零 `ST(0)` 并保持 x87 栈槽；`H{D i}`/`H{DD}` 等非 x87 类聚合（MEMORY/sret）不误推 x87 栈。
-- **x87 返回值直出与精度**：宿主→guest `weft_engine_call` 在 `DynaCall` 返回后、恢复外层 emu 上下文前直接从 ST(0) 读取 raw x87（`fpu_st_get_raw`）写入 `regs->x87_ret`（LE 10 字节 + 6 字节零 padding）；空栈、ST0 tag 无效、执行错误或 lazy-PLT abort 时返回 16 字节全零；有效 `e`/`regs` 路径在 `entry==NULL` 等早期失败检查前清零 `regs->x87_ret`，而 `e==NULL` 或 `regs==NULL` 因无法安全写入而在清零前直接返回错误。不再生成宿主堆 x86 thunk、不改写返回地址、不依赖 r14/r15。`HAVE_LD80BITS` 宿主按 `C87_PC` 24/53/64-bit 与 `C87_RD` 舍入，`fpu_st_set_ld_exact`/`fpu_st_set_double`/`fpu_st_set_raw` 保持精确/raw 语义；非 LA 10 字节路径改为按 x87 位域显式数值编码/解码（有限值经 `fpu_ld80_encode`），不再对 `STld.ld`/host `long double` 裸 `memcpy` 10 字节。
+- `D` 在 x87 80-bit 与宿主 binary128 边界按值转换，处理 NaN/Inf/-0/舍入；NaN
+  quiet/signaling/payload 位对称保留，binary128 被丢弃的低 payload 位折叠到 x87 sticky
+  bit0 且防止 sNaN 退化为 Infinity。直接 `D` 标量参数/返回值支持；含 `long double` 的
+  聚合体（如 `H{D}`）在 host stub/ffi/va_list 转换路径返回 `WEFT_ERR_UNSUPPORTED`（不做
+  静默位拷贝），但 guest→host 回调 dispatcher 对 x87 返回类（`D`/`H{D}`/`U{D}`/嵌套
+  单 x87 成员）支持经 `x87_ret` 传回，失败路径压入零 `ST(0)` 并保持 x87 栈槽；
+  `H{D i}`/`H{DD}` 等非 x87 类聚合（MEMORY/sret）不误推 x87 栈。
+- **x87 返回值直出与精度（含已知非目标）**：宿主→guest `weft_engine_call` 在 `DynaCall`
+  返回后、恢复外层 emu 上下文前直接从 ST(0) 读取 raw x87（`fpu_st_get_raw`）写入
+  `regs->x87_ret`（LE 10 字节 + 6 字节零 padding）；空栈、ST0 tag 无效、执行错误或
+  lazy-PLT abort 时返回 16 字节全零。不生成宿主堆 x86 thunk、不改写返回地址、不依赖
+  r14/r15。`HAVE_LD80BITS` 宿主按 `C87_PC` 24/53/64-bit 与 `C87_RD` 舍入；
+  `fpu_st_set_ld_exact`/`fpu_st_set_double`/`fpu_st_set_raw` 保持精确/raw 语义。LA64
+  `!HAVE_LD80BITS` 下 box64 以 raw 80-bit 缓存 + host binary128 实现算术与精度/舍入，
+  LA64 dynarec 对 x87 指令回退解释器以保证精度（性能取舍）。已知非目标：不追求完整
+  x87 指令语义/异常标志/transcendental/legacy raw 清理；`HAVE_LD80BITS` 数值转换路径会把
+  宿主 long double NaN 规范化（保留符号，但不保留 signaling/payload 位）；未拥有的若干
+  legacy 文件仍有 raw 10 字节拷贝待后续统一清理（详见 `docs/architecture.md` 4.1）。
 
-## 5. 内部引擎 API（概要）
+## 5. 内部接口与实现边界（非公开 ABI）
 
-`include/weft_engine.h` 定义供 `libweft.so` 使用的引擎层，不属于面向应用的主 API：
+以下内容供维护/集成参考，不构成面向应用的公开契约；公开 `libweft.so` 仅导出
+`include/weft.h` 中约定的 16 个 `weft_*` 符号（`weft.map` 逐项白名单 + `local: *;`），
+其余内部符号不进入公开 ABI。
 
-- `weft_guest_regs`：完整 guest 寄存器现场（通用寄存器、`rip`、`rflags`、`xmm[16][2]`）。
-- `weft_engine_config`：与 `weft_config` 对应字段，尾部同样包含 `struct_size` 与 `abi_version`（`WEFT_ABI_VERSION=1`）；显式结构必须匹配当前 ABI，`weft_engine_init(NULL)` 自动填默认值。保持原有 13 个 `weft_engine_*` 导出，**不新增** `weft_engine_abi_version` 符号；ABI 版本通过配置字段握手。
-- `weft_engine_init(const weft_engine_config *cfg, weft_engine **out)` / `weft_engine_cleanup(weft_engine *e)`。`libweft.so` 通过集中式 engine bridge（`src/api/engine_bridge.c`）解析并缓存完整 13 函数表：成功解析后进程期不再重复 `dlopen`；解析失败不永久缓存，后续 load 可重试；已解析后替换磁盘上的 `libweft-engine.so` 不保证生效。
-- `weft_engine_dlopen/dlsym/dlclose/dlinfo/dlerror`：底层加载接口。
-- `weft_engine_call(weft_engine *e, void *entry, weft_guest_regs *regs)`：按寄存器上下文执行 guest 入口。
-- `weft_engine_make_callback_bridge(weft_engine *e, const void *host_entry, const char *signature, uint32_t token)`：生成宿主函数指针的 guest 可调用 bridge。需要已安装通用 dispatcher；无 dispatcher 时仅上述 `iFi`/`iFii`/`dFd`/`dFdd` 显式安全白名单可用，其余返回 `NULL` 并写 `dlerror`（不再查 box64 wrapper 表）。同 host_entry+signature 的活跃 bridge 可复用并对齐别名注册的 token 归属；失效记录保留安全 tombstone，后续同 entry+signature 注册可重新激活（换签名冲突）。
-- `weft_engine_set_symbol_resolver`：已实现的符号解析 hook（回调原型见 `weft_engine_symbol_resolver_fn` / `weft_symbol_kind`：FUNC/DATA/UNKNOWN；仅 FUNC 命中后应用 `getAlternate` bridge，DATA/UNKNOWN 保留原始地址且 UNKNOWN 命中 hostdata 不改写；非 NOT_FOUND 硬错误立即终止重定位并保留诊断，不 fallback 其它 scope）。
-- `weft_engine_set_callback_dispatcher` / `weft_engine_invalidate_callback_bridge`：宿主回调通用 dispatcher 注入与 bridge 失效（4.5/4.7 使用；X87 返回通过 `WEFT_ENGINE_CALLBACK_X87_RETURN` 标志与 `x87_ret` 传回）。失败/失效回调按返回签名清理通用/SSE 返回寄存器，并仅对精确单 x87 返回类（`D`/`H{D}`/`U{D}`/嵌套单 x87 成员）压入零 `ST(0)` 维护 x87 栈槽；非 x87 的 MEMORY 聚合不触碰 x87 栈。`weft_engine_cleanup()` 在释放 callback 记录前等待在途 engine call/bridge 退出。
-- `weft_engine_handle_signal(weft_engine *e, int sig, siginfo_t *info, ucontext_t *uc)`：引擎信号处理（返回值见 3.6）。
-- **内部 ops quiesce 契约**：`weft_api_signature_set_ops/clear_ops/ctx_destroy` 与 `weft_dlapi_set_ops/clear_ops/error_destroy`（以及 loader teardown 对 `clear_ops` 的调用）会阻断新 hook 拷贝并等待所有已拷贝在途 ops hook 退出（`active_ops` 归零）后才清理/返回，因此调用方可在这些调用返回后安全释放/毒化 `ops.user`；hook 执行期间不得在同线程重入对应的清理 API（否则会自等待）；fork child 会复位继承的 quiesce 计数避免死锁。
+- **引擎层**：`include/weft_engine.h` 定义供 `libweft.so` 使用的 `libweft-engine.so` 内部
+  接口（init/cleanup、dlopen/dlsym/dlclose/dlinfo/dlerror、call、
+  make_callback_bridge、set_symbol_resolver、set_callback_dispatcher、
+  invalidate_callback_bridge、handle_signal）。`weft_engine_config` 与 `weft_config` 同样
+  携带 `struct_size`/`abi_version` 握手，可选尾部字段仅用于核心注入策略回调与受控 guest
+  内存写/保护回调。`libweft-engine.so` 是内部实现库，导出由显式允许列表控制（当前列表含
+  13 个接口，但不再作为不可变的固定数量 ABI；私有协议演进时同步允许列表与文档）。
+- **私有协议与确定性加载**：`include/weft_engine_protocol.h` 定义版本化私有请求头
+  （`WEFT_ENGINE_PROTOCOL_VERSION=2`）与类型化请求结构（如 `FIND_OWNER`），取代魔数
+  `dlinfo` 请求与重复结构体。`libweft.so` 与 `libweft-engine.so` 必须由同一 Weft 版本/
+  协议版本成对构建并部署（同目录 `$ORIGIN` 确定性加载；不混合构建，不支持旧 root +
+  新 engine 或反向兼容）。引擎通过 `dladdr` 实时库路径推导 `$ORIGIN`，不使用弱符号或
+  通用 `dlopen("libweft-engine.so")` 搜索回退，不受宿主 `LD_LIBRARY_PATH` 劫持；已解析后
+  进程期缓存函数表，替换磁盘引擎文件不保证生效。构建选项 `WEFT_PREBUILT_ENGINE` 与
+  `WEFT_SKIP_ENGINE_BUILD` 见 `docs/architecture.md` 与 `docs/packaging.md`。
+- **内部 callback/信号/线程钩子**：`weft_engine_make_callback_bridge` 同
+  `host_entry+signature` 活跃记录可复用，别名注册/注销时重定向 dispatch token；失效时
+  移除并释放记录（调用旧 bridge 属 UB）。引擎内部失败/失效路径仍清理通用/SSE 返回寄存器
+  并对 x87 返回类维护零 `ST(0)`，但这不是旧指针继续可调用的保证。`weft_engine_call` 在
+  嵌套调用时保存/恢复完整 guest 状态（含 x87/MMX/MXCSR、段/TLS、deferred signal 队列），
+  顶层调用保留 guest 进程级状态；guest 栈帧使用 guarded per-thread guest 栈并校验栈参数
+  边界。内部 ops hook 的 set/clear/destroy 会在返回前等待已拷贝 hook 退出，调用方可随后
+  释放 `ops.user`；该内部 quiesce 只用于 hook 生命周期，不是上下文/库卸载协议。
+- **实现资源与已知限制**：
+  - 单例持久 handle 地址在 reload 后复用，不提供永久 ABA/generation-token 区分；
+  - 错误存储为每线程全局/上下文两个固定槽，事件日志/log_path、生命周期与加载 API 不是
+    异步信号安全；
+  - box64 `addAlternate` 无删除接口：同一 host_entry 注销后重新注册同签名会新建 bridge，
+    但 box64 全局 alternate 映射可能仍把原始 host_entry 路由到已释放的旧 bridge brick，
+    调用该残留路径属调用方 UB；同 host_entry 换签名因 alternate 无法替换而返回冲突。
+    该映射残留属实现层限制，不构成旧桥可调用保证；
+  - 信号内部路径与 `thread_get_emu`/宿主 handler 共存边界见 3.6；
+  - x87 未覆盖语义、LA64 回退解释器性能取舍、legacy raw 清理见 4 节与
+    `docs/architecture.md`；
+  - 32 位线程栈校验仅在 `BOX32=ON` 编译级与代码路径验证，仓库无 32 位 guest 运行时
+    fixture；
+  - task 8 最终全量验收矩阵见 `docs/testing.md` 与 `docs/acceptance.md`。
 
 ## 6. 内存、所有权与安全边界
 
-- **共享地址空间（非安全沙箱）**：guest 与宿主运行在**同一 Linux 进程地址空间**，guest 代码可访问进程可访问的内存。Weft 的限制用于防止 guest 经 libc/syscall 路径**误伤宿主映射**，**不是安全沙箱或恶意代码隔离边界**，不可用于运行不受信任的任意 guest 代码；需要恶意代码隔离时必须使用独立进程/独立地址空间（容器、namespace、seccomp 或 VM 等宿主侧隔离属于部署建议，Weft 未实现也不承诺这些隔离）。
+- **共享地址空间（非安全沙箱）**：guest 与宿主运行在同一 Linux 进程地址空间，guest
+  代码可访问进程可访问的内存。Weft 的限制用于防止 guest 经 libc/syscall 路径误伤宿主
+  映射，不是安全沙箱或恶意代码隔离边界，不可用于运行不受信任的任意 guest 代码；需要
+  恶意代码隔离时必须使用独立进程/独立地址空间。
 - **检查范围与拒绝行为**：
-  - `mmap`/`mmap64`/`mremap` 的 `MAP_FIXED`/`MAP_FIXED_NOREPLACE`/`MREMAP_FIXED` 经 `guestmem_guest_mmap_fixed_allowed` 检查，不得覆盖宿主已有映射（`MEM_*`/host/共享/堆/栈/libc/ELF 等）；`mprotect`/`munmap`/`mremap` 经 `guestmem_guest_memory_allowed` 检查 guest owned/逻辑保护范围；越界/冲突请求明确失败（guest libc/syscall 路径主要返回 `EPERM`/`EINVAL`；内部纯策略 helper `weft_memory_mmap_fixed_decision` 用 `WEFT_ERR_CONFLICT` 表示 host overlap），不静默成功，不改变宿主映射内容/权限。已有回归：`memory.map_fixed_anon`、`memory.map_fixed_file`、`memory.map_fixed_host_heap_libc`、`memory.guest_alloc`、`memory.premap_aslr`。
-  - `madvise`/`posix_madvise` 仅允许 guest 自有区域（`guestmem_guest_memory_allowed`/owned/逻辑保护）；宿主私有匿名映射、宿主共享映射、堆/栈/libc、ELF 或 box64 内部 `MEM_*` 区域在调用 host `madvise`/清零前即拒绝（`EPERM`/`EINVAL`），不修改内容。未知 advice、未按 guest 4 KiB 对齐、`length==0` 且未知 advice 返回 `EINVAL`；`length==0` 且已知 advice 成功。当前 LoongArch64 16 KiB 宿主页下 `MADV_DONTNEED`/`MADV_DONTNEED_LOCKED` 对 guest 4 KiB 页逐页两阶段校验（owned/逻辑保护、非 ELF/file、私有匿名可写或共享 guest 映射）：混合 file/ELF 或只读/未跟踪页整段拒绝、不部分破坏；共享 guest 映射按 native 语义保留内容不清零（返回成功，不执行 memset），仅确认的私有匿名可写 guest 页执行清零；`memory.madvise_host_*`、`memory.madvise_guest_allowed`、`memory.madvise_guest_edges` 覆盖。
-  - `brk` arena 以 `PROT_NONE` 预留，按 16 KiB 宿主页随 brk 增长增量 `RW`/收缩回收 `PROT_NONE`；页保护变更在 `mutex_mmap -> mutex_prot` 下分两阶段：第一阶段逐页 `mprotect` 并记录原 host 保护，仅在全部页 `mprotect` 成功后第二阶段统一提交保护树（`mapallmem`/`memprot`/`memprot_guest`）并更新 `guest_brk_cur`；任一失败则逆序恢复已改页的 host 保护并返回错误，保护树与当前 brk 保持不变（无需回滚树）。仅改精确 brk 页，跳过被 guest `MAP_FIXED`/重映射页、线程栈与 ELF 映射；越出当前 brk 读写触发受控 SIGSEGV（`memory.brk_oob_*`/`memory.brk_shrink_guard_*`/`memory.brk_fixed_remap_shrink`）。
-  - **4 KiB 宿主页跨平台限制**：当前代码在宿主页 4 KiB 时 `MADV_DONTNEED` 分支仍直接调用 host `madvise`（仅经过区间允许检查，未做 16 KiB 分支的逐 guest 页私有/共享/ELF 二次校验）。当前主平台为 LoongArch64 16 KiB 宿主页；若后续支持 4 KiB ARM64 等平台，必须先统一逐页两阶段校验并补跨页回归。
-- **TOCTOU/共享地址空间限制**：`guestmem` 记账、保护树、`/proc/self/maps` 读取以及内核 `mmap/mprotect/munmap/madvise` 操作不是同一原子事务；多线程 guest 并发执行 `mmap`/`madvise`/`munmap`/`mprotect`/`mremap` 或修改同一范围保护/重映射时，检查与操作之间存在 TOCTOU 窗口。`MAP_FIXED` 保护有回归覆盖，但不构成安全边界；恶意 guest 可直接读写共享地址空间中的宿主可访问内存，不能依赖本 API 的边界检查抵御恶意代码。
-- **分配器所有权**：guest 通过 guest 堆/分配器返回的指针（如 `FreeStr` 返回的字符串）必须由对应 guest 分配器释放（guest `free`），不可用宿主 `free` 释放；宿主分配并传给 guest 的内存按同样原则管理。
-- **`inout` 指针**：guest 传入的指针仅在调用期间有效；跨回调/异步线程使用时调用方需保证生命周期。
-- **错误与诊断**：错误文本线程局部（固定 32 槽 TLS，含信号安全固定文本入口）；崩溃诊断日志包含 guest PC、所属 ELF 路径、符号与偏移，但日志/生命周期 API 本身不是异步信号安全的。
+  - `mmap`/`mmap64`/`mremap` 的 `MAP_FIXED`/`MAP_FIXED_NOREPLACE`/`MREMAP_FIXED` 检查
+    不得覆盖宿主已有映射（`MEM_*`/host/共享/堆/栈/libc/ELF 等）；`mprotect`/`munmap`/
+    `mremap` 检查 guest owned/逻辑保护范围；越界/冲突请求明确失败（guest libc/syscall
+    路径主要返回 `EPERM`/`EINVAL`；内部策略 helper 以 `WEFT_ERR_CONFLICT` 表示 host
+    overlap），不静默成功，不改变宿主映射内容/权限。回归覆盖 `memory.map_fixed_anon`、
+    `memory.map_fixed_file`、`memory.map_fixed_host_heap_libc`、`memory.guest_alloc`、
+    `memory.premap_aslr`。
+  - `madvise`/`posix_madvise` 仅允许 guest 自有区域；宿主私有匿名映射、宿主共享映射、
+    堆/栈/libc、ELF 或 box64 内部 `MEM_*` 区域在调用 host `madvise`/清零前即拒绝
+    （`EPERM`/`EINVAL`），不修改内容。未知 advice、未按 guest 4 KiB 对齐、`length==0` 且
+    未知 advice 返回 `EINVAL`；`length==0` 且已知 advice 成功。**所有支持的宿主页大小
+    （含 4 KiB 与 16 KiB）执行同一套逐 guest 4 KiB 页两阶段校验**：owned/逻辑保护、非
+    ELF/file、私有匿名可写或共享 guest 映射；混合 file/ELF 或只读/未跟踪页整段拒绝、不
+    部分破坏；共享 guest 映射按 native 语义保留内容不清零（成功返回，不执行 memset），
+    仅确认的私有匿名可写 guest 页执行清零；不支持/非法宿主页大小明确 fail-closed
+    （`EINVAL`），不保留直接调用 host `madvise` 的弱路径。回归覆盖
+    `memory.madvise_host_*`、`memory.madvise_guest_allowed`、`memory.madvise_guest_edges`、
+    `unit_runtime_memory`。
+  - `brk` arena 以 `PROT_NONE` 预留，按宿主页随 brk 增长增量 `RW`/收缩回收 `PROT_NONE`；
+    页保护变更分两阶段（逐页 `mprotect` 并记录原保护，全部成功后统一提交保护树并更新
+    `guest_brk_cur`，失败逆序恢复 host 保护并返回错误，保护树与 brk 不变）；仅改精确
+    brk 页，跳过被 guest `MAP_FIXED`/重映射页、线程栈与 ELF 映射；越出当前 brk 读写触发
+    受控 `SIGSEGV`（`memory.brk_oob_*`/`memory.brk_shrink_guard_*`/`memory.brk_fixed_remap_shrink`）。
+- **TOCTOU/共享地址空间限制**：`guestmem` 记账、保护树、`/proc/self/maps` 读取以及内核
+  `mmap/mprotect/munmap/madvise` 操作不是同一原子事务；多线程 guest 并发执行这些操作或
+  修改同一范围时，检查与操作之间存在 TOCTOU 窗口。`MAP_FIXED` 保护有回归覆盖，但不构成
+  安全边界；恶意 guest 可直接读写共享地址空间中的宿主可访问内存。
+- **分配器所有权**：guest 通过 guest 堆/分配器返回的指针（如 `FreeStr` 返回的字符串）
+  必须由对应 guest 分配器释放；宿主分配并传给 guest 的内存按同样原则管理。
+- **`inout` 指针**：guest 传入的指针仅在调用期间有效；跨回调/异步线程使用时调用方需
+  保证生命周期。
+- **错误与诊断**：错误文本线程局部有界（全局/上下文两个固定槽，含信号安全固定文本
+  入口）；崩溃诊断日志包含 guest PC、所属 ELF 路径、符号与偏移，但日志/生命周期 API
+  本身不是异步信号安全的。
 
-## 7. 当前实现状态与已知限制
+## 7. 当前状态与已知限制
 
-本仓库公开 API 与引擎层已落地并通过端到端集成（包括 `weft_load/unload`、动态加载、签名调用桩、hostfunc/hostdata 回调、信号转发、线程/TLS、退出策略、内存边界、fork/zygote、NBL compat 层）；真实 `libbrowserengine-x86_64.so` smoke/soak（dynarec=0/1）已由 7.3 通过；默认策略中 `libxcb-render.so`/`libxcb-render-util.so` 改归 emulated 修复 `xcb_render_composite_glyphs_32` 缺失：
+公开 API 与引擎层已落地并通过单元/初始/真实库集成测试；最新测试矩阵、消毒器结果与
+验收摘要以 `docs/testing.md`、`docs/acceptance.md` 与 `docs/real-browserengine.md` 为准。
 
-- 产物：`build/libweft.so`（导出 16 个公开 `weft_*` API）与 `build/libweft-engine.so`（GLOBAL/WEAK 导出仅 13 个 `weft_engine_*`，另有少量被 version script 本地化的 `t calloc/free/dlopen/dlsym` glue 条目不可 dlsym 解析）。`libweft.so` 通过集中式 `engine_bridge` 从 `$ORIGIN/libweft-engine.so`（或普通库搜索路径/已链接强符号）一次解析并缓存全部 13 个引擎符号，不对 `libweft-engine.so`/`libbox64.so`/NBL 库产生 `DT_NEEDED`；宿主仅用 `dlopen("libweft.so")` 加载即可工作。
-- 生命周期：`weft_load` 使用进程级单例 `weft_ctx` 引用计数与深配置比较，相同配置返回同一持久 handle 地址，配置冲突返回 `NULL` 与可读冲突错误，最后引用释放后允许新配置重载（handle 地址复用、旧指针失效、不提供永久 ABA/generation-token 保证）。guest/回调/信号/loader API 使用原子活动 pin；最后 unload 遇活动引用/当前线程处于 root guest 或 callback 帧时直接返回 `WEFT_ERR_BUSY`。破坏性状态修改前 `weft_runtime_ctx_teardown` 以内部 preflight `0x57454601` 设置 `unload_reserved=1`/retiring 并等待其它线程 active guest calls/callbacks、guest worker、在途 destroy、pending TLS cleanup（只阻断新 root 调用，已进入帧/同线程嵌套调用与 host callback 允许完成）；等待失败回滚 reservation/retiring 返回 BUSY，`context.c` 完整恢复 LIVE/closing/in-progress，ctx 有效可重试；成功后 reservation 保持到 engine cleanup 提交，`unload_reserved`/`callback_shutting_down` 窗口拒绝非 active-frame 新 root direct engine `dlopen`/`dlsym`，允许 active call/fini/TLS frame/嵌套调用与 teardown 自身 engine dlclose 的 guest fini；`weft_thread_detach_nodes` 固定 32 项栈上批量循环替代 `box_malloc`、消除 reserved unload 提交 OOM 点，cleanup 不可逆阶段对已门禁 active frames/guest workers 无界等待、公共 unload 无 OOM/不可失败提交、不再 late BUSY/半失败（`threads.unload_commit_many_threads` 40 线程 >32 批验证）；直接 engine cleanup（无 reservation）保留 bounded BUSY 回滚；cleanup 清理 unload_reserved/retiring/lifecycle；`WEFT_ENGINE_DI_CANCEL_UNLOAD`（`0x57454604`）仅 owner 线程且非 `callback_shutting_down` cleanup commit 相位可取消（无 reservation 幂等 OK），非 owner 返回 BUSY 保留 reservation/retiring；`context.c`/`core_release_storage` 已移除 cleanup 后对已释放 engine 的 dlerror 字符串检测与 late BUSY 半重置分支，不忽略最终 cleanup 失败、不泄漏 core log/paths、不留 active engine+dead ctx。`weft_engine_cleanup` 公开 void ABI/导出 16/13 不变；回调/fini/TLS 执行前释放 op_lock/lib-loader 锁，`cleanup_mutex` 始终锁外；`CallQuickCleanup` 修复为两参数 quick-exit 回调/status 签名。调用链为 `context.c::weft_unload` → `runtime_api.c::weft_runtime_ctx_teardown`（preflight reservation/失效旧 stub）→ `loader_api.c::weft_loader_ctx_destroy`（动态最终卸载目标（ELF+wrapped library）集合与 frame-aware reservation/提交窗口、保守全量等待其它线程非豁免 active call/callback（仅 ROLLBACK/OPEN `CALL_FIXUP` 直接 resolver 调用帧及同步 direct callback（且不在嵌套 callback 中）豁免，内部 `CALL_FIXUP 0x57454609`，不增公开导出/16/13；不传播线程局部标志，嵌套 call/callback 非豁免；128 项 tracked entry 仅记 tid/exempt，溢出/未知保守回退全量；不按 entry 地址筛目标；`loader.fixup_escape`；rollback 仅等待其它线程并扣除自身 non-exempt callback/untracked call frame，`loader.rollback_callback`）、目标卸载批 `unloading` 隔离同路径 dlopen/符号查找、preflight 在 stub 失效前以 `weft_unloading_track_libs(engine,&token)` 安装 commit 生命周期独立 wrapped bridge range 快照（唯一单调 token 绑定 owner，`clear_owned`/`owned_by` 仅匹配/清自己 snapshot，旧无条件 clear 已移除；安装与 reservation handle 归属校验在 `lifecycle_lock` 原子完成；分配失败返回 NOMEM/清 reservation/不提前 tombstone、重试成功，`loader.unloading_snapshot_oom`/`snapshot_owner_isolation`；early-return/failure 仅 owner 原子清理匹配 token/handle 的 snapshot，不锁外全局 clear；commit/rollback 在同一 `lifecycle_lock` 内先清 `dlclose_committing`/reservation/rollback 状态，再释放所属 snapshot，最后 broadcast（`dlclose_commit_epoch` 在进入 commit/rollback commit 时单调递增，不在清理时清零）、`CANCEL_DLCLOSE` 仅 owner 实际清除本线程 `dlclose_reserved` 时同临界区按 reservation handle 与 owner/token 清理 snapshot（无 reservation 幂等 CANCEL/`CANCEL_UNLOAD` 不触碰 snapshot；rollback 独立 committing 期间不清 post-FreeBridge 保护快照；`WEFT_TEST_CANCEL_CLEANUP_DELAY_MS` 仅测试注入；unit cancel_owner_race/扩展 wrapped window/`loader.snapshot_owner_isolation` 回归））；`my_dlclose` 前当前线程 TLS 析构；library.c 链内 cleanup(emu,0) 仅 TLS 清理 + 顶层统一 unmap、fini 时新注册 TLS drain、wrapped fini 前仅 TLS 清理、`Free1Library` 稳定 `dlopen_idx`/清槽防 realloc 重入，wrapped 资源由 `WrappedLib_FinishFini` 释放，无 emu 时 `LOG_NONE` 错误级诊断）→ callback/signature/fork/dl_api 清理 → engine cleanup（阻断新 root 调用但允许在途帧/同线程嵌套 → 等待 active calls/其它线程/worker/pending TLS cleanup → 当前线程 `CallThreadCleanup` → `CallAllCleanup` → 再次 drain → 确认 active 帧归零 → `closeAllDLOpened`；直接 cleanup 超时 BUSY 回滚不继续）。`weft_dlsym_with_signature` 的显式 handle / `RTLD_DEFAULT`/`NULL` 全局 / 伪句柄三类 lookup 隔离：全局查找经内部 `WEFT_ENGINE_DI_FIND_OWNER`（`0x57454605`）识别 guest ELF、wrapped bridge、ownerless host symbol（box64 system/callback/hostfunc bridge；host 符号先 `dladdr`，其余 hostdata 以 `/proc/self/maps` 检查真实映射可读性，支持 `weft_load` 后新增 mmap/malloc，未映射/PROT_NONE 拒绝 `-3` NOT_FOUND，`loader.hostdata_runtime`）并拒绝 unloading/未映射/不可读；在实际 owner claim 下重验证后原子发布（区分 unloading/unmapped/no-owner/main-host，`threads.global_owner_race`）；已发布全局/伪句柄 stub 由公共 `weft_dlclose` 在 preflight 后、commit 前经内部 `WEFT_ENGINE_DI_DLCLOSE_RANGES`（`0x57454606`，非公开导出）按本次最终卸载 ELF 与 wrapped library bridge brick 区间精确 tombstone（共享依赖 D 仍被 A 引用时关闭 B 不失效，`loader.global_stub_shared_dependency`；hostfunc ownerless 全局 stub 不因伪句柄/普通 handle 关闭失效，`threads.hostfunc_global_and_pseudo_stub`/`loader.global_hostfunc_pseudo`）；range 任意失败/容量增长/分配失败保守全部 global/pseudo 失效（`loader.dlclose_ranges_oom`）；显式 handle stub 与伪句柄 stub 仍按对应 handle last_ref 失效。
-- 线程/调度与栈约束：`src/runtime/thread.c` 的嵌套深度 guard 已接入引擎调用桩路径与 callback dispatcher（超过上限返回 `WEFT_ERR_BUSY` 并在上下文记录可读错误）；`guest_stack_size` 显式范围 64 KiB..1 GiB，guest pthread `WEFT_PTHREAD_STACK_MAX=1 GiB` 在 `pthread_attr_setstacksize`/`setstack`、`my_pthread_create`、`my_prepare_thread(size_t)`、GThread/SDL 创建前校验，超限 `EINVAL` 不创建/不运行 worker；`pthread_attr_setstack` 自定义栈地址/大小由 attr 辅助表（`AddStackSize`/`GetStackSize`，随 `pthread_attr_destroy` 的 `FreeStackSize` 清理）保存，`my_pthread_create` 通过 `GetStackSize` 取回并校验 `attr_stacksize==0 || attr_stacksize > WEFT_PTHREAD_STACK_MAX` 返回 `EINVAL`；外部提供栈（`own=0`）不归 box64 分配/释放，仅自有 guarded stack 在失败/销毁时释放。**32 位线程栈**：`src/libtools/threads32.c` 在 `BOX32=ON` 下对 `my32_pthread_attr_setstack`/setstacksize、`my32_pthread_create`、`my32_prepare_thread(size_t)` 做同样的 1 GiB/`INT_MAX` 前置校验，失败返回 `EINVAL`/`EAGAIN`/`ENOMEM` 且不残留 `AddStackSize`/自定义栈记录；`my32_pthread_create` 失败回滚释放 `emuthread_t`/`x64emu_t`/自有栈并保持不发布 `pthread_t`/`pthread_t_ready`（该路径无 `weft_thread_node` 注册表节点）；当前仓库无 32 位 guest fixture/suite 运行时机制，32 位仅为 `BOX32=ON` 编译级+代码路径校验，不宣称 32 位 guest 运行时红转绿证据。失败创建回滚回归除显式 `setstack` `own=0` 的 `failed_create_rollback` 外，还含 `failed_create_guarded_rollback`（`pthread_attr_setstacksize(64 MiB)` + 紧 `RLIMIT_AS` 循环后 `/proc/self/statm` VM 不增长，恢复后普通线程创建成功）。每个宿主线程的 `x64emu_t` 绑定 context/generation，重载后旧 emu 自动销毁重建；guest TLS 析构在 owner 线程 `CallThreadCleanup`，engine cleanup/dlclose 不代跑而是等待其它线程 active guest calls/callbacks、guest worker/在途 `emuthread_destroy`/pending cleanup；reservation/cleanup 只阻断新的 root 调用，已进入帧/同线程嵌套调用与 host callback 允许完成；从 active 帧自身发起卸载直接 BUSY；**等待超时不会释放/摘除 emu/et/cleanup/node、不关闭 DSO、不释放 context**，`weft_engine_dlclose` 返回 `WEFT_ERR_BUSY` 不调用 `my_dlclose`，`weft_engine_cleanup`（公开 `void` ABI 不变）内部回滚 `initialized`/`callback_shutting_down`/`unload_reserved`、取消 retiring 并保留状态供重试；存活线程节点保留 et 避免 TLS stale ABA，fork child 复位注册表锁/cond 并无分配裁剪非当前节点。线程/TLS/栈回归由 `unit_runtime_thread`（`tests/unit/runtime/test_thread.c`，**134 passed / 0 failed**，含 wrapped unloading window 的 post-FreeBridge/post-map-remove 延迟窗口（delay 期间 invalid/NULL direct dlclose 不清 snapshot）与 reload 回归、dep→main 反向 TLS 注册、cancel snapshot window 与 cancel_owner_race（dlclose/rollback 两模式，`WEFT_TEST_CANCEL_CLEANUP_DELAY_MS` 放大 owner CANCEL 清理后交错窗口，新 snapshot 仍有效 FIND_OWNER BUSY/root call `WEFT_ERR_NOT_INIT`、invalid direct dlclose 不影响）回归）与 `tests/initial/suites/threads/`（**34/34 PASS**，含 `active_call_busy_dlclose`、`active_call_busy_unload`、`active_call_host_cb_busy_dlclose`、`fini_tls_host_cb`、`callback_loader_lock_sync`、`fini_tls_cleanup`、`target_unloading_isolation`、`global_stub_unload_lifetime`、`committing_nonfinal_busy_retry`、`unload_commit_no_late_busy`、`global_owner_race`、`unload_commit_many_threads`、`dlclose_unrelated_dlopen_gated`、`hostfunc_global_and_pseudo_stub`、`dlclose_concurrent_same_path_dlopen`、GNU_UNIQUE fixture、reservation 非提交路径/取消清理与提交期保护、OOM fail-closed、owner-only cancel、65 层依赖链）覆盖，6.7/6.9 最终交集协议见 architecture 7.3。
-- 退出/cleanup：6.9 已将 per-ELF、context-wide、quick 与每线程 cleanup 表统一由 `cleanup_mutex` 保护，回调锁外执行；所有 cleanup 列表字段访问均在 `cleanup_mutex` 内；线程 cleanup 列表的 pending/discard/budget 查询通过受 `cleanup_mutex` 保护的 helper（`CallThreadCleanupHasPending`/`CallThreadCleanupHasPendingForElf`/`CallThreadCleanupDiscard`/`CallThreadCleanupDiscardForElf`/`CallThreadCleanupForElfBudget`），列表变化后通知线程注册表 condvar；回调统一在调用前释放/调用后恢复递归 lib-loader 锁（普通回调经 `weft_run_guest_cleanup_cb`、quick cleanup 经 `weft_run_guest_quick_cleanup_cb`，`cleanup.c`/`RunElfFini` wrapper），`cleanup_mutex` 始终锁外；`CallQuickCleanup` 按两参数 quick-exit 回调签名（`status`）经 `RunFunctionWithEmu` 调用；`CallAllCleanup` 使用进程级 mutex/cond single-owner gate，并发退出等待在途 cleanup 完成，同线程回调重入由线程局部 owner 标记安全返回；atfork child 复位 cleanup 锁/gate；`_exit`/`_Exit` 在三种策略下始终直接终止且不执行 guest cleanup/PARK/RETURN_ERROR 语义，`exit`/PARK/RETURN_ERROR 语义与 `docs/exit.md` 一致；公开 unload/dlclose 路径对动态 `weft_dlclose_final_targets` 产生的最终卸载目标（ELF+wrapped library）集合（含依赖间接卸载；任何负返回 fail-closed；重复 `dlopen` 非最终、`RTLD_NODELETE`、gnu-unique、仍被引用不提前执行/不移除）在 engine `dlclose` 前对其中 ELF 执行当前线程 `CallThreadCleanupForElf`，最终关闭恰好一次；fini/atexit 新注册 TLS 析构由 library.c 链内 `weft_run_deferred_elf_cleanup(emu,0)` 仅执行 pending TLS 析构（不 unmap；wrapped fini 前同样只清理 TLS），顶层 `weft_flush_deferred_elfs` 在全部 fini 后按单次 4096 项/最多 64 轮资源保护预算 drain 剩余项并统一 `FreeElfHeader` unmap（异常/恶意自注册上限而非常态语义，超限诊断后丢弃残余目标项再 unmap；无 emu 时尝试 `thread_get_emu_no_create`/`thread_get_emu` 否则输出 `LOG_NONE` 错误级诊断）；`Free1Library` 回调前保存稳定 `lib`+`dlopen_idx` 并清空调用方槽位，`RemoveDlopen` 按稳定 idx 清理 `dllibs[idx]`，fini 回调重入 `dlopen` 触发 `dllibs` realloc 后仍正常（A（NEEDED libc.so.6）fini 内打开无 libc 的 B 且预开无关 C，A 关闭及 wrapped libdl 依赖 teardown 后 B/C 存活/stub 可调用/close/reopen 正常，`loader.realloc_fini_reentry`）；`CallThreadCleanupForElf` 空表时释放存储并清零 `clean_cap`。回归：`tests/initial/suites/exit/run.sh` **21/21**、`stress_exit_cleanup` RC=0（only-weft 无引擎 SKIP/77），详见 `docs/exit.md`。
-- fork/atfork 使用单次注册与动态 active context，child 先复位全部内部锁/状态（含线程注册表节点裁剪与 cleanup gate）再执行用户 child 回调（详见 architecture 7.5）；非静默多点 fork 仍有限制。
-- x87 / long double：LA64 `!HAVE_LD80BITS` 下 box64 以 raw 80-bit 缓存 + host binary128 实现 x87 算术与精度/舍入控制，LA64 dynarec 对 x87 指令回退解释器以保证 80-bit 精度（x87 密集路径性能会下降）；`weft_engine_call` 导出 x87 返回值不再依赖宿主堆 x86 thunk/r14/r15，失败/空栈/无效 ST0 tag 清零，回调失败路径压入零 `ST(0)` 保持栈；`HAVE_LD80BITS` 已实现 PC=24/53/64 舍入，非 LA 路径以数值转换替代裸 10 字节 `memcpy`。已知限制：HAVE_LD80BITS 数值转换路径将宿主 long double NaN 规范化（保留符号，但不保留 signaling/payload 位）；未拥有文件 `x64rundd.c:160`、`x64rundb.c:190`、`x64run66dd.c:109` 仍有 legacy raw 10 字节拷贝待统一清理；`x64emu.c` 调试 `PrintLD` 调用点仍以 raw x87 视图读取 `STld.ld`；部分 x87 异常标志/transcendental 细节、`BOX64_X87_NO80BITS` 历史 raw 编码细节未完全重写。
-- 测试状态：以 `docs/testing.md` 与当前测试运行入口结果为准；各阶段任务对应的 unit/initial/sanitizer 验证命令记录在 `openspec/changes/weft-runtime-hardening/tasks.md`，legacy exit 红证保留在 `docs/spikes/exit-legacy-repro.md`（不纳入普通 `run_all.sh` suite 列表）。6.10 仅同步安全边界与已知限制文档；7.1/7.3 已完成并在 `docs/testing.md`/`docs/real-browserengine.md` 记录端到端矩阵/真实库结果（registry 31/31、callbacks 13/13、run_all suites 14/14、extras 5/5 PASS），7.2 已复核通过并勾选（ASan+UBSan 15/15、TSan 11 PASS/4 平台 SKIP/0 FAIL、plain 15/15）；7.4 已完成 `docs/review-findings.md` 74 项状态/证据回写与文档一致性同步；7.5 待从干净 build 目录完成最终集成验收，不提前宣称 7.5/7.x 全部完成。当前（box64 HEAD `f30ab73a36acf200900a676b50aa9ab640cf48ef`）已验证：`unit_runtime_thread` 134/0（含 wrapped unloading window post-FreeBridge/post-map-remove + reload 与 delay 期间 invalid/NULL direct dlclose 不清 snapshot、dep→main 反向 TLS、cancel snapshot window 与 cancel_owner_race 两模式回归）、`unit_api_method_stub` 非原子计数器竞争已修复、ASan+UBSan stress 15/15 PASS、TSan stress 11 PASS/4 平台 SKIP/0 FAIL（4 个 engine 未插桩平台冲突 SKIP，plain 15/15 PASS 与纯 Weft TSan 夹具替代；`context.c singleton_ctx_reset` 生产数据竞争已修复）、`ctest` 20/20、`threads` 34/34（含 `active_call_host_cb_busy_dlclose`、`target_unloading_isolation`、`global_stub_unload_lifetime`、`committing_nonfinal_busy_retry`、`unload_commit_no_late_busy`、`global_owner_race`、`unload_commit_many_threads`、`dlclose_unrelated_dlopen_gated`、`hostfunc_global_and_pseudo_stub`、`dlclose_concurrent_same_path_dlopen`）、`loader` 53/53 + 2 工具链 SKIP（`loader.compile.tls_local_exec`/`loader.tls.local_exec`，工具链无法生成 DSO local-exec TLS；`loader.direct_engine_policy` 锁定默认 wrapped 表 75 项与 box64 默认表一致且 `libxcb-render.so.0`/`libxcb-render-util.so.0` emulated；含 `loader.unload_stub_lifetime`、`loader.global_stub_shared_dependency`、`loader.global_hostfunc_pseudo`、`loader.dlclose_ranges_oom`、`loader.hostdata_runtime`、`loader.wrapped_quiesce`、`loader.path_alias_close_busy`、`loader.path_alias_independent`、`loader.realloc_fini_reentry`、`loader.active_indirect`、`loader.unloading_snapshot_oom`、`loader.rollback_callback`、`loader.fixup_escape`、`loader.snapshot_owner_isolation`、`loader.rollback_shared_dependency`、`loader.wrapped_resource_cycle`；hostile env 覆盖 `LD_LIBRARY_PATH`/`LD_PRELOAD`/`BOX64_*`/`SDL_VIDEO_GL_DRIVER`）、`registry` 31/31（`registry.hard_resolver_error.{interp,dynarec}` 通过）、`callbacks` 13/13（`callbacks.concurrent_registry` 4 线程 6000 次真实分发 + toggler 300 轮注册/注销，`callbacks.vaargs` 真实调用返回 230）、`exit` 21/21、`memory` 19/19、`signals` 15/15、`fork` 13/13、`abi` 41/0、`stress_exit_cleanup` RC=0（only-weft SKIP 77）、root smoke 16/13 导出。`tests/initial/run_all.sh` suites **14/14 passed**；`run_all.sh --all` extras **5 passed / 0 skipped / 0 failed**（`run_all.extra.real.smoke` PASS；真实 `libbrowserengine-x86_64.so` smoke dynarec=0/1 与 `--soak --duration 30` dynarec=0/1 通过，之前 `xcb_render_composite_glyphs_32` 缺失已由 box64 `f30ab73a3` 与根 `src/loader/policy.c` 将 `libxcb-render.so`/`libxcb-render-util.so` 改归 emulated 修复）。
-- 已知限制：
-  - **共享地址空间/内存非沙箱**：guest 与宿主共享同一进程地址空间，Weft 不是安全沙箱；`mmap`/`mprotect`/`munmap`/`mremap`/`madvise`/`brk` 边界用于防止误覆盖宿主映射，但检查与内核操作/`guestmem`/保护树/`/proc/self/maps` 之间存在 TOCTOU 窗口，不能抵御恶意 guest 或多线程竞态；需要隔离时使用独立进程/容器/独立地址空间。当前 LoongArch64 16 KiB 宿主页下 `madvise` DONTNEED 已做逐 guest 4 KiB 页两阶段校验，但 4 KiB 宿主页分支仍直接 host `madvise`（跨平台限制，支持 ARM64 4K 前需统一）；`brk` 页保护/失败回滚/重映射跳过行为见 architecture 7.6 与第 6 节。
-  - 异步信号安全边界见 3.6：`weft_handle_signal` 验证/有效路径通过无锁 CAS pin 保持引擎生命周期并读取缓存函数表，不做堆分配/不获取普通互斥锁/不 `dlopen`/不做格式化；`weft_load` 预解析/失败缓存与新 load 刷新、错误路径固定 TLS 有界文本复制已完成（6.4）；公开函数未处理只返回 `WEFT_SIGNAL_UNHANDLED` 由调用方转发，内部 handler/`EmitSignal` 才使用 `weft_signal_chain_host`。日志/生命周期与加载 API 以及 box64 内部 `thread_get_emu`/`weft_embed_active` 并发生命周期边界仍非严格异步信号安全；严格 TSan/seqlock 语义未在 box64 内部全路径证明，TSan 平台/工具链限制与 SKIP 规则见 `docs/testing.md`。
-  - 单例持久 handle 地址在 reload 后复用，旧指针在 unload 后失效但**不提供永久 ABA/generation-token 区分**；卸载后的上下文不保留 live-slot/tombstone 表或按伪造指针增长的全局错误节点；错误槽为当前线程固定 32 槽（LRU）；旧签名调用桩通过固定永久 trampoline 池 tombstone（已失效槽位永久安全返回零值，不进入 engine、不复用为新条目），heavyweight stub 记录/签名在最后一个在途引用释放后回收，资源上界固定（16384 槽 × 32 字节 host thunk + 最多 1024 个共享签名 closure + 最多 64 项自包含 libffi CIF/类型树缓存，key ≤ 16 KiB；x87 返回无堆 thunk）；
-  - 单进程单引擎：最后一次成功 unload 清理后，下一次 `weft_load` 可重新按新配置初始化；活动期间重复 load 必须深配置一致否则报冲突；
-  - 真实库 `global_init` 会 guest fork+execve 启动 x86 `netdisk_service`，嵌入式 Weft 无 x86 可执行入口（Non-goal），当前 runner 识别该 re-exec 并退出 126，真实 Electron 后台服务需外部托管/后续 CLI 集成；
-  - 含 `long double` 的聚合体（`H{D}`）在 host stub/ffi/va_list 转换路径明确返回 `WEFT_ERR_UNSUPPORTED`（guest→host 回调 x87 返回类支持见 3.4/4 节）；`weft_method_stub`/`weft_dlsym_with_signature` 在创建阶段拒绝静态变参 `V` 与任何 `A` 参数（返回 `NULL`/`WEFT_ERR_UNSUPPORTED`；hostfunc 注册路径的 guest→host A-tail 低层能力保留）；宿主 va_list 镜像仅支持 LoongArch64 `8-byte` 槽布局，带 1 个 8 字节哨兵槽，不支持非 LoongArch64/布局不匹配/聚合体/`long double`；CIF/类型树缓存按完整类型指纹有界复用（64 项，LRU），解析/closure/类型树创建在锁外，注销/context unload 清空。
-  - Loader 已知边界：显式 `library_paths` 的隔离/默认搜索集/75 项分类表（`libxcb-render.so`/`libxcb-render-util.so` 因 wrapped 导出不完整改归 emulated）与资源上限详见 2.4；path alias 身份规则为强身份 `P:`(canonical realpath)/`W:`(wrapped name) 与弱别名 `S:`(SONAME/basename)/`R:`(fallback request key)：双方均有强身份只比较强身份，弱别名不单独导致跨库冲突（不同目录同 basename/SONAME 的独立库可并存且无关 close 返回 OK，`loader.path_alias_independent`）；仅一方有强身份时可用 `S:` 匹配已加载库（未解析 bare soname 无 canonical 仍保持 full path+DT_SONAME 同库 close 排斥，`loader.path_alias_close_busy`）；双方均无强身份只比较 `R:`，未解析绝对路径不跨目录按 basename 误配；alias 匹配不是反向 inode 证明，但强/弱规则明确区分身份归属；wrapped 宿主库仍由宿主 glibc `dlopen` 装载，可能受进程启动期宿主 loader 环境影响；wrapped libc wrapper 资源正常经 `WrappedLib_FinishFini` 释放而宿主 libc 系统库映射由宿主进程保留（`loader.wrapped_resource_cycle`）；显式 handle `dlsym` 仅查库自身+依赖递归；公开 `weft_dlsym`/`weft_dlsym_with_signature` 对 `RTLD_NEXT` 始终返回 `WEFT_ERR_UNSUPPORTED`（返回地址猜测 self 仅限 guest box64 `wrappedlibdl` 内部兼容路径）；box64 `dlprivate_t.last_msg` 上限 `ERROR_LEN=512` 字节（原 128 已修复长临时路径截断，超过 512 字节仍截断）；普通 `STT_GNU_IFUNC` 当前无跨 `dlopen` resolver 结果缓存（每次 eager fixup 仍调用 resolver，仅 IRELATIVE 收集阶段跳过已 impl 槽）；guest `atforks` 数组并发 fork 与注册/卸载完整快照保护仍待后续。
-  - Hostdata/bridge ownerless 边界：`weft_dlsym_with_signature` 对无 guest ELF 归属的 hostdata 先 `dladdr` 再经 `/proc/self/maps` 检查真实映射及读权限，支持 `weft_load` 后新增 mmap/malloc hostdata；未映射/PROT_NONE 拒绝 `-3` NOT_FOUND。该判定只保证考察时刻映射可读，不是任意解引用安全保证，也不锁定 hostdata 生命周期；调用方须保证 stub 使用期间 hostdata 映射/对象存活（`loader.hostdata_runtime`）。
-  - 信号已知边界：6.4 已完成 `weft_load` 预解析/失败缓存与新 load 刷新、`weft_handle_signal` 无锁 CAS pin/缓存转发、固定 TLS 错误文本无格式化复制与并发 unload BUSY 保护（详见 3.6）；但 box64 内部信号分发 `thread_get_emu()` 的 `g_thread_reg_lock`、`weft_embed_active`/`weft_embed_host_dispatch` 与 configure/cleanup 竞态及严格 TSan/seqlock 语义仍属所有权外已知边界；6.6（madvise/brk）、6.7（栈上限/线程 TLS teardown）、6.9（cleanup gate/TLS 析构顺序）及其交集（frame-aware reservation/在途回调与嵌套调用放行、回调释放 op_lock/lib-loader 锁、提交期 reservation/committing 保护与 owner-only 取消、非提交路径清理、`dlclose_commit_epoch` 独立门禁、全局 stub owner claim 原子发布与 `DLCLOSE_RANGES` 区间失效、unload reservation 无 OOM 不可失败提交、fini/atexit TLS 延迟 unmap、GNU_UNIQUE、动态 final_elfs fail-closed、32 位线程栈校验）已实现；7.2 已复核通过并勾选（ASan+UBSan 15/15、TSan 11 PASS/4 平台 SKIP/0 FAIL、plain 15/15）、7.4 已完成文档回写与一致性同步，7.5 待从干净 build 目录完成最终集成验收，不提前宣称 7.5/7.x 全部完成。
-  - 线程与平台边界：引擎 cleanup/dlclose 对其它线程 active guest call/callback、guest worker/在途 destroy/其它线程 pending TLS cleanup 的等待为 2 秒有界等待；**直接 engine cleanup（无 unload reservation）等待超时不继续卸载、不释放/摘除 emu/et/cleanup/node、不关闭 DSO/不释放 context、不丢弃 pending cleanup**，内部回滚 `initialized`/`callback_shutting_down`/`unload_reserved`、取消 retiring 供重试；**公共 `weft_unload`** 的 preflight reservation 成功后在 cleanup 不可逆阶段对已门禁 active frames/guest workers 无界等待、无 OOM/不可失败提交（`weft_thread_detach_nodes` 固定 32 项栈批处理，`threads.unload_commit_many_threads`），不再 late BUSY/半失败；reservation/cleanup 只阻断新 root 调用/其它线程新调用（以及 preflight/wait 阶段非 active-frame 无关 root `weft_engine_dlopen`/`weft_engine_dlsym`；仅 reservation owner 线程可同 reservation handle 路径并发 dlopen 触发引用变化重算，非 owner 同路径/root dlopen fail-closed 不改 dllib count/refcount；active/fini/TLS frame 放行、commit 阶段允许其它存活 handle 操作）；public `weft_dlopen` 以强身份 `P:`/`W:` 与弱别名 `S:`/`R:` 规则互斥同库 open/close（双方均有强身份只比较强身份，不同目录同 basename/SONAME 独立库不冲突，`loader.path_alias_independent`；仅一方有强身份时可按 `S:` 匹配未解析 bare soname；双方无强身份只按 `R:`；full+soname/symlink/相对/.. 同库仍 BUSY，`loader.path_alias_close_busy`；pending alias open 时 close BUSY 不提前 last_ref/tombstone；active/fini/TLS frame 同库别名 reserved/committing open fail-closed），IFUNC/注册失败经 `ROLLBACK_PREPARE`（`0x57454608`，非公开导出）→ `DLCLOSE_RANGES` 失效 global/pseudo stub → `ROLLBACK_DLOPEN`（`0x57454607`）提交，实际 final 回滚等待/标记 unloading/走 commit epoch 且不触碰外层 reservation/commit，失败显式上报不静默泄漏；wrapped-only 最终关闭纳入 quiesce/commit/unloading/root gate/range（wrapped 初始 `refcnt=0`，wrapped libc 正常 `WrappedLib_FinishFini` 不永久驻留资源；wrapped libdl（64/32 位）移除 `CUSTOM_FINI closeAllDLOpened()`，普通依赖卸载不关闭其它存活 handles，仅 engine cleanup 显式提交点关闭全部 handles；preflight 在 stub 失效前以 `weft_unloading_track_libs(engine,&token)` 安装 commit 生命周期独立 bridge ranges 快照（每次安装唯一单调 token+owner，旧无条件 clear 移除，`clear_owned`/`owned_by` 仅匹配自己 snapshot；安装与 reservation handle 归属校验在 `lifecycle_lock` 原子完成；OOM 回退 NOMEM/清理 reservation/不提前 tombstone handle/stub/不卸载、重试成功，`WEFT_TEST_FORCE_OOM_UNLOADING_TRACK=1` 仅测试注入，`loader.unloading_snapshot_oom`/`snapshot_owner_isolation`）；所有 early-return/failure 仅由拥有者原子清理 token/handle 匹配 snapshot，不锁外全局 clear；commit/rollback 在同一 `lifecycle_lock` 内先清 `dlclose_committing`/reservation/rollback 状态，再释放所属 snapshot，最后 broadcast（`dlclose_commit_epoch` 在进入 commit/rollback commit 时单调递增，不在清理时清零）；`CANCEL_DLCLOSE` 仅 owner 实际清除本线程 `dlclose_reserved` preflight reservation 时同临界区按 reservation handle 与 owner/token 清除其 snapshot（无 reservation 幂等 CANCEL 完全不触碰 snapshot；`CANCEL_UNLOAD` 不触碰 commit snapshot；rollback 独立 `rollback_reserved`/committing 期间不清 post-FreeBridge 保护快照；`WEFT_TEST_CANCEL_CLEANUP_DELAY_MS` 仅测试注入；unit cancel_owner_race/扩展 wrapped window/`loader.snapshot_owner_isolation` 回归）；map 移除/FreeBridge 后至 commit 清理前仍拒绝旧地址，失败/完成清理后 reload 得新 bridge，`WEFT_TEST_WRAPPED_POST_FREE_DELAY_MS` 仅测试注入，`loader.wrapped_resource_cycle`/`loader.wrapped_quiesce` 与 unit wrapped window 含 reload 回归）；已进入 active call/callback/fini/TLS/同线程嵌套调用与 teardown 自身 engine dlclose 的 guest fini 允许完成；`weft_engine_dlclose` preflight/等待与 rollback 保守等待其它线程全部非豁免 active guest call / nested frame / active callback（仅 ROLLBACK/OPEN `CALL_FIXUP` 直接 resolver 调用帧及其同步 direct callback（且不在嵌套 callback 中）豁免，内部 `CALL_FIXUP 0x57454609`，不增公开导出/保持 16/13；不传播线程局部标志，嵌套 `weft_engine_call`/callback/guest call 内 callback 非豁免；128 项 OOM-free tracked entry 仅记 tid/exempt，溢出/未知 `untracked_calls>0` 保守回退全量等待；不按 entry 地址筛选目标库，`loader.active_indirect`、`loader.fixup_escape`；rollback 仅等待其它线程并扣除当前线程自身 non-exempt active callback 与自身 overflow/untracked call frame，`loader.rollback_callback`；无关 pending-open resolver close 仍快速 OK），等待失败返回 `WEFT_ERR_BUSY` 不调用 `my_dlclose`，`weft_dlclose_final_targets` 负返回 fail-closed（INVALID/NOMEM；测试注入仅回归）；`weft_dlclose` 的 `PREFLIGHT_DLCLOSE` 仅短暂持 `op_lock` 设置 reservation（记录所属线程），等待 active/quiescent 在锁外，等待后重算最终目标（ELF+wrapped library）集合；仅非 committing 且 owner 提前返回可清理，进入 committing 后 `release_dlclose_reservation` 拒绝清理、重入不触碰外层状态，提交完成唯一原子清理；`dlclose_committing_handle` 提交期间同句柄重入返回 BUSY；`WEFT_ENGINE_DI_CANCEL_DLCLOSE`（`0x57454603`）仅 owner/非 committing/匹配 handle 可取消，无 reservation 幂等 OK，非 owner 返回 BUSY 保留 owner reservation；仅 owner 实际清除本线程 `dlclose_reserved` preflight reservation 时在同一 `lifecycle_lock` 临界区按 reservation handle 与 owner/token 匹配原子清除其 commit snapshot（`CANCEL_UNLOAD` 不触碰 commit snapshot；`WEFT_TEST_CANCEL_CLEANUP_DELAY_MS` 仅测试注入；unit cancel_owner_race 与扩展 wrapped window/`loader.snapshot_owner_isolation` 回归），幂等 CANCEL 不触碰任何 snapshot（rollback 独立 `rollback_reserved`/committing 期间不清 post-FreeBridge 保护快照，unit cancel snapshot window 回归）；`other_reservation`/`was_committing` 检查先于非最终分支（`nlibs==0 && nelfs==0`）及释放自身 reservation/解锁/`my_dlclose`，外部 reservation/commit 期间（含递归 fini 内关闭外层目标、非最终依赖或 wrapped-only handle）返回 BUSY、不调用 `my_dlclose`/不消耗引用/不触碰外层状态，外层完成后可重试；`PREFLIGHT_DLCLOSE` 对非最终关闭也设置短期 reservation；另一 handle 非最终 close 在 committing 返回 BUSY 且 stub 可用/可重试，`weft_engine_call` 基于 `dlclose_commit_epoch` 与每次 entry 所属 ELF/wrapped bridge unloading 状态独立门禁目标卸载 ELF/wrapped bridge；wrapped-only 最终关闭纳入 quiesce/commit/unloading/root gate/range（wrapped 初始 `refcnt=0`，最后 close 真正释放 wrapper/bridge，bridge unloading 拒绝新 root 调用，system/callback/hostfunc bridge ownerless）；最终卸载批提交前标记 `unloading` 隔离同路径 dlopen/`AddNeededLib`/符号查找，失败回滚清理标记；`DLCLOSE_RANGES` 失败/容量增长/分配失败保守全部 global/pseudo stub 失效，wrapped bridge brick 区间纳入最终卸载 range；非最终 `my_dlclose` 在 `op_lock` 外 teardown frame 内执行防同线程回调重入死锁；公共 `weft_dlclose` 任意非 OK preflight 恢复 `rec->closing=0` 且不 tombstone/不破坏 handle，公共 `weft_unload` preflight reservation/retiring 等待失败回滚 LIVE/closing/in-progress，cleanup 清理 reservation/lifecycle（`0x57454604` 仅 owner 且非 cleanup commit 相位可取消未提交 reservation）；`context.c`/`core_release_storage` 不再 cleanup 后对已释放 engine 调 dlerror 或忽略 cleanup 失败。非 glibc 的 pthread key 删除/线程局部值语义、卡死 guest 线程需由外部终止、fork 非静默点一致性限制见 architecture 7.3/7.5；32 位线程栈仅为 `BOX32=ON` 编译级+代码路径校验，无 32 位 guest 运行时 fixture/红转绿证据；TSan/ASan/UBSan 平台缺运行时时按可审计 `[SKIP]` 记录，且 sanitizer 只作用于测试/工具目标，不是生产库无竞争或安全隔离的证明。
+- **产物与加载**：`build/libweft.so`（恰好 16 个公开 `weft_*` 导出）与
+  `build/libweft-engine.so`（内部实现库，导出由显式允许列表控制；当前列表含 13 个
+  `weft_engine_*` 接口与 4 个 LOCAL glue 条目，允许随私有协议演进并同步文档/脚本）；
+  `libweft.so` 通过集中式 `engine_bridge` 按 `$ORIGIN` 确定性加载成对引擎，不依赖
+  `libbox64.so`/NBL 库。
+- **生命周期**：单例 `weft_ctx` 引用计数与深配置比较；相同配置返回同一持久 handle，配置
+  冲突返回 `NULL`；最后引用在调用方静默前提下直接卸载，无 active pin/在途等待/BUSY
+  协商，成功后旧句柄/旧桩失效属 UB，允许新配置重载（地址复用、不提供永久 ABA token）。
+- **线程/调度与栈**：嵌套深度 guard 接入引擎调用桩与 callback dispatcher（超过上限返回
+  `WEFT_ERR_BUSY` 并写可读错误）；`guest_stack_size` 显式范围 64 KiB..1 GiB；guest
+  pthread 栈属性上限 1 GiB，超限 `EINVAL` 不创建；自有 guarded stack 失败/销毁时释放，
+  外部栈（`own=0`）不归 box64 释放。每个宿主线程 `x64emu_t` 绑定 context/generation，
+  重载后旧 emu 销毁重建；TLS 析构在 owner 线程执行，引擎清理不代跑其它线程析构；线程
+  注册表跨 unload/reload 保留节点防 stale ABA；32 位线程栈仅编译级/代码路径校验。
+- **退出/cleanup**：per-ELF、context-wide、quick 与每线程 cleanup 表统一由
+  `cleanup_mutex` 保护，锁内弹出、锁外回调；回调前释放并恢复递归 loader 锁；
+  `CallAllCleanup` 使用进程级 single-owner gate，等待在途清理完成，同线程重入直接返回；
+  atfork child 复位 cleanup 锁/gate；`_exit`/`_Exit` 在三种策略下均直接终止且不执行
+  guest cleanup；`exit`/PARK/RETURN_ERROR 语义见 `docs/exit.md`。最终关闭成功前执行目标
+  ELF 的 TLS 析构、延迟 unmap 批处理在全部 fini 后统一 unmap，失败时按普通清理回滚。
+- **fork/atfork**：root fork proxy 使用不可变引用计数快照，prepare/parent/child 阶段
+  不依赖新堆分配；guest `pthread_atfork`/`__register_atfork` 表受锁保护并快照遍历/卸载
+  移除，不在持内部锁时执行 guest 回调，子进程复位锁并安装独立可变副本（继承的旧表指针
+  可能撕裂/悬空，直接丢弃不检查不释放，属于 child 生命周期残留边界）；非静默点 fork
+  完整跨模块一致快照仍为明确限制，需在静默点 fork。
+- **x87 / long double**：见 4 节；LA64 回退解释器性能取舍、`HAVE_LD80BITS` NaN 规范化
+  与 legacy raw 组件清理属于已知边界/非目标。
+- **已知限制摘要**：
+  - 单进程单引擎；持久 handle 地址在 reload 后复用，不提供旧实例区分保证；
+  - bridge 透明但不提供恶意 guest 隔离（共享地址空间、TOCTOU）；
+  - box64 `addAlternate` 无法删除导致注销后残留全局 alternate 映射：重新注册同一宿主
+    地址可能仍被路由到旧 brick，旧路径调用属 UB；
+  - 宿主信号 handler 与引擎 handler 共存、条件恢复与链式转发已实现，但 box64 内部信号
+    分发路径（如 `thread_get_emu` 锁/配置生命周期标志）不宣称完全 async-signal-safe；
+  - 含 `long double` 的聚合体在 host stub/ffi/va_list 路径明确返回不支持；宿主 va_list
+    镜像仅支持 LoongArch64 8 字节槽布局并带 1 个 8 字节哨兵槽；
+  - 日志/加载/lifecycle API 非异步信号安全；32 位 guest 运行时无 fixture；最终验收摘要
+    由 `docs/testing.md`/`docs/acceptance.md` 维护。

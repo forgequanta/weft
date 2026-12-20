@@ -9,7 +9,7 @@
  *  - register_hostfunc_with_vaargs_policy NULL_TERMINATED scanning across
  *    GPR/stack overflow with include_terminator 0/1, error paths
  *  - integration with the 4.2 dispatcher entry points (token dispatch,
- *    return value writeback, unregister safety, reentrancy/concurrency)
+ *    return value writeback, unregister visibility, reentrancy/concurrency)
  *  - task 4.9 red contracts: libffi CIF rebuild baseline and host va_list
  *    over-read guard-page probe (with platform layout assertions)
  */
@@ -1287,32 +1287,45 @@ static void test_dispatch_integration_errors(void)
                                                sizeof(err)),
              WEFT_ERR_INVALID);
 
-    /* Unregistered token fails safely and host is not called. */
-    CHECK_RC(weft_hostfunc_unregister(reg, (const void *)&host_va3, "va_regs"),
-             WEFT_OK);
-    g_host_va3_calls = 0;
-    err[0] = '\0';
-    CHECK_RC(dispatch_call(reg, token, &tc, &out, err, sizeof(err)),
-             WEFT_ERR_NOT_FOUND);
-    CHECK(err[0] != '\0');
-    CHECK(g_host_va3_calls == 0);
+    /* Keep an acquired reader reference for direct-argument metadata checks
+     * after unregistering removes registry visibility. */
+    {
+        const weft_reg_entry *held = NULL;
+        CHECK_RC(weft_registry_find_by_name(reg, "va_regs", WEFT_REG_KIND_FUNC,
+                                            &held),
+                 WEFT_OK);
+        CHECK(held == ent);
 
-    /* NULL/unsupported direct arguments. */
-    CHECK_RC(weft_bridge_vaargs_call_direct(NULL, "iFiiV", ent->parsed, ent,
-                                            &tc.frame, &out, err,
-                                            sizeof(err)),
-             WEFT_ERR_INVALID);
-    CHECK_RC(weft_bridge_vaargs_call_direct((const void *)&host_va3, NULL,
-                                            ent->parsed, ent, &tc.frame, &out,
-                                            err, sizeof(err)),
-             WEFT_ERR_INVALID);
-    CHECK_RC(weft_bridge_vaargs_call_direct((const void *)&host_va3, "iFiiV",
-                                            NULL, ent, &tc.frame, &out, err,
-                                            sizeof(err)),
-             WEFT_ERR_INVALID);
-    CHECK_RC(weft_bridge_vaargs_call_entry(NULL, &tc.frame, &out, err,
-                                           sizeof(err)),
-             WEFT_ERR_INVALID);
+        /* Unregistered token lookup fails immediately and host is not called. */
+        CHECK_RC(weft_hostfunc_unregister(reg, (const void *)&host_va3,
+                                          "va_regs"),
+                 WEFT_OK);
+        g_host_va3_calls = 0;
+        err[0] = '\0';
+        CHECK_RC(dispatch_call(reg, token, &tc, &out, err, sizeof(err)),
+                 WEFT_ERR_NOT_FOUND);
+        CHECK(err[0] != '\0');
+        CHECK(g_host_va3_calls == 0);
+
+        /* NULL/unsupported direct arguments. */
+        CHECK_RC(weft_bridge_vaargs_call_direct(NULL, "iFiiV", held->parsed,
+                                                held, &tc.frame, &out, err,
+                                                sizeof(err)),
+                 WEFT_ERR_INVALID);
+        CHECK_RC(weft_bridge_vaargs_call_direct((const void *)&host_va3, NULL,
+                                                held->parsed, held, &tc.frame,
+                                                &out, err, sizeof(err)),
+                 WEFT_ERR_INVALID);
+        CHECK_RC(weft_bridge_vaargs_call_direct((const void *)&host_va3, "iFiiV",
+                                                NULL, held, &tc.frame, &out,
+                                                err, sizeof(err)),
+                 WEFT_ERR_INVALID);
+        CHECK_RC(weft_bridge_vaargs_call_entry(NULL, &tc.frame, &out, err,
+                                               sizeof(err)),
+                 WEFT_ERR_INVALID);
+        weft_registry_entry_release(held);
+        ent = NULL;
+    }
 
     weft_registry_destroy(reg);
 }

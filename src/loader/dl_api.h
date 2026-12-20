@@ -7,9 +7,12 @@
  * This module provides reusable per-context primitives for the future public
  * loader API (tasks 5.6/6.6):
  *
- *   - POSIX-style, thread-local dlerror storage keyed by context pointer,
- *     including a default context (NULL) for errors raised before a context
- *     exists (for example weft_load() failures).
+ *   - POSIX-style, thread-local dlerror storage with a small fixed number of
+ *     slots: one for the global/default context (NULL), used for errors raised
+ *     before a context exists (for example weft_load() failures), and one for
+ *     the singleton context. Arbitrary or stale non-NULL pointers map to the
+ *     same bounded context slot and are never dereferenced or recorded in any
+ *     global node.
  *   - Handle registration/validation for dlinfo/dlsym calls.
  *   - dlinfo/dlsym wrappers that validate arguments, whitelist supported
  *     dlinfo requests, forward to engine hooks, and set readable errors.
@@ -60,19 +63,17 @@ typedef struct weft_dlapi_ops {
 /* Per-context error storage (thread-local)                                  */
 /* ------------------------------------------------------------------------- */
 
-/* Register/retain a context key. NULL is a valid default context and needs no
- * init, but init(NULL) is accepted. Returns WEFT_OK / WEFT_ERR_NOMEM. */
+/* Error storage uses fixed thread-local slots and needs no per-context
+ * registration; init(NULL) is accepted for compatibility. Returns WEFT_OK. */
 int weft_dlapi_error_init(const weft_ctx *ctx);
 
-/* Forget a context and free its association with error slots, handles and
- * ops. Handles registered for the context become invalid; stale thread-local
- * error entries for other threads are ignored via generation IDs. Idempotent.
- * NULL resets the default context's handles/ops and current-thread errors. */
+/* Forget a context's handles, ops and the current thread's error slot.
+ * Handles registered for the context become invalid. Idempotent. NULL resets
+ * the default context's handles/ops and global current-thread error slot. */
 void weft_dlapi_error_destroy(const weft_ctx *ctx);
 
-/* Set the current thread's error for ctx from a printf-style format. The
- * context is registered lazily if needed. Returns WEFT_OK, WEFT_ERR_INVALID
- * (NULL fmt) or WEFT_ERR_NOMEM. */
+/* Set the current thread's error for ctx from a printf-style format. Returns
+ * WEFT_OK or WEFT_ERR_INVALID (NULL fmt). */
 int weft_dlapi_error_set(const weft_ctx *ctx, const char *fmt, ...);
 int weft_dlapi_error_set_v(const weft_ctx *ctx, const char *fmt, va_list ap);
 int weft_dlapi_error_set_text(const weft_ctx *ctx, const char *text);

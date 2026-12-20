@@ -27,13 +27,13 @@ extern "C" {
  * weft_registry_entry_acquire(), and release it with
  * weft_registry_entry_release().
  *
- * Unregistering marks an entry invalid/tombstoned instead of freeing it so
- * bridge/JIT caches can never observe a dangling pointer. prune() and
- * destroy() unlink/retire entries under the lock and drop the registry's
- * owner reference outside the lock; memory is freed only when the last reader
- * reference is released (delayed reclaim), so snapshots/visitors and
- * in-flight readers never observe a use-after-free. All find_* APIs return an
- * owned reference that callers release with weft_registry_entry_release().
+ * Unregistering/clearing immediately unlinks matching entries and drops the
+ * registry's owner reference so records and bridge/token bindings are
+ * reclaimed; there is no permanent tombstone or post-unregister lookup. An
+ * entry already acquired by a concurrent reader/foreach snapshot stays alive
+ * only until that reader releases its reference. All active find_* APIs return
+ * an owned reference that callers release with
+ * weft_registry_entry_release().
  */
 
 typedef struct weft_registry weft_registry;
@@ -56,7 +56,7 @@ typedef struct weft_reg_entry {
     const void *host_entry;  /* alias of entry for bridge code */
     _Atomic(void *) guest_bridge; /* optional x86 bridge, write-once */
     _Atomic uint32_t token;       /* optional token id (0 = unset), write-once */
-    _Atomic int valid;            /* 1 = active, 0 = tombstoned */
+    _Atomic int valid;            /* 1 = active, 0 = unlinked/retired */
     _Atomic uint32_t refs;        /* owner + acquired reader refs */
     _Atomic int retired;          /* 1 after unlinked from registry list */
     char *name;
@@ -78,14 +78,13 @@ typedef struct weft_reg_entry {
     struct weft_reg_entry *next;
 } weft_reg_entry;
 
-/* Lifecycle. clear() marks every entry invalid (tombstones are retained so
- * concurrent readers holding entry pointers never UAF); prune() unlinks all
- * invalid entries and drops the registry owner reference outside the lock,
- * freeing each entry when its last acquired reader reference is released.
- * Tokens are never reused, so after prune an old token lookup returns
- * WEFT_ERR_NOT_FOUND. destroy() detaches every entry and drops the registry
- * owner references outside the lock; entries still held by readers are freed
- * on their final release. */
+/* Lifecycle. clear() immediately unlinks every entry and drops the registry
+ * owner references outside the lock, freeing each entry when its last acquired
+ * reader reference is released. prune() is retained as a compatibility no-op
+ * (unregister/clear already reclaim entries) and reports zero removed. Tokens
+ * are never reused, so an old token lookup returns WEFT_ERR_NOT_FOUND.
+ * destroy() detaches every entry and drops the registry owner references
+ * outside the lock. */
 int weft_registry_create(weft_registry **out);
 void weft_registry_destroy(weft_registry *reg);
 int weft_registry_clear(weft_registry *reg);
@@ -101,10 +100,10 @@ int weft_registry_prune(weft_registry *reg, size_t *removed_out);
  *  - same pointer/signature under a different name creates an alias entry
  *    (matches the public callback registration contract; aliases share the
  *    same engine bridge for the host function pointer);
- *  - a tombstoned entry is invisible to reuse checks: registering the same
- *    name/pointer/signature after unregister/clear creates a fresh active
- *    entry (reported as *created = 1 by *_ex variants) while the old tombstone
- *    remains findable by token until prune()/destroy();
+ *  - unregister/clear immediately unlink the old entry: registering the same
+ *    name/pointer/signature afterwards creates a fresh active entry (reported
+ *    as *created = 1 by *_ex variants) with a fresh token; old lookups fail
+ *    with WEFT_ERR_NOT_FOUND;
  *  - *_ex registration variants atomically report *created (1 = new entry,
  *    0 = reused existing active entry);
  *  - hostfunc and hostdata share one name namespace.
@@ -155,7 +154,7 @@ int weft_registry_register_hostdata_ex(weft_registry *reg, const void *addr,
                                        const char *name, weft_reg_entry **out,
                                        int *created);
 
-/* Unregister by entry + name; marks entry invalid (tombstone). */
+/* Unregister by entry + name; immediately unlinks and reclaims the record. */
 int weft_registry_unregister(weft_registry *reg, const void *entry,
                              const char *name);
 
@@ -199,14 +198,14 @@ int weft_registry_find_by_token_acquire(weft_registry *reg, uint32_t token,
                                         const weft_reg_entry **out);
 
 /* Lookups.
- *  - find_by_name / find_by_entry return active entries only; the *_ex
- *    variants include tombstones when include_invalid != 0.
+ *  - all find_by_name / find_by_entry variants return active entries only
+ *    (the include_invalid parameter is accepted for source compatibility but
+ *    detached entries are immediately unlinked and never returned).
  *  - kind == WEFT_REG_KIND_ANY accepts either kind; a kind mismatch returns
  *    WEFT_ERR_CONFLICT.
  *  - signature == NULL in find_by_entry matches any signature/kind.
- *  - find_by_token is reserved for dispatcher/JIT cache safety: it ALWAYS
- *    includes tombstones (caller must check weft_registry_entry_is_valid or
- *    atomic entry->valid). After prune the token returns NOT_FOUND. */
+ *  - find_by_token returns the active entry bound to a token; after
+ *    unregister/clear the token returns WEFT_ERR_NOT_FOUND. */
 int weft_registry_find_by_name(weft_registry *reg, const char *name,
                                weft_reg_kind kind,
                                const weft_reg_entry **out);
@@ -227,8 +226,8 @@ int weft_registry_find_by_token(weft_registry *reg, uint32_t token,
  * The binding is write-once: repeated calls are idempotent only when the
  * bridge and token (or token==0) match the existing binding; otherwise
  * WEFT_ERR_CONFLICT is returned. Tokens are never reused (including after
- * unregister/prune); an explicit token below the monotonic high-water mark
- * or equal to any existing tombstone token is rejected with CONFLICT. */
+ * unregister/clear); an explicit token below the monotonic high-water mark or
+ * already bound to another active entry is rejected with CONFLICT. */
 int weft_registry_set_bridge(weft_registry *reg, const void *entry,
                              const char *name, void *guest_bridge,
                              uint32_t token);
@@ -236,8 +235,8 @@ int weft_registry_set_bridge(weft_registry *reg, const void *entry,
 /* Reserve a fresh monotonic token before an engine bridge is created. The
  * token is owned by the caller until set_bridge() consumes it (or
  * release_token() abandons it). Reserved tokens may be published out of order
- * relative to later reservations, while never reusing old/tombstone tokens;
- * releasing a reservation permanently spends that token so it is not reused. */
+ * relative to later reservations, while never reusing old tokens; releasing a
+ * reservation permanently spends that token so it is not reused. */
 int weft_registry_reserve_token(weft_registry *reg, uint32_t *token_out);
 void weft_registry_release_token(weft_registry *reg, uint32_t token);
 /* Provided for API compatibility: bridge/token binding is immutable once

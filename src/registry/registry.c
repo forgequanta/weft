@@ -1,10 +1,11 @@
 /* Hostfunc/hostdata registry for Weft (task 4.1).
  *
  * Thread-safe via a per-registry pthread_rwlock. Entries are immutable-by-
- * identity objects owned by the registry until destroy; unregister only
- * clears the atomic `valid` flag (tombstone) and never frees the entry or
- * its bridge/token fields, so callers holding previously returned pointers
- * never observe a use-after-free.
+ * identity objects while linked. Unregister/clear immediately unlink matching
+ * entries and drop the registry's owner reference so records and bridge/token
+ * metadata are reclaimed; there is no permanent tombstone or post-unregister
+ * lookup/safe-call contract. Acquired reader references keep a detached entry
+ * alive only until their release for legitimate concurrent snapshots/readers.
  */
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
@@ -251,48 +252,31 @@ int weft_registry_clear(weft_registry *reg)
     if (reg == NULL)
         return WEFT_ERR_INVALID;
     pthread_rwlock_wrlock(&reg->lock);
-    for (e = reg->head; e != NULL; e = e->next)
-        atomic_store_explicit(&e->valid, 0, memory_order_release);
+    e = reg->head;
+    reg->head = NULL;
+    reg->tail = NULL;
     pthread_rwlock_unlock(&reg->lock);
+    /* Drop owner references/free outside the registry lock; entries with
+     * acquired reader references are freed on their final release. */
+    while (e != NULL) {
+        weft_reg_entry *next = e->next;
+        e->next = NULL;
+        atomic_store_explicit(&e->valid, 0, memory_order_release);
+        atomic_store_explicit(&e->retired, 1, memory_order_release);
+        entry_release(e);
+        e = next;
+    }
     return WEFT_OK;
 }
 
 int weft_registry_prune(weft_registry *reg, size_t *removed_out)
 {
-    weft_reg_entry **link;
-    weft_reg_entry *detached = NULL;
-    size_t removed = 0;
-
     if (removed_out != NULL)
         *removed_out = 0;
     if (reg == NULL)
         return WEFT_ERR_INVALID;
-    pthread_rwlock_wrlock(&reg->lock);
-    link = &reg->head;
-    reg->tail = NULL;
-    while (*link != NULL) {
-        weft_reg_entry *e = *link;
-        if (!entry_is_active(e)) {
-            *link = e->next;
-            atomic_store_explicit(&e->retired, 1, memory_order_release);
-            e->next = detached;
-            detached = e;
-            removed++;
-        } else {
-            reg->tail = e;
-            link = &e->next;
-        }
-    }
-    pthread_rwlock_unlock(&reg->lock);
-    /* Drop owner references/free outside the registry lock; entries with
-     * active reader references remain valid until their last release. */
-    while (detached != NULL) {
-        weft_reg_entry *next = detached->next;
-        entry_release(detached);
-        detached = next;
-    }
-    if (removed_out != NULL)
-        *removed_out = removed;
+    /* Unregister/clear reclaim entries immediately; prune is retained as a
+     * compatibility no-op that reports zero removed entries. */
     return WEFT_OK;
 }
 
@@ -720,50 +704,73 @@ int weft_registry_register_hostdata(weft_registry *reg, const void *addr,
     return weft_registry_register_hostdata_ex(reg, addr, name, out, NULL);
 }
 
+static int unregister_locked(weft_registry *reg, const void *entry,
+                             const char *name, int require_unbound,
+                             weft_reg_entry **detached_out)
+{
+    weft_reg_entry **link = &reg->head;
+    weft_reg_entry *prev = NULL;
+
+    if (detached_out != NULL)
+        *detached_out = NULL;
+    while (*link != NULL) {
+        weft_reg_entry *e = *link;
+        if (!entry_is_active(e) || strcmp(e->name, name) != 0 ||
+            e->entry != entry) {
+            prev = e;
+            link = &e->next;
+            continue;
+        }
+        if (require_unbound &&
+            (atomic_load_explicit(&e->guest_bridge, memory_order_acquire) !=
+                 NULL ||
+             atomic_load_explicit(&e->token, memory_order_acquire) != 0))
+            return WEFT_ERR_CONFLICT;
+        *link = e->next;
+        if (reg->tail == e)
+            reg->tail = prev;
+        e->next = NULL;
+        atomic_store_explicit(&e->valid, 0, memory_order_release);
+        atomic_store_explicit(&e->retired, 1, memory_order_release);
+        if (detached_out != NULL)
+            *detached_out = e;
+        else
+            entry_release(e);
+        return WEFT_OK;
+    }
+    return WEFT_ERR_NOT_FOUND;
+}
+
 int weft_registry_unregister(weft_registry *reg, const void *entry,
                              const char *name)
 {
-    weft_reg_entry *e;
+    weft_reg_entry *detached = NULL;
+    int rc;
 
     if (reg == NULL || entry == NULL || !valid_nonempty(name))
         return WEFT_ERR_INVALID;
     pthread_rwlock_wrlock(&reg->lock);
-    for (e = reg->head; e != NULL; e = e->next) {
-        if (!entry_is_active(e) || strcmp(e->name, name) != 0 ||
-            e->entry != entry)
-            continue;
-        atomic_store_explicit(&e->valid, 0, memory_order_release);
-        pthread_rwlock_unlock(&reg->lock);
-        return WEFT_OK;
-    }
+    rc = unregister_locked(reg, entry, name, 0, &detached);
     pthread_rwlock_unlock(&reg->lock);
-    return WEFT_ERR_NOT_FOUND;
+    if (rc == WEFT_OK && detached != NULL)
+        entry_release(detached);
+    return rc;
 }
 
 int weft_registry_unregister_if_unbound(weft_registry *reg, const void *entry,
                                         const char *name)
 {
-    weft_reg_entry *e;
+    weft_reg_entry *detached = NULL;
+    int rc;
 
     if (reg == NULL || entry == NULL || !valid_nonempty(name))
         return WEFT_ERR_INVALID;
     pthread_rwlock_wrlock(&reg->lock);
-    for (e = reg->head; e != NULL; e = e->next) {
-        if (!entry_is_active(e) || strcmp(e->name, name) != 0 ||
-            e->entry != entry)
-            continue;
-        if (atomic_load_explicit(&e->guest_bridge, memory_order_acquire) !=
-                NULL ||
-            atomic_load_explicit(&e->token, memory_order_acquire) != 0) {
-            pthread_rwlock_unlock(&reg->lock);
-            return WEFT_ERR_CONFLICT;
-        }
-        atomic_store_explicit(&e->valid, 0, memory_order_release);
-        pthread_rwlock_unlock(&reg->lock);
-        return WEFT_OK;
-    }
+    rc = unregister_locked(reg, entry, name, 1, &detached);
     pthread_rwlock_unlock(&reg->lock);
-    return WEFT_ERR_NOT_FOUND;
+    if (rc == WEFT_OK && detached != NULL)
+        entry_release(detached);
+    return rc;
 }
 
 static int find_by_name_common(weft_registry *reg, const char *name,
@@ -771,9 +778,9 @@ static int find_by_name_common(weft_registry *reg, const char *name,
                                int acquire, const weft_reg_entry **out)
 {
     weft_reg_entry *e;
-    const weft_reg_entry *tombstone = NULL;
     int kind_seen_mismatch = 0;
 
+    (void)include_invalid; /* compatibility: detached entries are gone */
     if (out == NULL)
         return WEFT_ERR_INVALID;
     *out = NULL;
@@ -781,26 +788,15 @@ static int find_by_name_common(weft_registry *reg, const char *name,
         return WEFT_ERR_INVALID;
     pthread_rwlock_rdlock(&reg->lock);
     for (e = reg->head; e != NULL; e = e->next) {
-        if (strcmp(e->name, name) != 0)
+        if (!entry_is_active(e) || strcmp(e->name, name) != 0)
             continue;
         if (kind != WEFT_REG_KIND_ANY && e->kind != kind) {
             kind_seen_mismatch = 1;
             continue;
         }
-        if (entry_is_active(e)) {
-            if (acquire)
-                entry_acquire_internal(e);
-            *out = e;
-            pthread_rwlock_unlock(&reg->lock);
-            return WEFT_OK;
-        }
-        if (tombstone == NULL)
-            tombstone = e;
-    }
-    if (include_invalid && tombstone != NULL) {
         if (acquire)
-            entry_acquire_internal((weft_reg_entry *)tombstone);
-        *out = tombstone;
+            entry_acquire_internal(e);
+        *out = e;
         pthread_rwlock_unlock(&reg->lock);
         return WEFT_OK;
     }
@@ -843,8 +839,8 @@ static int find_by_entry_common(weft_registry *reg, const void *entry,
                                 int acquire, const weft_reg_entry **out)
 {
     weft_reg_entry *e;
-    const weft_reg_entry *tombstone = NULL;
 
+    (void)include_invalid; /* compatibility: detached entries are gone */
     if (out == NULL)
         return WEFT_ERR_INVALID;
     *out = NULL;
@@ -852,27 +848,16 @@ static int find_by_entry_common(weft_registry *reg, const void *entry,
         return WEFT_ERR_INVALID;
     pthread_rwlock_rdlock(&reg->lock);
     for (e = reg->head; e != NULL; e = e->next) {
-        if (e->entry != entry)
+        if (!entry_is_active(e) || e->entry != entry)
             continue;
         if (signature != NULL) {
             if (e->kind != WEFT_REG_KIND_FUNC || e->signature == NULL ||
                 strcmp(e->signature, signature) != 0)
                 continue;
         }
-        if (entry_is_active(e)) {
-            if (acquire)
-                entry_acquire_internal(e);
-            *out = e;
-            pthread_rwlock_unlock(&reg->lock);
-            return WEFT_OK;
-        }
-        if (tombstone == NULL)
-            tombstone = e;
-    }
-    if (include_invalid && tombstone != NULL) {
         if (acquire)
-            entry_acquire_internal((weft_reg_entry *)tombstone);
-        *out = tombstone;
+            entry_acquire_internal(e);
+        *out = e;
         pthread_rwlock_unlock(&reg->lock);
         return WEFT_OK;
     }
@@ -925,6 +910,8 @@ static int find_by_token_common(weft_registry *reg, uint32_t token,
         return WEFT_ERR_INVALID;
     pthread_rwlock_rdlock(&reg->lock);
     for (e = reg->head; e != NULL; e = e->next) {
+        if (!entry_is_active(e))
+            continue;
         if (atomic_load_explicit(&e->token, memory_order_acquire) == token) {
             if (acquire)
                 entry_acquire_internal(e);
@@ -1107,10 +1094,10 @@ int weft_registry_set_bridge(weft_registry *reg, const void *entry,
             return rc;
         }
     } else {
-        /* Explicit tokens must be fresh and never reused (including pruned
-         * tombstone tokens). A token reserved through reserve_token() may be
-         * published after a later reservation (out-of-order), which is
-         * required for concurrent registrations. */
+        /* Explicit tokens must be fresh and never reused (including tokens
+         * belonging to previously unregistered entries). A token reserved
+         * through reserve_token() may be published after a later reservation
+         * (out-of-order), which is required for concurrent registrations. */
         reserved = token_reserved_locked(reg, token, &reservation_link);
         if (!reserved) {
             if (reg->token_exhausted || token < reg->next_token) {

@@ -697,6 +697,46 @@ static int case_lazy_late_register(const case_env *env)
     return pass(env);
 }
 
+static int case_unregister_resolution(const case_env *env)
+{
+    void *h = NULL;
+    void *fn = NULL;
+    weft_guest_regs r;
+    int rc;
+
+    if (open_guest(env, "libguest_registry_missing.so", RTLD_LAZY, &h) != 0)
+        return 1;
+    if (h == NULL)
+        return failf(env, "RTLD_LAZY dlopen unexpectedly failed: %s",
+                     weft_engine_dlerror(env->e));
+    if (register_hostfunc(env, (const void *)&host_missing,
+                          "weft_missing_symbol", "iFi", 1) != 0)
+        return 1;
+    if (weft_registry_unregister(env->reg, (const void *)&host_missing,
+                                 "weft_missing_symbol") != WEFT_OK)
+        return failf(env, "unregister hostfunc failed");
+    if (lookup(env, h, "call_missing", &fn) != 0)
+        return 1;
+    memset(&r, 0, sizeof(r));
+    r.rdi = 5;
+    r.rflags = 0x202;
+    rc = weft_engine_call(env->e, fn, &r);
+    if (rc == WEFT_OK)
+        return failf(env,
+                     "unregistered symbol lazily resolved after unregister");
+    if (atomic_load(&g_host_missing_calls) != 0)
+        return failf(env, "unregistered host callback was still invoked");
+    {
+        const char *err = weft_engine_dlerror(env->e);
+        if (err == NULL || strstr(err, "weft_missing_symbol") == NULL)
+            return failf(env,
+                         "unresolved-after-unregister dlerror lacks symbol: "
+                         "'%s'", err ? err : "(null)");
+    }
+    teardown(env);
+    return pass(env);
+}
+
 static int case_lazy_unresolved_safe(const case_env *env)
 {
     void *h = NULL, *fn = NULL;
@@ -840,7 +880,7 @@ static int case_unknown_hostdata_alternate(const case_env *env)
 
     /* Create an alternate mapping for &host_test_i through a hostfunc entry,
      * then make that address registered as hostdata under another name. This
-     * is legal registry-wise because the func entry is tombstoned first. */
+     * is legal registry-wise because the func entry is unregistered first. */
     if (register_hostfunc(env, (const void *)&host_test_i,
                           "test_host_alias_fn", "iFi", 2) != 0)
         return 1;
@@ -980,6 +1020,7 @@ static const struct case_desc k_cases[] = {
     { "priority_resolver_wrapped", case_priority_resolver_wrapped, 1 },
     { "missing_now", case_missing_now, 1 },
     { "lazy_late_register", case_lazy_late_register, 1 },
+    { "unregister_resolution", case_unregister_resolution, 1 },
     { "lazy_unresolved_safe", case_lazy_unresolved_safe, 1 },
     { "guest_dlsym_failure_nonfatal", case_guest_dlsym_failure_nonfatal, 0 },
     { "hostdata_not_callable", case_hostdata_not_callable, 1 },

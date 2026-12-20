@@ -138,18 +138,16 @@ int main(int argc, char **argv)
     CHECK(g_host_data == 123, "guest hostdata write expected 123 got %d",
           g_host_data);
 
-    /* Unregister: name lookup fails, old bridge call is a safe failure and
-     * never reaches the host function. */
+    /* Unregister removes lookup visibility immediately; old bridge pointers
+     * are caller UB and are not invoked as a safety-failure contract. */
     CHECK(weft_unregister_hostfunc(w, (const void *)&pub_host_i,
                                    "test_host_i") == WEFT_OK,
           "unregister_hostfunc failed");
     CHECK(weft_unregister_hostfunc(w, (const void *)&pub_host_i,
                                    "test_host_i") < 0,
           "second unregister should fail");
-    v = call_i(5);
-    CHECK(g_host_calls == 1 && v != 21,
-          "unregistered old pointer still called host: v=%d calls=%d", v,
-          g_host_calls);
+    CHECK(g_host_calls == 1,
+          "unregister unexpectedly invoked host callback");
 
     /* hostdata resolved as a function must be a hard loader error. */
     CHECK(weft_register_hostdata(w, &g_call_data, "test_host_call") == WEFT_OK,

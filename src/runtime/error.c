@@ -9,10 +9,12 @@
 /*
  * Runtime error module.
  *
- * Reuses the thread-local, context-keyed error storage from src/loader/dl_api
- * so weft_dlerror(w), weft_dlerror(NULL) and the loader API observe the same
- * POSIX-style error semantics (per-thread, per-context, consume-on-read,
- * bounded/truncated messages).
+ * Reuses the bounded thread-local error storage from src/loader/dl_api
+ * (one global/default slot and one singleton-context slot) so
+ * weft_dlerror(w), weft_dlerror(NULL) and the loader API observe the same
+ * POSIX-style error semantics (per-thread, consume-on-read, bounded/truncated
+ * messages). Non-NULL context pointers select the context slot without being
+ * dereferenced or recorded globally.
  */
 
 int weft_error_set_v(const weft_ctx *ctx, const char *fmt, va_list ap)
@@ -58,7 +60,7 @@ const char *weft_error_peek(const weft_ctx *ctx)
 
 const char *weft_dlerror(weft_ctx *w)
 {
-    /* Safe for stale handles too: dl_api keys slots by pointer value and does
-     * not dereference the context pointer. */
+    /* Safe for stale handles too: dl_api selects the bounded context slot by
+     * NULL/non-NULL without dereferencing the context pointer. */
     return weft_dlapi_error_get((const weft_ctx *)w);
 }

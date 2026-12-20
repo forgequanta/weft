@@ -15,7 +15,7 @@ extern "C" {
 #endif
 
 /*
- * Host libffi call stub / closure wrapper (host LoongArch64 side).
+ * Host libffi call stub / closure wrapper (portable libffi host side).
  * Raw CIF/closure objects are per-object owned; the convenience/cached CIF
  * entry points use a bounded internal thread-safe cache (see below). No
  * abort/stderr output.
@@ -73,12 +73,14 @@ int weft_stub_cif_from_types(const weft_sig_type *ret_type,
                              char *errbuf, size_t errlen);
 
 /*
- * Cached CIF variants used by bridge/vaargs/runtime callback paths. The cache
- * is content-keyed by the complete ret/promoted-arg type fingerprint
- * (including nargs/nfixed), bounded (LRU), thread-safe, and builds missing
- * entries (type tree + ffi_prep_cif*) outside the cache lock. Returned CIFs
- * must be released with weft_stub_cif_destroy(). Entries are self-contained
- * deep-owned type trees, so context unload/unregistration invalidation via
+ * Cached CIF variants used by bridge/vaargs/runtime callback and closure
+ * paths. The cache is content-keyed by the complete ret/promoted-arg type
+ * fingerprint (including nargs/nfixed), bounded LRU with refcounted entries
+ * (so held closures/callers keep their CIF alive past eviction/clear),
+ * thread-safe, and builds missing entries (type tree + ffi_prep_cif*)
+ * outside the cache lock. Returned CIFs must be released with
+ * weft_stub_cif_destroy(). Entries are self-contained deep-owned type trees,
+ * so context unload/unregistration invalidation via
  * weft_stub_cif_cache_clear() cannot leave dangling type pointers.
  */
 int weft_stub_cif_from_sig_cached(const weft_sig_parsed *sig,
@@ -177,9 +179,9 @@ void weft_stub_closure_destroy(weft_stub_closure *closure);
 /*
  * Dynamic runtime-signature variadic closure fallback hook.
  * libffi closure CIFs are static; this function always returns
- * WEFT_ERR_UNSUPPORTED and explains that callers need a closure cache keyed
- * by runtime signature or a custom LoongArch trampoline. It never silently
- * creates a wrong-signature closure.
+ * WEFT_ERR_UNSUPPORTED and explains that callers need an explicit
+ * per-signature closure or a closure cache keyed by runtime signature. It
+ * never silently creates a wrong-signature closure.
  */
 int weft_stub_closure_create_dynamic(const weft_sig_type *ret_type,
                                      weft_stub_callback_fn callback,

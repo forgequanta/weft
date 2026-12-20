@@ -711,9 +711,9 @@ static int case_reenter(const char *guest)
     return 0;
 }
 
-/* Concurrent public hostfunc register/dispatch/unregister stress on the real
- * engine: four host call threads continuously call a guest entry that invokes
- * a registered host callback while a toggler unregisters/re-registers it. */
+/* Legal concurrent public hostfunc stress on the real engine: host call
+ * threads keep using one stable registered callback while a toggler
+ * registers/unregisters different hostfunc entries concurrently. */
 static atomic_int g_stress_host_calls;
 
 static int host_stress_cb(int a, int b)
@@ -722,13 +722,17 @@ static int host_stress_cb(int a, int b)
     return a + b + 100;
 }
 
+static int host_stress_toggle_cb(int a, int b)
+{
+    return a * 3 + b;
+}
+
 struct stress_worker_arg {
     guest_scalar_fn guest_scalar;
     int tid;
     int iters;
     pthread_barrier_t *start;
     atomic_int *ok;
-    atomic_int *safe;
     atomic_int *bad;
 };
 
@@ -743,8 +747,6 @@ static void *stress_dispatch_worker(void *opaque)
         int r = a->guest_scalar(host_stress_cb, a->tid, i);
         if (r == expect) {
             atomic_fetch_add_explicit(a->ok, 1, memory_order_relaxed);
-        } else if (r == 0 || r == -1000) {
-            atomic_fetch_add_explicit(a->safe, 1, memory_order_relaxed);
         } else {
             if (atomic_fetch_add_explicit(a->bad, 1, memory_order_relaxed) ==
                 0)
@@ -771,21 +773,26 @@ static void *stress_toggle_worker(void *opaque)
 
     pthread_barrier_wait(a->start);
     for (i = 0; i < a->cycles; i++) {
-        int rc = weft_unregister_hostfunc(
-            a->w, (const void *)host_stress_cb, "host_stress_cb");
+        char name[64];
+        int rc;
+        snprintf(name, sizeof(name), "host_stress_toggle_%d", i & 7);
+        rc = weft_register_hostfunc(a->w,
+                                    (const void *)host_stress_toggle_cb,
+                                    name, "iFii");
         if (rc != WEFT_OK) {
             fprintf(stderr,
-                    "callbacks.concurrent_registry: unregister cycle %d rc=%d\n",
+                    "callbacks.concurrent_registry: register cycle %d rc=%d\n",
                     i, rc);
             atomic_fetch_add_explicit(a->errors, 1, memory_order_relaxed);
             return NULL;
         }
         sched_yield();
-        rc = weft_register_hostfunc(a->w, (const void *)host_stress_cb,
-                                    "host_stress_cb", "iFii");
+        rc = weft_unregister_hostfunc(a->w,
+                                      (const void *)host_stress_toggle_cb,
+                                      name);
         if (rc != WEFT_OK) {
             fprintf(stderr,
-                    "callbacks.concurrent_registry: register cycle %d rc=%d\n",
+                    "callbacks.concurrent_registry: unregister cycle %d rc=%d\n",
                     i, rc);
             atomic_fetch_add_explicit(a->errors, 1, memory_order_relaxed);
             return NULL;
@@ -806,13 +813,12 @@ static int case_concurrent_registry(const char *guest)
     pthread_t toggler;
     struct stress_worker_arg args[NWORKERS];
     struct stress_toggle_arg toggle;
-    atomic_int ok, safe, bad, errors;
+    atomic_int ok, bad, errors;
     int i;
     int rc = 0;
 
     atomic_init(&g_stress_host_calls, 0);
     atomic_init(&ok, 0);
-    atomic_init(&safe, 0);
     atomic_init(&bad, 0);
     atomic_init(&errors, 0);
 
@@ -834,7 +840,6 @@ static int case_concurrent_registry(const char *guest)
         args[i].iters = ITERS;
         args[i].start = &start;
         args[i].ok = &ok;
-        args[i].safe = &safe;
         args[i].bad = &bad;
         CHECK(pthread_create(&workers[i], NULL, stress_dispatch_worker,
                              &args[i]) == 0,
@@ -1074,10 +1079,11 @@ static int case_unregister(const char *guest)
     CHECK(weft_unregister_hostfunc(w, (const void *)host_unreg_cb,
                                    "host_unreg_cb") == WEFT_OK,
           "unregister_hostfunc(host_unreg_cb) failed");
-
-    r = guest_null(host_unreg_cb, 41);
-    CHECK(r != 42,
-          "unregistered callback still returned success value 42 (no safe failure)");
+    CHECK(weft_unregister_hostfunc(w, (const void *)host_unreg_cb,
+                                   "host_unreg_cb") < 0,
+          "second unregister_hostfunc(host_unreg_cb) should fail");
+    /* Old bridge pointers are caller UB after unregister; do not call them.
+     * Host call count must remain at the one pre-unregister invocation. */
     CHECK_INT(g_unreg_calls, 1);
 
     case_end(w, h);

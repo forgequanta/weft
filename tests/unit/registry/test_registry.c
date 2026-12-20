@@ -5,8 +5,8 @@
  *     same-pointer/different-signature and same-name conflicts
  *   - hostdata registration, namespace isolation and non-callable kind
  *   - callback and vaargs registration metadata round-trip
- *   - unregister semantics (active lookups fail, tombstone stays valid=0,
- *     bridge/token not freed, re-registration under same name works)
+ *   - unregister semantics (immediate unlink/reclaim, old lookups fail,
+ *     record/bridge binding reclaimed, re-registration under same name works)
  *   - invalid arguments (NULL/empty names, bad signatures, NULL data addr)
  *   - concurrent register/find/unregister across 8 threads
  *   - registry lifecycle: create/destroy/clear/reuse, explicit handles
@@ -624,7 +624,7 @@ static void test_invalid_arguments(void)
 }
 
 /* ------------------------------------------------------------------ */
-static void test_unregister_tombstone(void)
+static void test_unregister_immediate_reclaim(void)
 {
     weft_registry *reg = NULL;
     weft_reg_entry *first = NULL;
@@ -667,56 +667,37 @@ static void test_unregister_tombstone(void)
              WEFT_ERR_NOT_FOUND);
     CHECK(weft_registry_entry_is_valid(first) == 1);
 
-    /* Unregister by entry + name. */
+    /* Unregister by entry + name immediately unlinks/reclaims the entry. */
     CHECK_RC(weft_registry_unregister(reg, fn_a(), "gone"), WEFT_OK);
 
-    /* Active lookup no longer returns the entry. */
+    /* Name, entry, token and include_invalid lookups all fail immediately. */
     CHECK_RC(weft_registry_find_by_name(reg, "gone", WEFT_REG_KIND_ANY, &e),
              WEFT_ERR_NOT_FOUND);
     CHECK(e == NULL);
     CHECK_RC(weft_registry_find_by_entry(reg, fn_a(), "iFi", &e),
              WEFT_ERR_NOT_FOUND);
-
-    /* Tombstone is retained with valid == 0; bridge/token untouched. */
-    CHECK(weft_registry_entry_is_valid(first) == 0);
-    CHECK(first->valid == 0);
-    CHECK(first->guest_bridge == (void *)&v);
-    CHECK(first->token == 42);
-    CHECK_RC(weft_registry_find_by_token(reg, 42, &e), WEFT_OK);
-    CHECK(e == first);
-    CHECK(weft_registry_entry_is_valid(e) == 0);
-    weft_registry_entry_release(e);
-    e = NULL;
-    CHECK_RC(weft_registry_find_by_name_ex(reg, "gone", WEFT_REG_KIND_ANY, 1, &e),
-             WEFT_OK);
-    CHECK(e == first);
-    CHECK(e != NULL && e->valid == 0);
-    weft_registry_entry_release(e);
-    e = NULL;
+    CHECK_RC(weft_registry_find_by_token(reg, 42, &e), WEFT_ERR_NOT_FOUND);
+    CHECK_RC(weft_registry_find_by_name_ex(reg, "gone", WEFT_REG_KIND_ANY, 1,
+                                           &e),
+             WEFT_ERR_NOT_FOUND);
 
     /* Double unregister reports not found. */
     CHECK_RC(weft_registry_unregister(reg, fn_a(), "gone"),
              WEFT_ERR_NOT_FOUND);
 
-    /* Re-registering the same name works and creates a fresh active entry. */
+    /* Re-registering the same name works and creates a fresh entry. */
     CHECK_RC(weft_registry_register_func(reg, fn_a(), "gone", "iFi", &second),
              WEFT_OK);
-    CHECK(second != NULL && second != first);
+    CHECK(second != NULL);
     CHECK(weft_registry_entry_is_valid(second) == 1);
-    CHECK(weft_registry_entry_is_valid(first) == 0);
     CHECK_RC(weft_registry_find_by_name(reg, "gone", WEFT_REG_KIND_FUNC, &e),
              WEFT_OK);
     CHECK(e == second);
     weft_registry_entry_release(e);
     e = NULL;
+    CHECK_RC(weft_registry_find_by_token(reg, 42, &e), WEFT_ERR_NOT_FOUND);
 
-    /* Old tombstone token still resolves to invalid entry, not new one. */
-    CHECK_RC(weft_registry_find_by_token(reg, 42, &e), WEFT_OK);
-    CHECK(e == first && e->valid == 0);
-    weft_registry_entry_release(e);
-    e = NULL;
-
-    /* Old tombstones do not trigger signature conflicts on reuse. */
+    /* Reusing a name with a different signature after unregister works. */
     CHECK_RC(weft_registry_unregister(reg, fn_a(), "gone"), WEFT_OK);
     CHECK_RC(weft_registry_register_func(reg, fn_a(), "gone", "vFv", &second),
              WEFT_OK);
@@ -725,10 +706,9 @@ static void test_unregister_tombstone(void)
     /* Hostdata unregister path also works. */
     {
         static int dat = 5;
-        weft_reg_entry *de = NULL;
-        CHECK_RC(weft_registry_register_hostdata(reg, &dat, "dat", &de), WEFT_OK);
+        CHECK_RC(weft_registry_register_hostdata(reg, &dat, "dat", NULL),
+                 WEFT_OK);
         CHECK_RC(weft_registry_unregister(reg, &dat, "dat"), WEFT_OK);
-        CHECK(de != NULL && weft_registry_entry_is_valid(de) == 0);
         CHECK_RC(weft_registry_find_by_name(reg, "dat", WEFT_REG_KIND_ANY, &e),
                  WEFT_ERR_NOT_FOUND);
     }
@@ -794,30 +774,23 @@ static void test_bridge_token_lifecycle(void)
     t2 = atomic_load(&e2->token);
     CHECK(t2 > t1);
 
-    /* Tombstone remains visible by token with valid==0. */
+    /* Unregister reclaims the entry immediately; old token is not found. */
     CHECK_RC(weft_registry_unregister(reg, fn_a(), "tok_a"), WEFT_OK);
-    CHECK_RC(weft_registry_find_by_token(reg, t1, &q), WEFT_OK);
-    CHECK(q == e1 && weft_registry_entry_is_valid(q) == 0);
-    weft_registry_entry_release(q);
-    q = NULL;
-    CHECK(atomic_load(&e1->guest_bridge) == (void *)&v1);
-
-    /* prune reclaims tombstones; old token now safely returns NOT_FOUND. */
-    CHECK_RC(weft_registry_prune(NULL, &removed), WEFT_ERR_INVALID);
-    CHECK_RC(weft_registry_prune(reg, &removed), WEFT_OK);
-    CHECK(removed == 1);
     CHECK_RC(weft_registry_find_by_token(reg, t1, &q), WEFT_ERR_NOT_FOUND);
     CHECK_RC(weft_registry_find_by_name_ex(reg, "tok_a", WEFT_REG_KIND_ANY, 1,
                                            &q),
              WEFT_ERR_NOT_FOUND);
+    CHECK_RC(weft_registry_prune(NULL, &removed), WEFT_ERR_INVALID);
+    CHECK_RC(weft_registry_prune(reg, &removed), WEFT_OK);
+    CHECK(removed == 0);
     CHECK_RC(weft_registry_find_by_name(reg, "tok_b", WEFT_REG_KIND_FUNC, &q),
              WEFT_OK);
     CHECK(q == e2);
     weft_registry_entry_release(q);
     q = NULL;
-    CHECK_RC(weft_registry_prune(reg, NULL), WEFT_OK); /* nothing to remove */
+    CHECK_RC(weft_registry_prune(reg, NULL), WEFT_OK); /* no-op */
 
-    /* Auto tokens continue monotonically after prune (no tombstone reuse). */
+    /* Auto tokens continue monotonically after unregister (no reuse). */
     CHECK_RC(weft_registry_register_func(reg, fn_c(), "tok_c", "vFv", &e3),
              WEFT_OK);
     CHECK_RC(weft_registry_set_bridge(reg, fn_c(), "tok_c", (void *)&v3, 0),
@@ -827,8 +800,8 @@ static void test_bridge_token_lifecycle(void)
     CHECK(t3 != t1);
     CHECK_RC(weft_registry_find_by_token(reg, t1, &q), WEFT_ERR_NOT_FOUND);
 
-    /* Stale explicit token (pruned tombstone's token) is rejected; a fresh
-     * explicit token works and advances the monotonic high-water mark. */
+    /* Stale explicit token (already used) is rejected; a fresh explicit token
+     * works and advances the monotonic high-water mark. */
     CHECK_RC(weft_registry_register_func(reg, fn_a(), "tok_d", "vFv", &e4),
              WEFT_OK);
     CHECK_RC(weft_registry_clear_bridge(reg, fn_a(), "tok_d"), WEFT_OK);
@@ -893,7 +866,7 @@ static void test_lifecycle_foreach(void)
     weft_registry_entry_release(e);
     e = NULL;
 
-    /* foreach visits active entries only unless include_invalid. */
+    /* foreach visits only currently linked entries; detached entries are gone. */
     CHECK_RC(weft_registry_register_func(reg1, fn_b(), "two", "iFi", NULL),
              WEFT_OK);
     count = 0;
@@ -905,12 +878,12 @@ static void test_lifecycle_foreach(void)
     CHECK(count == 1);
     count = 0;
     CHECK_RC(weft_registry_foreach(reg1, 1, count_visitor, &count), WEFT_OK);
-    CHECK(count == 2);
+    CHECK(count == 1);
     CHECK_RC(weft_registry_foreach(NULL, 0, count_visitor, &count),
              WEFT_ERR_INVALID);
     CHECK_RC(weft_registry_foreach(reg1, 0, NULL, &count), WEFT_ERR_INVALID);
 
-    /* clear(): all active entries stop resolving, registry reusable. */
+    /* clear(): all entries are unlinked/reclaimed, registry reusable. */
     CHECK_RC(weft_registry_clear(NULL), WEFT_ERR_INVALID);
     CHECK_RC(weft_registry_clear(reg1), WEFT_OK);
     CHECK_RC(weft_registry_find_by_name(reg1, "two", WEFT_REG_KIND_ANY, &e),
@@ -918,18 +891,13 @@ static void test_lifecycle_foreach(void)
     count = 0;
     CHECK_RC(weft_registry_foreach(reg1, 0, count_visitor, &count), WEFT_OK);
     CHECK(count == 0);
-    /* clear() retains tombstones for safety; prune() reclaims them. */
     count = 0;
     CHECK_RC(weft_registry_foreach(reg1, 1, count_visitor, &count), WEFT_OK);
-    CHECK(count == 2);
+    CHECK(count == 0);
     {
-        size_t removed = 0;
+        size_t removed = 99;
         CHECK_RC(weft_registry_prune(reg1, &removed), WEFT_OK);
-        CHECK(removed == 2);
-        count = 0;
-        CHECK_RC(weft_registry_foreach(reg1, 1, count_visitor, &count),
-                 WEFT_OK);
-        CHECK(count == 0);
+        CHECK(removed == 0);
     }
     /* reg2 untouched by reg1 clear. */
     CHECK_RC(weft_registry_find_by_name(reg2, "same", WEFT_REG_KIND_ANY, &e),
@@ -1097,17 +1065,8 @@ static void *bridge_reader(void *arg)
     for (i = 0; i < BRIDGE_LOOPS; i++) {
         const weft_reg_entry *q = NULL;
         int rc = weft_registry_find_by_token(a->reg, a->token, &q);
-        if (rc != WEFT_OK) {
+        if (rc != WEFT_ERR_NOT_FOUND || q != NULL)
             a->errors++;
-            continue;
-        }
-        /* Fields stay immutable in the tombstone; only valid flips to 0. */
-        if (q != a->entry ||
-            atomic_load(&q->guest_bridge) != a->bridge ||
-            atomic_load(&q->token) != a->token ||
-            atomic_load(&q->valid) != 0)
-            a->errors++;
-        weft_registry_entry_release(q);
     }
     pthread_barrier_wait(a->barrier); /* E: done */
     return NULL;
@@ -1228,7 +1187,6 @@ static void test_concurrency(void)
         CHECK(count == 1);
     }
     CHECK_RC(weft_registry_unregister(reg, fn_a(), "shared_fn"), WEFT_OK);
-    CHECK(weft_registry_entry_is_valid(shared) == 0);
     CHECK_RC(weft_registry_find_by_name(reg, "shared_fn", WEFT_REG_KIND_FUNC, &e),
              WEFT_ERR_NOT_FOUND);
 
@@ -1406,7 +1364,7 @@ static int foreach_prune_visitor(const weft_reg_entry *entry, void *user)
             s->ok = 0;
         }
         if (weft_registry_prune(s->reg, &removed) != WEFT_OK ||
-            removed == 0)
+            removed != 0)
             s->ok = 0;
         groom_freed_heap();
         return 0;
@@ -1593,8 +1551,10 @@ static void test_entry_acquire_release_contract(void)
     CHECK(e == out);
     CHECK_RC(weft_registry_unregister(reg, fn_a(), "life"), WEFT_OK);
     CHECK_RC(weft_registry_prune(reg, &removed), WEFT_OK);
-    CHECK(removed == 1);
+    CHECK(removed == 0);
     if (e != NULL) {
+        /* An acquired reference keeps the detached entry readable until
+         * release; it is no longer reachable from the registry above. */
         CHECK(strcmp(e->name, "life") == 0);
         CHECK(e->signature != NULL && strcmp(e->signature, "iFi") == 0);
         CHECK(e->parsed != NULL);
@@ -1691,7 +1651,7 @@ int main(void)
     test_hostdata_isolation();
     test_callback_vaargs_metadata();
     test_invalid_arguments();
-    test_unregister_tombstone();
+    test_unregister_immediate_reclaim();
     test_bridge_token_lifecycle();
     test_lifecycle_foreach();
     test_concurrent_bridge_token();

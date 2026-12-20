@@ -83,6 +83,9 @@ WEFT_API void        weft_engine_cleanup(weft_engine *e);
 WEFT_API void       *weft_engine_dlopen(weft_engine *e, const char *path, int mode);
 WEFT_API void       *weft_engine_dlsym(weft_engine *e, void *handle, const char *name);
 WEFT_API int         weft_engine_dlclose(weft_engine *e, void *handle);
+/* Standard libc requests (e.g. RTLD_DI_LINKMAP) keep their public values.
+ * Internal control requests must use the typed, versioned request structs and
+ * request IDs from weft_engine_protocol.h. */
 WEFT_API int         weft_engine_dlinfo(weft_engine *e, void *handle, int req, void *arg);
 WEFT_API const char *weft_engine_dlerror(weft_engine *e);
 WEFT_API int         weft_engine_call(weft_engine *e, void *entry, weft_guest_regs *regs);
@@ -147,14 +150,15 @@ typedef int (*weft_engine_symbol_resolver_fn)(
  *     rax/rdx/xmm0/xmm1 back to the guest. Set WEFT_ENGINE_CALLBACK_X87_RETURN
  *     in `*out_flags` when `x87_ret` holds an 80-bit x87 return value ('D' or
  *     x87-class aggregate), which the engine pushes onto the guest x87 stack;
- *   - returning a non-zero weft_status is a safe failure: return registers are
- *     zeroed (including a zero x87 return slot for x87 return signatures),
- *     engine dlerror records the diagnostic, and no host call is made.
+ *   - returning a non-zero weft_status fails the bridge call: return
+ *     registers are zeroed (including a zero x87 return slot for x87 return
+ *     signatures), engine dlerror records the diagnostic, and no host call is
+ *     made.
  * Pass fn == NULL to clear the dispatcher; subsequent bridge creation fails
- * except for the safe whitelist, while existing bridges fail safely if
- * invoked without a dispatcher and outside the whitelist. The hook is
- * process-global engine state like the rest of weft_engine_* and is exported
- * only for Weft core wiring.
+ * except for the explicit scalar whitelist. An existing bridge whose signature
+ * requires the dispatcher and is invoked without one fails with a recorded
+ * dlerror diagnostic. The hook is process-global engine state like the rest of
+ * weft_engine_* and is exported only for Weft core wiring.
  */
 #define WEFT_ENGINE_CALLBACK_X87_RETURN 0x1u
 typedef int (*weft_engine_callback_dispatch_fn)(
@@ -173,13 +177,15 @@ WEFT_API int         weft_engine_set_callback_dispatcher(
     weft_engine *e, weft_engine_callback_dispatch_fn fn, void *user);
 
 /*
- * Mark a callback bridge tombstoned without freeing its box64 AddBridge brick
- * or alternate mapping (addAlternate has no delete; freeing would risk JIT
- * UAF). Subsequent calls through the old pointer fail safely/return 0 and set
- * weft_engine_dlerror. Re-registering the same host_entry + signature through
- * weft_engine_make_callback_bridge() reactivates the existing bridge with the
- * new token; a different signature for a tombstoned host_entry is rejected as
- * a conflict because the alternate target cannot be replaced.
+ * Immediately remove and release the callback bridge record for host_entry
+ * and signature. The old bridge pointer becomes invalid; calling it after
+ * invalidation is caller UB (it may crash) and is not detected or handled as
+ * a recoverable error. Re-registering the same host_entry + signature through
+ * weft_engine_make_callback_bridge() creates a fresh bridge record; because
+ * box64's addAlternate has no delete, the old alternate mapping may remain as
+ * an implementation-level residual record. A different signature for the same
+ * host_entry is rejected as a conflict because the alternate target cannot be
+ * replaced.
  */
 WEFT_API int         weft_engine_invalidate_callback_bridge(
     weft_engine *e, const void *host_entry, const char *signature);
