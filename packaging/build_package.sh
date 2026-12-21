@@ -75,7 +75,8 @@ export SOURCE_DATE_EPOCH="$EPOCH"
 
 LIBWEFT="$BUILD_DIR/libweft.so"
 LIBENGINE="$BUILD_DIR/libweft-engine.so"
-for f in "$LIBWEFT" "$LIBENGINE"; do
+WEFTEXEC="$BUILD_DIR/weft-exec"
+for f in "$LIBWEFT" "$LIBENGINE" "$WEFTEXEC"; do
     if [ ! -f "$f" ]; then
         die "missing build artifact: $f
 Build first with:
@@ -111,6 +112,7 @@ mkdir -p "$STAGE/usr/local/lib" "$STAGE/usr/local/include" "$DOCDIR"
 
 install -m 0755 "$LIBWEFT" "$STAGE/usr/local/lib/libweft.so"
 install -m 0755 "$LIBENGINE" "$STAGE/usr/local/lib/libweft-engine.so"
+install -m 0755 "$WEFTEXEC" "$STAGE/usr/local/lib/weft-exec"
 install -m 0644 \
     "$REPO_ROOT/include/weft.h" \
     "$REPO_ROOT/include/weft_types.h" \

@@ -19,7 +19,7 @@ weft_engine_dlopen weft_engine_dlsym weft_engine_dlclose \
 weft_engine_dlinfo weft_engine_dlerror weft_engine_call \
 weft_engine_make_callback_bridge weft_engine_set_symbol_resolver \
 weft_engine_handle_signal weft_engine_set_callback_dispatcher \
-weft_engine_invalidate_callback_bridge"
+weft_engine_invalidate_callback_bridge weft_engine_exec_main"
 ENGINE_ALLOWED_EXPORTS="$ENGINE_REQUIRED_EXPORTS"
 
 fail() {

@@ -58,3 +58,15 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/WeftSanitizers.cmake")
     include(cmake/WeftSanitizers.cmake)
 endif()
+
+# Guest x86_64 executable launcher, deployed beside libweft-engine.so.
+add_executable(weft-exec tools/weft-exec.c)
+target_include_directories(weft-exec PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include")
+add_dependencies(weft-exec weft-engine)
+target_link_libraries(weft-exec PRIVATE
+    "${CMAKE_BINARY_DIR}/libweft-engine.so")
+set_target_properties(weft-exec PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    BUILD_RPATH "$ORIGIN"
+    INSTALL_RPATH "$ORIGIN")

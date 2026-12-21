@@ -66,7 +66,8 @@ ENGINE_REQUIRED_EXPORTS="weft_engine_init weft_engine_cleanup weft_engine_dlopen
 weft_engine_dlsym weft_engine_dlclose weft_engine_dlinfo \
 weft_engine_dlerror weft_engine_call weft_engine_make_callback_bridge \
 weft_engine_set_symbol_resolver weft_engine_handle_signal \
-weft_engine_set_callback_dispatcher weft_engine_invalidate_callback_bridge"
+weft_engine_set_callback_dispatcher weft_engine_invalidate_callback_bridge \
+weft_engine_exec_main"
 ENGINE_ALLOWED_EXPORTS="$ENGINE_REQUIRED_EXPORTS"
 ENGINE_ALLOWED_LOCAL_GLUE="calloc dlopen dlsym free"
 FORBIDDEN_DEP_PATTERN='libbox64|libbox64-shared|libnbl|libpython3'
@@ -287,7 +288,7 @@ SDK_FILE="${SDK_NAME}.tar.gz"
 DEB_FILE="weft_${VERSION}_${DEB_ARCH}.deb"
 
 [ -x "$BUILD_SCRIPT" ] || fail "build script not executable: $BUILD_SCRIPT"
-for f in "$BUILD_DIR/libweft.so" "$BUILD_DIR/libweft-engine.so"; do
+for f in "$BUILD_DIR/libweft.so" "$BUILD_DIR/libweft-engine.so" "$BUILD_DIR/weft-exec"; do
     [ -f "$f" ] || fail "missing build artifact: $f (build with cmake first)"
 done
 
@@ -424,6 +425,7 @@ usr/local/include/weft_engine.h
 usr/local/include/weft_types.h
 usr/local/lib/libweft-engine.so
 usr/local/lib/libweft.so
+usr/local/lib/weft-exec
 usr/local/share/doc/weft/LICENSE.box64.txt
 usr/local/share/doc/weft/README.md
 usr/local/share/doc/weft/THIRD-PARTY-NOTICES.txt
@@ -468,7 +470,7 @@ if [ "$DEB_LIST" != "$ALLOWED_FILES" ]; then
     fail "deb data file list differs from allowed manifest"
 fi
 scan_forbidden_names "deb" "$DEB_LIST"
-pass "contents: SDK and deb contain only the allowed 11 payload files (+ SDK manifest)"
+pass "contents: SDK and deb contain only the allowed 12 payload files (+ SDK manifest)"
 
 # Scan every extracted file for ELF type and hash-check libraries against build.
 for label_prefix in "sdk:$SDK_TOP" "deb:$DEB_ROOT"; do
@@ -482,6 +484,9 @@ for label_prefix in "sdk:$SDK_TOP" "deb:$DEB_ROOT"; do
                 printf '%s' "$ftype" | grep -q 'ELF' || fail "$label: $rel is not an ELF shared object"
                 printf '%s' "$ftype" | grep -q 'shared object' || fail "$label: $rel is not a shared object"
                 ;;
+            usr/local/lib/weft-exec)
+                printf '%s' "$ftype" | grep -q 'ELF' || fail "$label: $rel is not an ELF executable"
+                ;;
             *)
                 if printf '%s' "$ftype" | grep -q 'ELF'; then
                     fail "$label: unexpected ELF binary in payload: $rel"
@@ -493,6 +498,8 @@ for label_prefix in "sdk:$SDK_TOP" "deb:$DEB_ROOT"; do
         || fail "$label: libweft.so differs from build artifact (possible non-Weft binary)"
     cmp -s "$root/usr/local/lib/libweft-engine.so" "$BUILD_DIR/libweft-engine.so" \
         || fail "$label: libweft-engine.so differs from build artifact (possible NBL/box64 binary)"
+    cmp -s "$root/usr/local/lib/weft-exec" "$BUILD_DIR/weft-exec" \
+        || fail "$label: weft-exec differs from build artifact"
 done
 pass "binary audit: only expected ELF shared objects; byte-identical to build/libweft*.so"
 

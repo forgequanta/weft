@@ -43,7 +43,9 @@ BUILD_DIR="${WEFT_BUILD_DIR:-$REPO_ROOT/build}"
 CC_BIN="${CC:-cc}"
 REAL_LIB="${REAL_ENGINE_LIB:-/opt/baidunetdisk/libbrowserengine-x86_64.so}"
 APP_DIR="/opt/baidunetdisk"
-NBL_SHIM_SRC="${WEFT_NBL_SHIM_SRC:-/home/wgq/workspace/loong-apps/scripts/baidunetdisk-8.11.2/nbl-bridge/generated/nbl_shim.c}"
+WEFT_BRIDGE_DIR="${WEFT_BRIDGE_DIR:-/home/wgq/workspace/loong-apps/scripts/baidunetdisk-8.11.2/weft-bridge}"
+NBL_SHIM_SRC="${WEFT_NBL_SHIM_SRC:-$WEFT_BRIDGE_DIR/generated/weft_shim.c}"
+WEFT_RUNTIME_SRC="${WEFT_RUNTIME_SRC:-$WEFT_BRIDGE_DIR/runtime/weft_runtime.c}"
 
 MODE=""
 COMPILE_ONLY=0
@@ -243,8 +245,10 @@ run_soak() {
         missing="Xvfb not installed"
     elif [ ! -f "$NBL_SHIM_SRC" ]; then
         missing="reference generated shim source missing: $NBL_SHIM_SRC"
-    elif [ ! -f "$REPO_ROOT/compat/weft_nbl_runtime.c" ]; then
-        missing="compat/weft_nbl_runtime.c missing"
+    elif [ ! -f "$WEFT_RUNTIME_SRC" ]; then
+        missing="Weft shim runtime source missing: $WEFT_RUNTIME_SRC"
+    elif [ ! -x "$BUILD_DIR/weft-exec" ]; then
+        missing="Weft guest-exec launcher missing: $BUILD_DIR/weft-exec"
     fi
     if [ -n "$missing" ]; then
         echo "[SKIP] real.soak: $missing"
@@ -255,20 +259,30 @@ run_soak() {
 
     mkdir -p "$stage" "$TMP_DIR/home" "$TMP_DIR/xdg/run" \
              "$TMP_DIR/xdg/config" "$TMP_DIR/xdg/cache"
-    # Symlink the installed app tree (read-only; never copy NBL binaries) and
-    # replace only libbrowserengine.so with our Weft-backed shim.
+    # Copy the host executable itself (Electron resolves resources/$ORIGIN
+    # relative to /proc/self/exe) and symlink the rest of the read-only app
+    # tree.  Replace libbrowserengine.so with our Weft-backed shim and copy the
+    # Weft runtime (including weft-exec) beside it.
     for entry in "$APP_DIR"/*; do
         local base
         base="$(basename "$entry")"
-        if [ "$base" = "libbrowserengine.so" ]; then
+        if [ "$base" = "libbrowserengine.so" ] || [ "$base" = "baidunetdisk" ]; then
             continue
         fi
         ln -s "$entry" "$stage/$base"
     done
+    if ! cp --reflink=auto --sparse=always "$APP_DIR/baidunetdisk" "$stage/baidunetdisk"; then
+        echo "[FAIL] real.soak: failed to copy baidunetdisk host executable into stage"
+        return 1
+    fi
+    chmod 0755 "$stage/baidunetdisk"
+    mkdir -p "$stage/weft"
+    cp -f "$BUILD_DIR/libweft.so" "$BUILD_DIR/libweft-engine.so" \
+        "$BUILD_DIR/weft-exec" "$stage/weft/"
     if ! "$CC_BIN" -std=c11 -O2 -fPIC -shared \
-        -I"$REPO_ROOT/include" -I"$REPO_ROOT/compat" \
-        "$NBL_SHIM_SRC" "$REPO_ROOT/compat/weft_nbl_runtime.c" \
-        -L"$BUILD_DIR" -Wl,-rpath,"$BUILD_DIR" -Wl,--no-as-needed \
+        -I"$REPO_ROOT/include" -I"$WEFT_BRIDGE_DIR" \
+        "$NBL_SHIM_SRC" "$WEFT_RUNTIME_SRC" \
+        -L"$stage/weft" -Wl,-rpath,'$ORIGIN/weft' -Wl,--no-as-needed \
         -lweft -ldl -lpthread -o "$stage/libbrowserengine.so"; then
         echo "[FAIL] real.soak.compile: failed to build Weft-backed libbrowserengine.so shim"
         return 1
@@ -307,10 +321,11 @@ run_soak() {
             XDG_CONFIG_HOME="$run_dir/xdg/config" \
             XDG_CACHE_HOME="$run_dir/xdg/cache" \
             XDG_RUNTIME_DIR="$run_dir/xdg/run" \
-            WEFT_NBL_LIB_PATH="$REAL_LIB" \
-            WEFT_NBL_LIBRARY_PATH="/opt/baidunetdisk:/opt/baidunetdisk/x86_64:/usr/gnemul/lat-x86_64/usr/lib/x86_64-linux-gnu:/usr/gnemul/lat-x86_64/usr/lib:/usr/gnemul/lat-x86_64/lib/x86_64-linux-gnu:/usr/gnemul/lat-x86_64/lib" \
-            WEFT_NBL_DYNAREC="$d" \
-            WEFT_NBL_LOG=1 \
+            BE_LIB_PATH="$REAL_LIB" \
+            BE_WEFT_LIBRARY_PATH="/opt/baidunetdisk:/opt/baidunetdisk/x86_64:/usr/gnemul/lat-x86_64/usr/lib/x86_64-linux-gnu:/usr/gnemul/lat-x86_64/usr/lib:/usr/gnemul/lat-x86_64/lib/x86_64-linux-gnu:/usr/gnemul/lat-x86_64/lib" \
+            BE_WEFT_DYNAREC="$d" \
+            BE_WEFT_EXIT_POLICY=park \
+            BE_WEFT_LOG=1 \
             BE_DEBUG=1 \
             "$stage/baidunetdisk" --no-sandbox --disable-gpu \
             >"$app_log" 2>&1 &

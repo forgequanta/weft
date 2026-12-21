@@ -190,6 +190,20 @@ WEFT_API int         weft_engine_set_callback_dispatcher(
 WEFT_API int         weft_engine_invalidate_callback_bridge(
     weft_engine *e, const void *host_entry, const char *signature);
 
+/*
+ * Embedded guest-executable entry point used by the `weft-exec` launcher.
+ *
+ * Runs an x86_64 ELF executable as a standalone guest process in the current
+ * process.  argv[0] is the launcher path and argv[1] is the x86_64 executable;
+ * remaining arguments are passed to the guest.  cfg carries the parent
+ * engine's library search/dynarec settings.  This function must be called
+ * before weft_engine_init() in a fresh process; it never returns on success.
+ */
+WEFT_API int         weft_engine_exec_main(const weft_engine_config *cfg,
+                                           int argc,
+                                           const char *const argv[],
+                                           char *const envp[]);
+
 #ifdef __cplusplus
 }
 #endif
