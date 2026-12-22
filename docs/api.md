@@ -709,10 +709,15 @@ int weft_handle_signal(weft_ctx *w, int sig, siginfo_t *info, ucontext_t *uc);
 - **引擎层**：`include/weft_engine.h` 定义供 `libweft.so` 使用的 `libweft-engine.so` 内部
   接口（init/cleanup、dlopen/dlsym/dlclose/dlinfo/dlerror、call、
   make_callback_bridge、set_symbol_resolver、set_callback_dispatcher、
-  invalidate_callback_bridge、handle_signal）。`weft_engine_config` 与 `weft_config` 同样
+  invalidate_callback_bridge、handle_signal、exec_main）。`weft_engine_config` 与 `weft_config` 同样
   携带 `struct_size`/`abi_version` 握手，可选尾部字段仅用于核心注入策略回调与受控 guest
   内存写/保护回调。`libweft-engine.so` 是内部实现库，导出由显式允许列表控制（当前列表含
-  13 个接口，但不再作为不可变的固定数量 ABI；私有协议演进时同步允许列表与文档）。
+  14 个接口，含 `weft_engine_exec_main`；不再作为不可变的固定数量 ABI；私有协议演进时
+  同步允许列表与文档）。`weft_engine_exec_main(cfg, guest_argv0, argc, argv, envp,
+  status_fd, auxv)` 供 `weft-exec` 在新进程内启动 guest 主 ELF：校验并拒绝未支持配置字段、
+  一次性原子入口、失败回滚全局/TLS 状态并写状态通道；guest 环境精确等于 envp（保留
+  `_=` 条目），auxv 使用调用方在替换 environ 前捕获的真实内核辅助向量；`host_dispatch_signal`
+  与 `guest_stack_size` 通过私有协议传入 helper 并生效。
 - **私有协议与确定性加载**：`include/weft_engine_protocol.h` 定义版本化私有请求头
   （`WEFT_ENGINE_PROTOCOL_VERSION=2`）与类型化请求结构（如 `FIND_OWNER`），取代魔数
   `dlinfo` 请求与重复结构体。`libweft.so` 与 `libweft-engine.so` 必须由同一 Weft 版本/
@@ -723,7 +728,8 @@ int weft_handle_signal(weft_ctx *w, int sig, siginfo_t *info, ucontext_t *uc);
   `WEFT_SKIP_ENGINE_BUILD` 见 `docs/architecture.md` 与 `docs/packaging.md`。
 - **内部 callback/信号/线程钩子**：`weft_engine_make_callback_bridge` 同
   `host_entry+signature` 活跃记录可复用，别名注册/注销时重定向 dispatch token；失效时
-  移除并释放记录（调用旧 bridge 属 UB）。引擎内部失败/失效路径仍清理通用/SSE 返回寄存器
+  仅标记 inactive 并保留稳定记录/桥到引擎清理（重新注册复用同一记录/桥；旧桥调用方
+  直接调用仍属调用方 UB）。引擎内部失败/失效路径仍清理通用/SSE 返回寄存器
   并对 x87 返回类维护零 `ST(0)`，但这不是旧指针继续可调用的保证。`weft_engine_call` 在
   嵌套调用时保存/恢复完整 guest 状态（含 x87/MMX/MXCSR、段/TLS、deferred signal 队列），
   顶层调用保留 guest 进程级状态；guest 栈帧使用 guarded per-thread guest 栈并校验栈参数
@@ -731,12 +737,21 @@ int weft_handle_signal(weft_ctx *w, int sig, siginfo_t *info, ucontext_t *uc);
   释放 `ops.user`；该内部 quiesce 只用于 hook 生命周期，不是上下文/库卸载协议。
 - **实现资源与已知限制**：
   - 单例持久 handle 地址在 reload 后复用，不提供永久 ABA/generation-token 区分；
-  - 错误存储为每线程全局/上下文两个固定槽，事件日志/log_path、生命周期与加载 API 不是
-    异步信号安全；
-  - box64 `addAlternate` 无删除接口：同一 host_entry 注销后重新注册同签名会新建 bridge，
-    但 box64 全局 alternate 映射可能仍把原始 host_entry 路由到已释放的旧 bridge brick，
-    调用该残留路径属调用方 UB；同 host_entry 换签名因 alternate 无法替换而返回冲突。
-    该映射残留属实现层限制，不构成旧桥可调用保证；
+  - 错误存储为每线程全局/上下文两个固定槽，host↔guest 调用边界通过每线程 guest errno
+    值 + host errno 边界栈 + callback guest errno 帧栈隔离两侧 errno，嵌套
+    host→guest→host→guest 与回调互不覆盖；host 帧离开时恢复进入 guest 前的宿主
+    errno 快照，回调内的宿主 errno 更新不污染外层宿主快照或 guest errno，嵌套
+    host→guest 重新进入时从当前 guest errno 起步（内部同步/futex 不改 guest errno）；
+    事件日志/log_path、生命周期与加载 API 不是异步信号安全；
+  - callback record/bridge 稳定保留到引擎清理：注销仅标记 inactive 并阻止分发，同
+    host_entry 同签名重新注册复用稳定 bridge 并更新活跃 token；不同签名返回冲突。旧
+    bridge 指针注销后直接调用仍属调用方 UB，但不再通过 alternate 残留访问已释放内存；
+    box64 alternate 映射使用写入串行化 + 原子不可变快照，读取热路径无锁，旧快照在引擎
+    清理时回收；
+  - guest `pthread_once` 使用 glibc 兼容 0/1/2 状态机 + futex + 每线程回调帧链，支持
+    嵌套、`pthread_exit`/取消 cleanup、guest `longjmp` 恢复与 fork child 复位；内部保存
+    恢复 errno；LA64 信号帧在 `la64_next` spill 窗口从宿主 `ucontext` 重建完整状态且
+    合并 LBT 标志；
   - 信号内部路径与 `thread_get_emu`/宿主 handler 共存边界见 3.6；
   - x87 未覆盖语义、LA64 回退解释器性能取舍、legacy raw 清理见 4 节与
     `docs/architecture.md`；
@@ -792,8 +807,10 @@ int weft_handle_signal(weft_ctx *w, int sig, siginfo_t *info, ucontext_t *uc);
 验收摘要以 `docs/testing.md`、`docs/acceptance.md` 与 `docs/real-browserengine.md` 为准。
 
 - **产物与加载**：`build/libweft.so`（恰好 16 个公开 `weft_*` 导出）与
-  `build/libweft-engine.so`（内部实现库，导出由显式允许列表控制；当前列表含 13 个
+  `build/libweft-engine.so`（内部实现库，导出由显式允许列表控制；当前列表含 14 个
   `weft_engine_*` 接口与 4 个 LOCAL glue 条目，允许随私有协议演进并同步文档/脚本）；
+  `weft-exec` 为同目录部署的 stripped guest helper 启动器（`$ORIGIN` RPATH，随引擎和
+  payload 校验）；
   `libweft.so` 通过集中式 `engine_bridge` 按 `$ORIGIN` 确定性加载成对引擎，不依赖
   `libbox64.so`/NBL 库。
 - **生命周期**：单例 `weft_ctx` 引用计数与深配置比较；相同配置返回同一持久 handle，配置
@@ -821,8 +838,9 @@ int weft_handle_signal(weft_ctx *w, int sig, siginfo_t *info, ucontext_t *uc);
 - **已知限制摘要**：
   - 单进程单引擎；持久 handle 地址在 reload 后复用，不提供旧实例区分保证；
   - bridge 透明但不提供恶意 guest 隔离（共享地址空间、TOCTOU）；
-  - box64 `addAlternate` 无法删除导致注销后残留全局 alternate 映射：重新注册同一宿主
-    地址可能仍被路由到旧 brick，旧路径调用属 UB；
+  - callback record/bridge 稳定保留到引擎清理：注销仅标记 inactive 并阻止分发，同
+    host_entry 同签名重新注册复用稳定 bridge；不同签名返回冲突。旧 bridge 指针注销后
+    直接调用仍属调用方 UB，但不会通过 alternate 残留访问已释放内存；
   - 宿主信号 handler 与引擎 handler 共存、条件恢复与链式转发已实现，但 box64 内部信号
     分发路径（如 `thread_get_emu` 锁/配置生命周期标志）不宣称完全 async-signal-safe；
   - 含 `long double` 的聚合体在 host stub/ffi/va_list 路径明确返回不支持；宿主 va_list

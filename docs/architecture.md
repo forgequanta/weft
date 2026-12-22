@@ -16,7 +16,7 @@ Weft 交付两个动态共享库：
 | 产物 | 源码/构建归属 | 职责 | 导出符号 |
 | --- | --- | --- | --- |
 | `libweft.so` | 本仓库 `src/**/*.c` | 公开 C API：上下文、动态加载、签名调用桩、hostfunc/hostdata 注册、信号转发入口 | 精确 16 个显式 `weft_*`（`weft.map` 逐项白名单 + `local: *;`） |
-| `libweft-engine.so` | `third_party/box64` fork 中独立 `weft-engine` CMake target（`libweft/`、`weft_support`） | 内部引擎实现：初始化/清理、ELF 加载与符号解析、guest 调用、回调 bridge、信号处理、受控内存/策略注入 | 内部显式允许列表（`packaging/verify_package.sh` 校验）；当前列表含 13 个 `weft_engine_*` 接口与 4 个 LOCAL glue（`calloc`/`dlopen`/`dlsym`/`free`），**不再要求固定数量**，允许随私有协议演进并同步脚本/文档 |
+| `libweft-engine.so` | `third_party/box64` fork 中独立 `weft-engine` CMake target（`libweft/`、`weft_support`） | 内部引擎实现：初始化/清理、ELF 加载与符号解析、guest 调用、回调 bridge、信号处理、受控内存/策略注入 | 内部显式允许列表（`packaging/verify_package.sh` 校验）；当前列表含 14 个 `weft_engine_*` 接口与 4 个 LOCAL glue（`calloc`/`dlopen`/`dlsym`/`free`），**不再要求固定数量**，允许随私有协议演进并同步脚本/文档 |
 
 约束：
 
@@ -104,7 +104,7 @@ Weft 交付两个动态共享库：
   - `nm -D --defined-only build/libweft.so`：恰好 16 个公开 `weft_*` 导出，无其它
     GLOBAL/WEAK/LOCAL 定义符号；`weft.map` 逐项白名单不使用 wildcard。
   - `nm -D --defined-only build/libweft-engine.so`：必须包含允许列表要求的符号，所有
-    GLOBAL/WEAK 导出必须属于显式允许列表（当前含 13 个 `weft_engine_*` 接口），允许
+    GLOBAL/WEAK 导出必须属于显式允许列表（当前含 14 个 `weft_engine_*` 接口），允许
     内部接口演进但须同步 `packaging/verify_package.sh` 与本文档；仅允许 4 个 LOCAL glue
     `calloc`/`dlopen`/`dlsym`/`free`，其它 LOCAL（含 `my_*`/`my32_*`）或额外 GLOBAL/WEAK
     均视为泄漏并拒绝。
@@ -220,6 +220,41 @@ Weft 交付两个动态共享库：
   `weft_teardown_depth`、受控 guest 栈边界与 `weft_prepare_guest_frame`；测试专用
   `libweft_internal_test_state` 标记 `visibility("hidden")`，不作为导出符号。
 
+### 3.3.1 后续运行时修复（weft-runtime-followup-fixes）
+
+- **Guest `pthread_once`**：采用与 guest glibc 兼容的 `0=未初始化/1=进行中/2=完成` 状态
+  机与 futex 等待/唤醒；每线程回调帧指针链支持嵌套 once 不覆盖上下文；回调正常完成后
+  才发布完成状态。`pthread_exit`/取消经宿主 cleanup 恢复控制块并唤醒等待者；guest
+  `longjmp` 通过 `my_longjmp` 调用 `weft_pthread_once_abort_thread()` 标记活动帧并恢复
+  in-progress 控制块，后续返回不再覆盖为新完成状态；fork child 在 atfork 复位中把属于
+  已消失线程的 in-progress once 恢复为未初始化。调用内部保存/恢复 errno。
+- **errno 边界隔离**：每线程维护独立 guest errno 值、host errno 边界帧栈与 callback
+  guest errno 帧栈；host→guest 进入时保存宿主 errno 并切入 guest errno，返回时保存 guest
+  更新并恢复宿主快照；guest→host callback 进入时保存当前 guest errno、同步 guest
+  持久值并切回宿主边界 errno，返回时恢复外层 guest errno（回调宿主 errno 局部丢弃，
+  不写回外层宿主快照）；嵌套 host→guest→host→guest 各层独立，内层 guest 从外层
+  guest 当前 errno 起步，内部 futex/once/同步操作不修改 guest errno。guest errno 在
+  多次 host→guest 调用之间保持持久。
+- **Embedded guest exec / `weft-exec`**：嵌入式引擎的 `exec*`/`posix_spawn*` 走统一目标
+  解析（权限/ELF 架构/setuid 拒绝/shebang/`/proc/self/exe`/PATH/直接依赖预检），可预检
+  失败在调用进程返回 `-1`/errno；`posix_spawn*` 通过配置/状态通道同步上报 helper 加载
+  失败并回收失败子进程。启动配置与 guest argv/envp/argv0 通过私有 memfd/管道协议传递，
+  helper 以最小环境启动并在 guest 进程构造精确 environ，不再泄漏 `WEFT_EXEC_*`/
+  `BOX64_ARG0`；helper 解析为引擎库同目录绝对路径并校验可执行（无 PATH 回退），
+  `weft-exec` 仅带 `$ORIGIN` 的 `DT_RPATH`。`weft_engine_exec_main` 成功进入后为
+  one-shot，加载失败则回滚全局/TLS 状态并释放半初始化 emu/context/guest allocator/env
+  files（回滚后可重试）；使用真实
+  内核 auxv 与调用方 envp 初始化 guest、将 `host_dispatch_signal`/`guest_stack_size`
+  传递到 helper、配置信号协作，并跳过嵌入式 Linux 退出下的 `atexit(endBox64)`。
+- **LA64 信号帧**：`la64_mapping.h` 提供共享 spill/EFLAGS 合并宏，写 `emu->eflags` 前按
+  LBT 合并标志；`la64_next`/`la64_next_invalid` 先写 RSP/RIP/EFLAGS 并标记 spill 起止
+  标签，`signals.c` 对落入该窗口的 PC 从宿主 `ucontext` 重建完整 guest 状态；`LinkNext`
+  返回后同步改写后的 RIP 到 `emu->ip`；`call_c`/`call_n` 也完整 spill guest GPR/EFLAGS/
+  RIP，C 侧有偏移 `static_assert`。
+- **回调重新注册与 alternate 并发**：见 3.5 更新说明。
+- **打包/文档**：`weft-exec` 纳入 payload/ELF/NEEDED/RPATH 验收；payload 12 文件、引擎
+  显式允许接口 14 个。
+
 ### 3.4 信号内部异步安全边界
 
 公开转发层（`src/signal/forward.c` + 固定 TLS 错误存储）在上下文有效时的快路径只读缓存
@@ -240,14 +275,13 @@ async-signal-safe**：
 
 ### 3.5 `addAlternate` 残留与 x87 已知限制
 
-- **`addAlternate` 残留（实现层限制）**：box64 的 `addAlternate(host_entry, bridge)` 没有
-  删除接口且忽略重复 host_entry key。注销 callback bridge 时 `weft_engine.c` 立即从
-  `e->callbacks` 移除并释放记录；但 box64 进程全局 alternate 表中
-  `host_entry -> 旧 bridge brick` 的映射无法删除。重新注册同一 `host_entry + signature`
-  会创建并返回新的 bridge brick，但 guest 之后解析/直接分发原始 host_entry 时可能仍被路由
-  到已释放记录对应的旧 brick；调用该残留旧桥属调用方 UB。该残留不是“旧 bridge 仍可
-  调用”的保证，也不阻止注销后按名字解析失败；同 host_entry 换签名因 alternate 无法替换
-  而返回冲突。记录在 `include/weft_engine.h` 与 `weft_engine_make_callback_bridge()` 注释。
+- **callback 记录与 alternate 映射（后续修复）**：callback record/bridge 稳定保留到
+  engine cleanup；`invalidate_callback_bridge` 仅把记录标记 inactive 并从活动分发中拒绝，
+  不再释放已登记到 box64 alternate 表的记录。同一 `host_entry + signature` 重新注册会
+  复用稳定 bridge 并更新 token/活跃状态，不同签名仍返回冲突；旧 bridge 指针在注销后的
+  直接调用仍属调用方 UB，但不会因映射残留访问已释放内存。box64 `alternate.c` 使用写入
+  串行化 + 原子不可变快照发布，热路径读取无锁；旧快照由 `cleanAlternate`/engine cleanup
+  统一回收。记录在 `include/weft_engine.h` 与 `weft_engine_make_callback_bridge()` 注释。
 - **x87 已知限制/非目标**：
   - 不追求完整 x87 指令集语义、异常标志/屏蔽位细节、transcendental 精确性、完整 legacy
     raw 清理；这些不作为本 change/后续简化契约的修复目标。

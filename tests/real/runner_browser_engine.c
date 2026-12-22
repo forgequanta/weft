@@ -293,9 +293,8 @@ static int case_free_loop(void)
 }
 
 /* Reap/kill only direct children of this test process.  The real engine may
- * fork+execve the x86 netdisk_service helper; embedded Weft has no x86-exe
- * re-exec CLI, so the helper is expected to fail fast with our diagnostic, but
- * we still make sure the test never leaves a child behind. */
+ * fork+execve the x86 netdisk_service helper via the sibling weft-exec guest
+ * launcher; make sure the test never leaves a helper child behind. */
 static int cleanup_direct_children(void)
 {
     char path[128];
@@ -486,18 +485,6 @@ int main(int argc, char **argv)
     int no_fork = 0;
     const char *which = "all";
     int i;
-
-    /* box64's execve wrapper re-execs my_context->box64path for x86_64 ELF
-     * children.  Weft's embedded engine has no x86 executable CLI entry, so
-     * the engine's fork+execve of /opt/baidunetdisk/netdisk_service lands here
-     * with that path as argv[1].  Fail fast and clearly; the smoke test does
-     * not depend on the background service. */
-    if (argc > 1 && strcmp(argv[1], "/opt/baidunetdisk/netdisk_service") == 0) {
-        fprintf(stderr,
-                "[INFO] real: guest execve of x86 netdisk_service is unsupported "
-                "by embedded Weft (no x86-exe CLI re-exec); helper exiting\n");
-        return 126;
-    }
 
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--no-fork") == 0) {

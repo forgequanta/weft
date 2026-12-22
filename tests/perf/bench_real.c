@@ -4,9 +4,8 @@
  * Uses only libweft.so public APIs with an isolated HOME (prepared by
  * tests/perf/bench_calls.sh) and never modifies /opt/baidunetdisk or user HOME
  * configuration.  The engine's fork+execve of the x86 netdisk_service helper
- * lands back in this binary with that path as argv[1]; we diagnose and exit
- * 126 fast (embedded Weft has no x86-exe CLI entry) and clean up any direct
- * child processes at the end of the run.
+ * is launched through the sibling weft-exec guest launcher; direct helper
+ * children are reaped/cleaned at the end of the run.
  */
 #define _GNU_SOURCE 1
 
@@ -211,16 +210,6 @@ int main(int argc, char **argv)
     struct stats st;
     long rss_before, rss_after, rss_growth;
     int rss_loop_bad = 0;
-
-    /* Guest fork+execve of the x86 helper re-execs this host binary with the
-     * helper path as argv[1].  Fail fast and clearly; no service is needed. */
-    if (argc > 1 && strcmp(argv[1], "/opt/baidunetdisk/netdisk_service") == 0) {
-        fprintf(stderr,
-                "[INFO] perf.real: guest execve of x86 netdisk_service is "
-                "unsupported by embedded Weft (no x86-exe CLI re-exec); "
-                "helper exiting\n");
-        return 126;
-    }
 
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--dynarec") == 0 && i + 1 < argc) {

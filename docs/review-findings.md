@@ -42,7 +42,7 @@
 - 处置：`weft_config`/`weft_engine_config`/`weft_engine_memory_ops` 增加
   `struct_size`/`abi_version` 校验；新增共享私有协议头 `include/weft_engine_protocol.h`
   （`WEFT_ENGINE_PROTOCOL_VERSION=2`、类型化请求 header 校验）；引擎导出由显式允许列表
-  校验（当前 13 项但不再作为固定数量 ABI），公开 `libweft.so` 保持 16 导出；同版本
+  校验（当前 14 项但不再作为固定数量 ABI），公开 `libweft.so` 保持 16 导出；同版本
   `$ORIGIN` 成对部署，不承诺混合构建兼容。
 - 代码/证据：`include/weft_types.h`、`include/weft_engine.h`、
   `include/weft_engine_protocol.h`、`src/api/engine_bridge.c`、`src/runtime/context.c`；
@@ -307,8 +307,8 @@
   bridge 并销毁 registry/state/hooks → signature 清理；`weft_engine_cleanup` 在完成当前
   线程 cleanup/`closeAllDLOpened` 后 `free_callback_entries` 释放剩余 callback 记录。
   合法调用方在清理前静默；旧 bridge 指针清理后失效 UB，不再承诺安全失败或永久可达记录；
-  `addAlternate` 映射残留导致重新注册同宿主地址可能仍路由到旧 brick，属实现层限制且旧
-  路径调用 UB（见 `docs/architecture.md` 3.5）。
+  `addAlternate` 映射由后续 FUP-04 稳定 callback 记录与 COW 快照修复解决（见第七节与
+  `docs/architecture.md` 3.5），旧 bridge 指针直接调用仍属 UB 但不再悬垂。
 - 代码/证据：`third_party/box64/libweft/weft_engine.c`、`src/api/callback_api.c`、
   `src/api/runtime_api.c`；`threads.fini_tls_host_cb`、`threads.unload_fini_callback_reload`、
   `loader.unload_stub_lifetime`、`tests/stress/callback/stress_lifecycle`、
@@ -643,8 +643,8 @@
 ### TST-06 打包/符号验收脚本与文档契约不一致
 - 状态：已修复
 - 处置：`packaging/verify_package.sh` 精确校验公开 `libweft.so` 16 个逐项导出；内部
-  `libweft-engine.so` 按显式允许列表校验必需符号/拒绝未授权导出（不按固定 13 数量检查，
-  当前列表含 13 接口 + 4 LOCAL glue）、拒绝其它 LOCAL/`my_*`/`my32_*`、检查
+  `libweft-engine.so` 按显式允许列表校验必需符号/拒绝未授权导出（不按固定数量检查，
+  当前列表含 14 接口 + 4 LOCAL glue）、拒绝其它 LOCAL/`my_*`/`my32_*`、检查
   `libbox64`/`libbox64-shared`/`libnbl`/`libpython3` 依赖与 RPATH/RUNPATH；负向 selftest
   覆盖；`weft.map` 公开 16 逐项白名单 + `local: *;`。
 - 代码/证据：`packaging/verify_package.sh`、`weft.map`、
@@ -761,3 +761,65 @@
   `docs/architecture.md` 7.6 明确共享地址空间/TOCTOU 与 madvise 4K/16K 统一校验/
   不支持页大小 fail-closed；恶意 guest 隔离需独立进程/容器；`memory` suite 与
   `unit_runtime_memory` 覆盖防误伤边界与 4K 分支。
+
+## 七、后续修复（weft-runtime-followup-fixes）
+
+### FUP-01 guest `pthread_once` 异常退出与 fork 活性
+- 状态：已修复
+- 处置：`threads.c`/`threads32.c` 改为 guest glibc 兼容 `0/1/2` 状态机 + futex 等待，
+  每线程回调帧链支持嵌套；`pthread_exit`/取消 cleanup、guest `longjmp` 标记/恢复
+  in-progress once、fork child atfork 复位已消失线程控制块；内部保存恢复 errno。
+- 证据：`tests/initial/suites/pthread_once/`（并发慢回调、`pthread_exit`/cancel、
+  guest `longjmp`（回调内及跨 `pthread_once` 调用帧）、嵌套、完成态、fork 中回调、
+  fork 子进程已完成 once 不重跑、竞争 errno、errno）。
+
+### FUP-02 宿主/guest errno 边界污染
+- 状态：已修复
+- 处置：每线程 guest errno 值 + host errno 边界帧栈 + callback guest errno 帧栈；
+  stub/loader/engine call 保存恢复宿主 errno，callback dispatcher 切回宿主边界 errno
+  并在返回时恢复外层 guest errno（回调宿主 errno 不污染外层宿主快照）；嵌套
+  host→guest 从当前 guest errno 起步；`pthread_once` 等内部路径自行保存恢复 errno。
+- 证据：`tests/initial/suites/errno/`（host roundtrip、guest callback、wrapper、
+  `nested_host_guest_host_errno`、`nested_guest_errno_preserved`）与 `pthread_once`
+  的 `errno`/`contention_errno` 用例。
+
+### FUP-03 LA64 LBT/spill 信号帧不一致
+- 状态：已修复
+- 处置：`la64_mapping.h` 共享 spill/EFLAGS 合并宏；`la64_next`/`la64_next_invalid` 先写
+  RSP/RIP/EFLAGS 并提供 spill 起止标签，`signals.c` 对窗口 PC 从宿主 `ucontext` 重建
+  完整 guest 状态；`LinkNext` 返回后同步 RIP；`call_c`/`call_n` 完整 spill；C 侧偏移
+  `static_assert`。
+- 证据：`tests/spikes/check_la64_offsets.sh`（含真实头文件偏移编译校验与篡改偏移负向
+  编译失败）、`dynarec_signal` suite（同步 EFLAGS/GPR 信号帧断言、异步 host-call 窗口
+  哨兵寄存器与 DF 一致性压力）及构建期断言。
+
+### FUP-04 callback 注销后重新注册 UAF 与 alternate 并发
+- 状态：已修复
+- 处置：callback record/bridge 稳定保留到 engine cleanup，invalidate 标记 inactive，
+  同 host_entry+signature 重新注册复用稳定桥，不同签名冲突；`alternate.c` 使用写入
+  串行化 + 原子不可变快照，读路径无锁，cleanAlternate 回收旧快照。
+- 证据：`tests/unit/bridge/test_callback_lifecycle.c`、
+  `tests/initial/suites/callback_reregister/` 与
+  `tests/stress/bridge/stress_alternate_concurrent.c`。
+
+### FUP-05 embedded guest exec 失败语义、环境隔离与 helper 部署
+- 状态：已修复
+- 处置：统一目标解析/预检（权限/ELF 架构/setuid 拒绝/多级 shebang 参数与环路/缺失/
+  `/proc/self/exe`/PATH/直接依赖）；`posix_spawn*` 配置/状态握手同步错误并回收失败
+  子进程；私有 memfd 协议传递配置与 guest argv/envp/argv0，helper 最小环境启动且
+  guest environ 精确；`weft_exec_helper_path` 绝对路径 fail-closed；`weft-exec` 仅
+  `$ORIGIN` `DT_RPATH`（拒绝 RUNPATH）；`weft_engine_exec_main` 使用真实内核 auxv、
+  显式 guest envp、一次性原子入口、失败释放 emu/context/guest allocator/env files 并
+  回滚全局状态、传递信号/栈配置、跳过嵌入式 `atexit(endBox64)`；嵌入式跳过 tcmalloc
+  重执行分支；打包验收 `weft-exec` ELF/NEEDED/DT_RPATH/payload 与缺失产物拒绝。
+- 证据：`tests/initial/suites/guest_exec/`（精确 environ、helper 缺失/symlink 失效、
+  LD_LIBRARY_PATH 劫持、退出码/cleanup、加载失败 126/127、多级/环路/缺失 shebang、
+  E2BIG、FD_CLOEXEC、/proc/self/exe in helper、exec_main 回滚与双初始化拒绝）、
+  `packaging/verify_package.sh` 与 `tests/packaging/verify_package_selftest.sh`。
+
+### FUP-06 文档/打包计数漂移
+- 状态：已修复
+- 处置：文档与脚本同步为 14 个引擎显式接口、12 个 payload 文件、`weft-exec` 部署与
+  guest exec 语义；移除旧“宿主 re-exec 返回 126/无 x86 CLI”描述。
+- 证据：`openspec validate --all --strict`、`docs/packaging.md`/`api.md`/`architecture.md`、
+  `packaging/Weft-NOTICE.txt`。

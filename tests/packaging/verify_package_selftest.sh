@@ -194,6 +194,79 @@ for bad_rpath in '/tmp:$ORIGIN' '$ORIGIN/../evil'; do
         "$TMP_DIR/pos/libweft.so" "$TMP_DIR/engine_bad_rpath_${bad_tag}.so"
 done
 
+# weft-exec artifact checks: NEEDED whitelist + exact $ORIGIN DT_RPATH.
+cat > "$TMP_DIR/exec_main.c" <<'EOF'
+int main(void) { return 0; }
+EOF
+cc -O2 "$TMP_DIR/exec_main.c" \
+    -L "$TMP_DIR/pos" -Wl,--no-as-needed -l:libweft-engine.so \
+    -Wl,--disable-new-dtags -Wl,-rpath,'$ORIGIN' \
+    -o "$TMP_DIR/pos/weft-exec"
+if out="$("$VERIFY" --check-artifacts "$TMP_DIR/pos/libweft.so" \
+    "$TMP_DIR/pos/libweft-engine.so" "$TMP_DIR/pos/weft-exec" 2>&1)"; then
+    printf '%s\n' "$out" | grep -q 'weft-exec NEEDED/RPATH=ok' \
+        || fail "positive weft-exec fixture missing proof line"
+    pass "weft-exec exact NEEDED/RPATH accepted"
+else
+    printf '%s\n' "$out" >&2
+    fail "positive weft-exec fixture rejected"
+fi
+
+cc -O2 "$TMP_DIR/exec_main.c" \
+    -L "$TMP_DIR/pos" -Wl,--no-as-needed -l:libweft-engine.so \
+    -Wl,--disable-new-dtags -Wl,-rpath,'$ORIGIN:/home/build/weft' \
+    -o "$TMP_DIR/weft-exec_bad_rpath"
+set +e
+out="$("$VERIFY" --check-artifacts "$TMP_DIR/pos/libweft.so" \
+    "$TMP_DIR/pos/libweft-engine.so" "$TMP_DIR/weft-exec_bad_rpath" 2>&1)"
+rc=$?
+set -e
+[ "$rc" -ne 0 ] || { printf '%s\n' "$out" >&2; fail "weft-exec build-dir RPATH accepted"; }
+printf '%s\n' "$out" | grep -q 'RPATH entry not exactly' \
+    || { printf '%s\n' "$out" >&2; fail "weft-exec bad RPATH diagnostic missing"; }
+pass "weft-exec build-dir RPATH rejected (exit $rc)"
+
+# DT_RUNPATH (even with exactly $ORIGIN) is rejected: it would let
+# LD_LIBRARY_PATH hijack libweft-engine.so before $ORIGIN.
+cc -O2 "$TMP_DIR/exec_main.c" \
+    -L "$TMP_DIR/pos" -Wl,--no-as-needed -l:libweft-engine.so \
+    -Wl,--enable-new-dtags -Wl,-rpath,'$ORIGIN' \
+    -o "$TMP_DIR/weft-exec_runpath"
+set +e
+out="$("$VERIFY" --check-artifacts "$TMP_DIR/pos/libweft.so" \
+    "$TMP_DIR/pos/libweft-engine.so" "$TMP_DIR/weft-exec_runpath" 2>&1)"
+rc=$?
+set -e
+[ "$rc" -ne 0 ] || { printf '%s\n' "$out" >&2; fail "weft-exec DT_RUNPATH accepted"; }
+printf '%s\n' "$out" | grep -q 'DT_RUNPATH' \
+    || { printf '%s\n' "$out" >&2; fail "weft-exec DT_RUNPATH diagnostic missing"; }
+pass "weft-exec DT_RUNPATH rejected (exit $rc)"
+
+# A missing weft-exec payload artifact must be rejected by the artifact check.
+set +e
+out="$("$VERIFY" --check-artifacts "$TMP_DIR/pos/libweft.so" \
+    "$TMP_DIR/pos/libweft-engine.so" "$TMP_DIR/missing/weft-exec" 2>&1)"
+rc=$?
+set -e
+[ "$rc" -ne 0 ] || { printf '%s\n' "$out" >&2; fail "missing weft-exec payload accepted"; }
+printf '%s\n' "$out" | grep -q 'missing weft-exec' \
+    || { printf '%s\n' "$out" >&2; fail "missing weft-exec diagnostic missing"; }
+pass "weft-exec missing payload rejected (exit $rc)"
+
+cc -O2 "$TMP_DIR/exec_main.c" \
+    -L "$TMP_DIR/pos" -Wl,--no-as-needed -l:libweft-engine.so -lm \
+    -Wl,--disable-new-dtags -Wl,-rpath,'$ORIGIN' \
+    -o "$TMP_DIR/weft-exec_bad_needed"
+set +e
+out="$("$VERIFY" --check-artifacts "$TMP_DIR/pos/libweft.so" \
+    "$TMP_DIR/pos/libweft-engine.so" "$TMP_DIR/weft-exec_bad_needed" 2>&1)"
+rc=$?
+set -e
+[ "$rc" -ne 0 ] || { printf '%s\n' "$out" >&2; fail "weft-exec extra NEEDED accepted"; }
+printf '%s\n' "$out" | grep -q 'unexpected DT_NEEDED' \
+    || { printf '%s\n' "$out" >&2; fail "weft-exec bad NEEDED diagnostic missing"; }
+pass "weft-exec unexpected NEEDED rejected (exit $rc)"
+
 # Missing required engine exports (including the two previously unlisted).
 for omit in weft_engine_set_callback_dispatcher weft_engine_invalidate_callback_bridge; do
     emit_symbols_c "$TMP_DIR/eng_minus.c" \

@@ -31,9 +31,9 @@ GCC 14.2、glibc 2.43、libffi 3.4.8、zig 0.17.1、宿主页 16 KiB。最终验
 | --- | --- | --- | --- |
 | unit（CTest） | `tests/unit/**/test_*.c` | 纯 Weft 模块与算法：签名解析/布局、SysV 分类、libffi 桩、变参、注册表、callback dispatcher、loader 策略/dlclose/dl_api、runtime 上下文/线程/内存/fork/信号、engine 加载与私有协议 | `ctest --test-dir build --output-on-failure -R <正则>` |
 | spike | `tests/spikes/` | 机制与外部能力验证：libffi closure、box64 基线、独立 engine smoke、root build smoke、NBL 行为对照、ABI/真实库探针 | 对应脚本/程序 |
-| initial（端到端） | `tests/initial/` | x86_64 guest `.so`（zig 编译）+ 宿主 runner，逐 case `fork` 隔离；14 个 suite：`abi`、`basic`、`callbacks`、`deps_check`、`dummy`、`exit`、`fork`、`isa`、`loader`、`memory`、`negative`、`registry`、`signals`、`threads`；`exit_legacy` 作为 `--all` 红证 extra | `tests/initial/run_all.sh`；单 suite `tests/initial/suites/<name>/run.sh` |
+| initial（端到端） | `tests/initial/` | x86_64 guest `.so`/可执行文件（zig 编译）+ 宿主 runner，逐 case `fork` 隔离；新增/现有 suite：`abi`、`basic`、`callback_reregister`、`callbacks`、`deps_check`、`dummy`、`dynarec_signal`、`errno`、`exit`、`fork`、`guest_exec`、`isa`、`loader`、`memory`、`negative`、`pthread_once`、`registry`、`signals`、`threads`；`exit_legacy` 作为 `--all` 红证 extra | `tests/initial/run_all.sh`；单 suite `tests/initial/suites/<name>/run.sh` |
 | real / compat / perf | `tests/real/`、`tests/compat/`、`tests/perf/` | 真实 `libbrowserengine-x86_64.so` smoke/soak、NBL 迁移兼容测试、性能基准（环境缺失明确 `[SKIP]` 并记录原因） | 对应脚本：`tests/real/run_browser_engine.sh`、`tests/compat/test_nbl_shim_swap.sh`、`tests/perf/bench_calls.sh` |
-| sanitizer / stress | `tests/sanitizer/`、`tests/stress/<domain>/` | ASan+UBSan / TSan / plain 的 smoke 与 16 个 pressure/lifecycle 目标；纯 Weft/mock engine 替代未插桩 box64 引擎依赖 | `tests/sanitizer/run_sanitizers.sh`；详见第 8 章 |
+| sanitizer / stress | `tests/sanitizer/`、`tests/stress/<domain>/` | ASan+UBSan / TSan / plain 的 smoke 与 17 个 pressure/lifecycle 目标；纯 Weft/mock engine 替代未插桩 box64 引擎依赖 | `tests/sanitizer/run_sanitizers.sh`；详见第 8 章 |
 
 当前 mock / harness 布局：
 
@@ -79,7 +79,7 @@ cmake --build build -j
 `WEFT_SKIP_ENGINE_BUILD=ON`（要求引擎产物已存在）见 `docs/architecture.md` 与
 `docs/packaging.md`。
 
-root build smoke（校验公开 16 导出、内部引擎显式允许列表的 13 个 GLOBAL/WEAK 导出；
+root build smoke（校验公开 16 导出、内部引擎显式允许列表的 14 个 GLOBAL/WEAK 导出；
 4 个允许 LOCAL glue 由 `packaging/verify_package.sh` 校验、`$ORIGIN` 加载及
 `LD_LIBRARY_PATH` 污染隔离）：
 
@@ -236,7 +236,7 @@ tests/initial/run_all.sh --compile-only
 # 默认：ASan+UBSan 与 TSan 最小并发/生命周期 smoke
 tests/sanitizer/run_sanitizers.sh
 
-# 全量压力矩阵（tests/stress/**/stress_*.c 自动发现为 16 个目标）
+# 全量压力矩阵（tests/stress/**/stress_*.c 自动发现为 17 个目标）
 tests/sanitizer/run_sanitizers.sh --stress --build-root /tmp/opencode/weft-san tsan
 tests/sanitizer/run_sanitizers.sh --stress --build-root /tmp/opencode/weft-san asan-ubsan
 
@@ -394,9 +394,9 @@ guest `.so` 执行（非 mock-only）；CTest/sanitizer 仅作补充证据，不
   100 次 load-unload stability）、`packaging.verify`（13 checks）均 PASS；另单独执行
   30s soak dynarec=0/1 PASS（`/tmp/opencode/g8-real-soak30.log`）。
 - `tests/spikes/run_root_build_smoke.sh <clean-build>` 验证 16 个公开导出、引擎显式
-  允许列表的 13 个 GLOBAL/WEAK 导出（当前列表 13 项接口）、`$ORIGIN` 加载与宿主环境
+  允许列表的 14 个 GLOBAL/WEAK 导出（当前列表 14 项接口）、`$ORIGIN` 加载与宿主环境
   变量隔离；其中 LOCAL glue（`calloc`/`dlopen`/`dlsym`/`free`）不在 root smoke 的
-  13 导出计数内，由 `packaging/verify_package.sh`（13 checks PASS）单独校验。
+  14 导出计数内，由 `packaging/verify_package.sh`（13 checks PASS）单独校验。
   本次 clean build 实际运行：
 
   ```bash
@@ -405,7 +405,7 @@ guest `.so` 执行（非 mock-only）；CTest/sanitizer 仅作补充证据，不
   ```
 
   PASS（rc=0，日志 `/tmp/opencode/g8b-root-smoke.log`）：`exports:
-  libweft.so=16 libweft-engine.so=13 (explicit allowlist)`、`$ORIGIN` 加载/卸载成功、
+  libweft.so=16 libweft-engine.so=14 (explicit allowlist)`、`$ORIGIN` 加载/卸载成功、
   缺少同目录引擎时拒绝经 `LD_LIBRARY_PATH` 加载。
 
 ## 8. ASan+UBSan / TSan / Plain 矩阵与 x87 性能观察
@@ -431,25 +431,26 @@ tests/sanitizer/run_sanitizers.sh
 tests/sanitizer/run_sanitizers.sh --plain
 # -> sanitizer summary: passed=1 skipped=0 failed=0（RC=0）
 
-# ASan+UBSan 全量压力矩阵（16 个 stress_* 目标）
+# ASan+UBSan 全量压力矩阵（17 个 stress_* 目标）
 tests/sanitizer/run_sanitizers.sh --stress asan-ubsan
-# -> RC=0：passed=16 skipped=0 failed=0；无 heap-use-after-free/buffer-overflow/UBSan 报告
+# -> RC=0：passed=17 skipped=0 failed=0；无 heap-use-after-free/buffer-overflow/UBSan 报告
 
 # TSan 压力矩阵（修正后最终矩阵）
 tests/sanitizer/run_sanitizers.sh --stress tsan
-# -> RC=0：passed=12 skipped=4 failed=0；SKIP 单列不计 PASS；无 TSan race report
+# -> RC=0：passed=13 skipped=4 failed=0；SKIP 单列不计 PASS；无 TSan race report
 
 # 普通（未插桩）对照
 tests/sanitizer/run_sanitizers.sh --stress --plain
-# -> RC=0：passed=16 skipped=0 failed=0
+# -> RC=0：passed=17 skipped=0 failed=0
 ```
 
-### 8.3 压力矩阵（16 个 `stress_*` 目标）
+### 8.3 压力矩阵（17 个 `stress_*` 目标）
 
 | 目标 | 覆盖能力 | ASan+UBSan | TSan | Plain | 说明/替代 |
 | --- | --- | --- | --- | --- | --- |
 | `stress_abi_engine_reentrant` | 真实引擎嵌套 guest↔host、TLS resize、deferred signal、卸载重载 | PASS | SKIP (77) | PASS | TSan 不能与未插桩 box64 engine/JIT 信号路径共存；替代为 ASan+UBSan/plain + 纯 Weft TSan 栈/ABI 夹具（`stress_abi_large_stack_args`、`stress_stack_engine_stack_bounds`） |
 | `stress_abi_large_stack_args` | 256 参数（250 栈槽）+ 16 KiB by-value 结构体解包，4 线程并发 | PASS | PASS | PASS | 每线程 30 次迭代，含保护页边界 |
+| `stress_bridge_alternate_concurrent` | 并发 alternate 不可变快照读/写与 `cleanAlternate` 回收 | PASS | PASS | PASS | 4 readers + 2 writers，writer 每轮发布唯一 key 快照；直接编译 box64 `alternate.c` 并检查映射一致性与清理 |
 | `stress_bridge_registry_lifecycle` | 并发 registry dispatch 与注销/重读生命周期 | PASS | PASS | PASS | 300 轮、1200 dispatches；纯 Weft/mock callback engine |
 | `stress_callback_bridge_contract` | bridge 透明性、ABI 一致性、注销解析可见性、dl_api ops 生命周期 | PASS | PASS | PASS | 含 fork 子进程隔离；纯 Weft/mock callback engine |
 | `stress_callback_hostfunc_concurrent` | 并发 hostfunc 注册/注销/分发/解析（不同条目） | PASS | PASS | PASS | 4 个并发 worker ×120 轮（每轮 register/resolve/dispatch/unregister，各 480 次；日志 `iterations=120 registers=480 unregisters=480 dispatches_ok=480 resolves_ok=480`）；mock callback engine |

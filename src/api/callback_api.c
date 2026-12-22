@@ -13,6 +13,7 @@
 #include "runtime/weft_runtime.h"
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -542,12 +543,12 @@ static int return_type_uses_x87(const weft_sig_type *ret)
            cls.cls[1] == WEFT_X64_CLASS_X87UP;
 }
 
-static int callback_dispatch(void *user, const void *host_entry,
-                             const char *signature, uint32_t token,
-                             const weft_guest_regs *in_regs,
-                             weft_guest_regs *out_regs,
-                             unsigned char x87_ret[16], uint32_t *out_flags,
-                             char *errbuf, size_t errlen)
+static int callback_dispatch_impl(void *user, const void *host_entry,
+                                  const char *signature, uint32_t token,
+                                  const weft_guest_regs *in_regs,
+                                  weft_guest_regs *out_regs,
+                                  unsigned char x87_ret[16], uint32_t *out_flags,
+                                  char *errbuf, size_t errlen)
 {
     callback_ctx_state *state;
     const weft_reg_entry *entry = NULL;
@@ -666,6 +667,24 @@ out_unpin:
 out_state:
     state_release(state);
     return ret;
+}
+
+/* Guest->host callback boundary: preserve guest errno across dispatcher
+ * bookkeeping and host callback execution. */
+static int callback_dispatch(void *user, const void *host_entry,
+                             const char *signature, uint32_t token,
+                             const weft_guest_regs *in_regs,
+                             weft_guest_regs *out_regs,
+                             unsigned char x87_ret[16], uint32_t *out_flags,
+                             char *errbuf, size_t errlen)
+{
+    int swapped = weft_errno_callback_enter();
+    int rc = callback_dispatch_impl(user, host_entry, signature, token,
+                                    in_regs, out_regs, x87_ret, out_flags,
+                                    errbuf, errlen);
+    if (swapped)
+        weft_errno_callback_leave();
+    return rc;
 }
 
 /* ------------------------------------------------------------------------- */

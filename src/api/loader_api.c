@@ -11,6 +11,7 @@
 #include "weft_engine_protocol.h"
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <limits.h>
 #include <link.h>
 #include <pthread.h>
@@ -1154,6 +1155,7 @@ static int loader_sig_engine_call(weft_ctx *w, void *entry,
     weft_engine *e;
     int rc;
     int guard_rc;
+    int saved_errno = errno;
 
     (void)user;
     if (x87_ret)
@@ -1166,24 +1168,32 @@ static int loader_sig_engine_call(weft_ctx *w, void *entry,
                                  "weft_engine_call: invalid argument (%s)",
                                  !w ? "context NULL"
                                     : (!entry ? "entry NULL" : "regs NULL"));
+        errno = saved_errno;
         return WEFT_ERR_INVALID;
     }
     e = w->engine;
     if (!e) {
         weft_dlapi_error_set(w, "weft_engine_call: engine is not initialized");
+        errno = saved_errno;
         return WEFT_ERR_NOT_INIT;
     }
     engine_get_fns(&fns);
     if (!fns.call) {
         weft_dlapi_error_set(w,
                              "weft_engine_call: engine call API unavailable");
+        errno = saved_errno;
         return WEFT_ERR_NOT_INIT;
     }
     guard_rc = weft_runtime_call_enter(w);
-    if (guard_rc != WEFT_OK)
+    if (guard_rc != WEFT_OK) {
+        errno = saved_errno;
         return guard_rc;
+    }
     weft_runtime_lock_order_require_none("engine call");
+    int errno_swapped = weft_errno_host_enter();
     rc = fns.call(e, entry, regs);
+    weft_errno_host_leave(errno_swapped);
+    int host_errno_after = errno_swapped ? errno : 0;
     weft_runtime_call_leave(w);
     if (rc != WEFT_OK) {
         const char *detail = fns.dlerror ? fns.dlerror(e) : NULL;
@@ -1191,6 +1201,8 @@ static int loader_sig_engine_call(weft_ctx *w, void *entry,
             memset(x87_ret, 0, 16);
         weft_dlapi_error_set(w, "weft_engine_call: failed (%d): %s", rc,
                              detail_or_default(detail));
+        if (errno_swapped)
+            errno = host_errno_after;
     }
     return rc;
 }

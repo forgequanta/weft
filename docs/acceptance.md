@@ -36,7 +36,7 @@ cmake --build /tmp/opencode/weft-build-final-clean -j"$(nproc)"
   - `/tmp/opencode/weft-build-final-clean/libweft-engine.so`（106,638,264 bytes）：
     `a20abf020f7cf545794e84b1a5d2e3a08cf5f27011e6f9c8cf36fbd8b23003f4`
 - 同目录 `libweft.so` + `libweft-engine.so` 满足确定性 `$ORIGIN` 加载、同版本私有协议
-  v2 成对部署；打包验证另行确认公开 16 导出、内部引擎显式允许列表（当前 13 项接口 +
+  v2 成对部署；打包验证另行确认公开 16 导出、内部引擎显式允许列表（当前 14 项接口 +
   4 个允许 LOCAL glue）、无禁用依赖/RPATH。
 - clean build root smoke 补充运行（日志 `/tmp/opencode/g8b-root-smoke.log`，rc=0）：
 
@@ -45,11 +45,11 @@ TMPDIR=/tmp/opencode bash tests/spikes/run_root_build_smoke.sh \
   /tmp/opencode/weft-build-final-clean
 ```
 
-输出 `[PASS] exports: libweft.so=16 libweft-engine.so=13 (explicit allowlist)`、
+输出 `[PASS] exports: libweft.so=16 libweft-engine.so=14 (explicit allowlist)`、
 `$ORIGIN` 加载/卸载与缺少同目录引擎时拒绝从 `LD_LIBRARY_PATH` 加载；root smoke
-自身只校验 13 个 GLOBAL/WEAK 引擎导出，4 个允许 LOCAL glue
+自身只校验 14 个 GLOBAL/WEAK 引擎导出，4 个允许 LOCAL glue
 （`calloc`/`dlopen`/`dlsym`/`free`）由第 5 节 `packaging/verify_package.sh`
-（13 checks PASS）校验。
+（packaging verification PASS）校验。
 - 验收过程说明：首次 `g8-ctest.log` / `g8-run-all.log` 暴露上述两处测试侧旧契约问题；
   测试修复后执行增量重建（`g8b-incremental-build.log`，主要重建 `unit_api_method_stub`
   与相关测试目标；`libweft.so`/`libweft-engine.so` 保持初始 15:31 构建时间戳，SHA-256
@@ -177,7 +177,7 @@ smoke 结果（dynarec=0/1 均 PASS）：
 - `browser_engine_global_init`/`global_uninit` 返回 0，真实触发 common-event callback
   `event_cb_calls=1`、`event_type=58`、payload 非空；`log_cb_calls=0` 为无隔离 HOME 可选
   日志配置的预期分支。
-- 无超时/信号；guest 内部 `netdisk_service` x86 execve 限制按嵌入式 Weft 设计输出诊断
+- 无超时/信号；guest 内部 `netdisk_service` x86 execve 通过 `weft-exec` guest helper 启动并按宿主回收子进程
   并由 runner 清理子进程。
 
 soak 结果（30s，dynarec=0/1 均 PASS）：
@@ -194,7 +194,7 @@ soak 结果（30s，dynarec=0/1 均 PASS）：
 `be-server` 进程/socket，脚本清理应用与 Xvfb，无遗留临时目录/进程。真实库已知边界：
 
 - soak 使用临时空 HOME，未覆盖自动登录账号业务长时路径；
-- 嵌入式 Weft 无 x86 可执行 CLI 入口，`netdisk_service` helper 由 runner 诊断退出并清理；
+- 嵌入式 Weft 通过同目录 `weft-exec` 启动 x86 `netdisk_service` helper，由 runner/测试清理子进程；
 - 不宣称覆盖未隔离 HOME 下所有真实业务分支。
 
 ## 5. 打包验证（独立执行，干净构建）
@@ -207,18 +207,19 @@ WEFT_BUILD_DIR=/tmp/opencode/weft-build-final-clean packaging/verify_package.sh
 结果：**PASS: weft packaging verification complete (13 checks)**。
 
 - 两次 clean package 构建哈希完全一致；
-- SDK/deb 仅含允许的 11 个 payload 文件（+ SDK manifest）；二进制与
-  `weft-build-final-clean/libweft*.so` 逐字节一致；仅预期 ELF 共享对象；deb control
-  仅 control/postinst/postrm；
+- SDK/deb 仅含允许的 12 个 payload 文件（+ SDK manifest）；二进制与
+  `weft-build-final-clean/libweft*.so`/`weft-exec` 逐字节一致；仅预期 ELF 共享对象与
+  `weft-exec` 可执行文件；deb control 仅 control/postinst/postrm；
 - 许可证/NBL 审计完整（`THIRD-PARTY-NOTICES.txt`、box64 MIT `LICENSE`、
   `packaging/Weft-NOTICE.txt`），无 NBL/box64 二进制输入；
 - 精确符号/依赖：
   - `libweft.so` 恰好 16 个公开 `weft_*` 导出（逐项白名单）；
-  - `libweft-engine.so` 为内部实现库，导出全部属于显式允许列表（当前 13 个
+  - `libweft-engine.so` 为内部实现库，导出全部属于显式允许列表（当前 14 个
     `weft_engine_*` 接口 + 4 个允许 LOCAL glue `calloc`/`dlopen`/`dlsym`/`free`），
     不按固定接口数量拒绝合法演进；
   - `DT_NEEDED`/`ldd` 无 `libbox64.so`/`libbox64-shared.so`/`libnbl.so`/`libpython3.so`；
-    RPATH/RUNPATH 仅 `$ORIGIN` 或不存在；
+    共享库 RPATH/RUNPATH 仅 `$ORIGIN` 或不存在；`weft-exec` 必须使用仅含 `$ORIGIN` 的
+    `DT_RPATH` 且拒绝 `DT_RUNPATH`；
 - SDK 与 deb 洁净 staged smoke 均通过（guest `add(3,4)=7`，`$ORIGIN` 引擎加载与
   unload 成功）。
 
@@ -235,13 +236,14 @@ WEFT_BUILD_DIR=/tmp/opencode/weft-build-final-clean packaging/verify_package.sh
 | --- | --- | --- |
 | ASan+UBSan + TSan smoke | **2 passed / 0 skipped / 0 failed** | 最小并发/生命周期 smoke 在两种消毒器下 PASS |
 | Plain smoke | **1 passed / 0 skipped / 0 failed** | 普通构建 smoke PASS |
-| ASan+UBSan `--stress`（16 目标） | **16 passed / 0 skipped / 0 failed** | 无 heap-use-after-free/buffer-overflow/UBSan 报告 |
-| TSan `--stress`（16 目标） | **12 passed / 4 skipped / 0 failed** | 4 个未插桩 box64 引擎/JIT/信号 SKIP 单列（3.3），不计 PASS；无 TSan race report |
-| Plain `--stress`（16 目标） | **16 passed / 0 skipped / 0 failed** | 未插桩对照；`stress_signal_signal_fastpath` 完整 interposer 计数通过 |
+| ASan+UBSan `--stress`（17 目标） | **17 passed / 0 skipped / 0 failed** | 无 heap-use-after-free/buffer-overflow/UBSan 报告 |
+| TSan `--stress`（17 目标） | **13 passed / 4 skipped / 0 failed** | 4 个未插桩 box64 引擎/JIT/信号 SKIP 单列（3.3），不计 PASS；无 TSan race report |
+| Plain `--stress`（17 目标） | **17 passed / 0 skipped / 0 failed** | 未插桩对照；`stress_signal_signal_fastpath` 完整 interposer 计数通过 |
 
 矩阵说明：
 
-- 当前压力矩阵为 **16 个目标**（含新增 `stress_loader_mock_lifecycle`）。该夹具
+- 当前压力矩阵为 **17 个目标**（含新增 `stress_loader_mock_lifecycle` 与
+  `stress_bridge_alternate_concurrent`）。该夹具
   使用纯 Weft loader + `loader_mock_engine.c` 强 mock 引擎，在 ASan+UBSan/TSan/plain
   下均 PASS，覆盖：合法 load/dlopen/dlsym/call/dlclose/unload 循环与资源清理、最终
   `dlclose` 失败时保留 handle/解析可见性与显式+全局调用桩并重试成功、无关/非最终关闭
@@ -290,7 +292,7 @@ x87 热路径应作为独立性能任务并复用同一基准对比。
 | `weft_unregister_hostfunc` 立即可见性 | `registry.unregister_resolution.{interp,dynarec}`、`registry.public_api`、`callbacks.unregister`、`stress_callback_bridge_contract` | 注销后新解析失败、不回退旧入口；旧指针误用按 UB 不测试安全返回 |
 | 关闭失败保留 handle/可见性/调用桩 | `unit_loader_dlclose`（mock 故障）、`stress_loader_mock_lifecycle`（TSan/ASan/plain PASS）、`loader.dlclose_dependency`/`unload_stub_lifetime` | 最终关闭失败保留显式+全局桩并可重试；真正关闭成功释放桩并允许 reload；无关/非最终关闭不误清理 |
 | 合法生命周期/静默卸载/资源释放 | `basic`、`threads` 32/32、`loader.wrapped_resource_cycle`/`realloc_fini_reentry`、`unit_runtime_context`/`unit_runtime_thread`、`stress_runtime_threadpool_reload` | 无 active pin/BUSY 卸载协议；静默后直接清理并释放资源；旧句柄/旧桩失效属 UB |
-| 无永久安全失败与无魔数/生产测试开关 | `stress_loader_mock_lifecycle`/`stress_loader_old_stub` 只测合法 reload；`docs/api.md`/`architecture.md` 与源码检查；生产路径无 `WEFT_TEST_*` getenv 开关；私有协议 `weft_engine_protocol.h` v2 | 旧 UB 断言移除；私有请求类型化 header 校验；引擎允许列表非固定 13 数量 |
+| 无永久安全失败与无魔数/生产测试开关 | `stress_loader_mock_lifecycle`/`stress_loader_old_stub` 只测合法 reload；`docs/api.md`/`architecture.md` 与源码检查；生产路径无 `WEFT_TEST_*` getenv 开关；私有协议 `weft_engine_protocol.h` v2 | 旧 UB 断言移除；私有请求类型化 header 校验；引擎允许列表非固定数量（当前 14 项） |
 | 4 KiB/16 KiB `madvise` 一致校验 | `memory` 19/19、`unit_runtime_memory` 受控 `box64_pagesize=4096` 分支与非法页大小 fail-closed | 逐 guest 页两阶段校验，宿主/ELF/file 拒绝、私有页清零、共享页保留，弱路径删除 |
 | fork/atfork 并发保护 | `fork` 14/14、`unit_runtime_fork`（预分配 atfork 无堆、并发注册、顺序/注销）、`stress_exit_fork_atexit_core` TSan/ASan/plain | atfork 快照无新堆分配；guest atfork 表锁/快照/卸载移除；旧表丢弃为文档化 child 边界 |
 | 共享 75 项默认策略表与搜索隔离 | `loader.direct_engine_policy`、`loader.explicit_paths_*`/`env_not_searched`/`default_env_not_searched`、`unit_loader_policy` | `include/weft_default_policy_table.h` 单一来源；无公开强制分类配置；宿主环境变量不污染搜索/分类 |
@@ -312,9 +314,8 @@ x87 热路径应作为独立性能任务并复用同一基准对比。
   生命周期标志与日志/加载 API 不宣称完全 async-signal-safe，严格 TSan/seqlock 未在
   box64 内部全路径证明。
 - **持久 handle/`addAlternate`**：单例 `weft_ctx` 地址 reload 复用、不提供永久 ABA
-  token；box64 `addAlternate` 无删除接口，注销后全局 alternate 表中旧映射可能残留，
-  重新注册同一宿主地址可能仍路由到旧 brick，旧路径调用 UB（实现层限制，不是旧桥可调用
-  保证）。
+  token；callback record/bridge 稳定保留到引擎清理、alternate 映射使用 COW 快照，注销后
+  同签名重新注册复用稳定桥，旧 bridge 指针直接调用仍属调用方 UB，但不再访问已释放记录。
 - **x87 非目标/性能**：不追求完整 x87 指令语义/异常标志/transcendental/legacy raw
   清理；LA64 dynarec 回退解释器性能取舍见第 7 节；`HAVE_LD80BITS` 数值转换会规范化
   NaN payload/signaling 位。
@@ -331,7 +332,7 @@ x87 热路径应作为独立性能任务并复用同一基准对比。
   `libbox64.so` 导致 `legacy.exit_red` SKIP（不重建 box64）；`ERROR_LEN=512` 仍可能
   截断极长诊断；隐藏内部测试 hook 依赖未 strip `.symtab`。
 - **真实库限制**：30s soak 使用临时空 HOME，未覆盖自动登录业务长时路径；`netdisk_service`
-  x86 CLI re-exec 由 runner 诊断退出并清理。
+  x86 helper 现在通过同目录 `weft-exec` 启动并由测试清理子进程。
 
 ## 10. 清理与交接
 

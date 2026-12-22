@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build reproducible Weft SDK tarball and Debian .deb from the existing
-# build/libweft.so and build/libweft-engine.so.
+# build/libweft.so, build/libweft-engine.so and build/weft-exec.
 #
 # Usage:
 #   packaging/build_package.sh [--sdk-only | --deb-only]
@@ -113,6 +113,16 @@ mkdir -p "$STAGE/usr/local/lib" "$STAGE/usr/local/include" "$DOCDIR"
 install -m 0755 "$LIBWEFT" "$STAGE/usr/local/lib/libweft.so"
 install -m 0755 "$LIBENGINE" "$STAGE/usr/local/lib/libweft-engine.so"
 install -m 0755 "$WEFTEXEC" "$STAGE/usr/local/lib/weft-exec"
+
+# Ship deterministic stripped runtime binaries (keep build/ artifacts untouched
+# for debugging). strip operates on fixed inputs in a fixed order and the
+# output is still covered by the double-build reproducibility check.
+STRIP_BIN="${STRIP:-strip}"
+command -v "$STRIP_BIN" >/dev/null 2>&1 || die "strip tool not found: $STRIP_BIN"
+"$STRIP_BIN" --strip-unneeded \
+    "$STAGE/usr/local/lib/libweft.so" \
+    "$STAGE/usr/local/lib/libweft-engine.so"
+"$STRIP_BIN" --strip-all "$STAGE/usr/local/lib/weft-exec"
 install -m 0644 \
     "$REPO_ROOT/include/weft.h" \
     "$REPO_ROOT/include/weft_types.h" \
@@ -166,7 +176,7 @@ Depends: libc6 (>= 2.38), libffi8
 Maintainer: Weft Maintainers <weft@localhost>
 Installed-Size: ${INSTALL_SIZE}
 Description: Native LoongArch64 x86_64 dynamic loader runtime (Weft)
- Weft provides libweft.so (public weft_* C API) and libweft-engine.so
+ Weft provides libweft.so (public weft_* C API), libweft-engine.so and weft-exec
  (embedded box64-based x86_64 translation engine) for LoongArch64 Linux.
  It is an independent runtime with no dependency on Longson NBL binaries
  (libnbl.so / libbox64-shared.so) or on a standalone libbox64.so.

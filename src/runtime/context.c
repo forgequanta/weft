@@ -267,6 +267,7 @@ static void fill_engine_config(weft_engine_config *ec,
     ec->abi_version = WEFT_ABI_VERSION;
     ec->library_policy = weft_loader_engine_library_policy;
     ec->library_policy_user = ctx;
+    ec->library_policy_is_default = 1;
     memset(&ctx->memory_ops, 0, sizeof(ctx->memory_ops));
     ctx->memory_ops.struct_size = sizeof(ctx->memory_ops);
     ec->memory_ops = &ctx->memory_ops;

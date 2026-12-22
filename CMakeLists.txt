@@ -62,11 +62,15 @@ endif()
 # Guest x86_64 executable launcher, deployed beside libweft-engine.so.
 add_executable(weft-exec tools/weft-exec.c)
 target_include_directories(weft-exec PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/box64/libweft")
 add_dependencies(weft-exec weft-engine)
 target_link_libraries(weft-exec PRIVATE
     "${CMAKE_BINARY_DIR}/libweft-engine.so")
+target_link_options(weft-exec PRIVATE
+    "-Wl,--disable-new-dtags,-rpath,$ORIGIN")
 set_target_properties(weft-exec PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    SKIP_BUILD_RPATH TRUE
     BUILD_RPATH "$ORIGIN"
     INSTALL_RPATH "$ORIGIN")

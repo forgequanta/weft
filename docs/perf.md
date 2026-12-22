@@ -30,7 +30,7 @@ stripped）。
 - `tests/perf/bench_real.c`：可选真实 `libbrowserengine-x86_64.so` 调用延迟/RSS runner
   （`browser_engine_get_version` + `browser_engine_get_param_by_id` +
   `browser_engine_free`），使用隔离临时 HOME，不修改 `/opt/baidunetdisk` 或用户 HOME；
-  对真实库 fork+execve 的 x86 `netdisk_service` 辅助程序 re-exec 诊断退出（126），
+  对真实库 fork+execve 的 x86 `netdisk_service` 辅助程序通过 `weft-exec` guest helper 启动，
   结束时只清理本进程直接子进程。
 - guest fixture 复用 `tests/initial/guest_basic.c`（经
   `tests/initial/build_guest.sh` 用 zig 交叉编译到 mktemp 子目录，退出清理）。
@@ -194,8 +194,8 @@ $ tests/real/run_browser_engine.sh --soak --duration 30
 # 返回 0，约 65.5s（dynarec=0/1 各 30s）
 ```
 
-smoke 中 `global_init` 触发 `netdisk_service` x86 helper 时，runner 按既有实现输出
-诊断并清理直接子进程；soak 结束后检查无遗留 `netdisk_service`/`baidunetdisk` 进程，
+smoke 中 `global_init` 触发 `netdisk_service` x86 helper 时，由 `weft-exec` guest helper
+启动并由 runner 清理直接子进程；soak 结束后检查无遗留 `netdisk_service`/`baidunetdisk` 进程，
 也未触碰已有 Xvfb（仅使用脚本自己的 `:97` 并在退出时清理）。
 
 ## 4. 稳定性与回归结果
@@ -243,13 +243,19 @@ smoke 中 `global_init` 触发 `netdisk_service` x86 helper 时，runner 按既�
    dynarec=0/1 各 30 秒，日志出现 `browser engine version: 1.3.7.42`，无 crash marker、
    无 `be-server`、无 XDG socket）。
 
-因此在本机现有环境下，dynarec=1 在 benchmark/真实库 smoke/30s soak 中**未复现**
-旧崩溃，也没有新的最小复现 guest PC/符号可记录；7.2 已记录的 Electron 登录 HOME
-长时业务路径仍未覆盖（临时空 HOME、`netdisk_service` 嵌入式 re-exec 限制），不能据此
-断言旧业务路径崩溃已根治。本任务未修改 `src/**`、`third_party/box64/**`，无需引擎修复
-补丁；如后续在登录 HOME 长时 soak 复现，应记录进程信号、日志与引擎崩溃诊断行
-（含 `guest_pc`、所属 ELF、符号+偏移，例如引擎 guest fatal signal 日志格式），
-并保留本 benchmark 作为最小对照。
+后续在真实登录 HOME 下已复现并定位 `libkernel.so+0xd21270` 崩溃：根因为
+`my_pthread_once()` 10ms 超时强制完成竞态（以及 LA64 signal spill/LBT 问题），已在
+`weft-runtime-followup-fixes` 中修复（详见 `docs/architecture.md` 3.3.1 与
+`docs/real-browserengine.md`）。修复后 `BE_WEFT_DYNAREC=1` 在真实 HOME 65s 与临时
+HOME 45s 均无 guest fatal/SIGSEGV；本 benchmark 修复后样本（2026-12-22，
+`tests/perf/bench_calls.sh --skip-suites --dynarec 1 --out /tmp/opencode/perf-follow`）：
+
+- `add(3,4)` median 3173.72 ns/call，`hello()` median 2966.95 ns/call；
+- 真实 `libbrowserengine` `get_param_by_id+free` median 18434.06 ns/pair，RSS 1000 对增长 0 KiB；
+- 100 次 load/unload 稳定循环成功（fd 4→4，直接子进程 0→0，RSS 增长 4512 KiB）；
+- 默认生产配置恢复 `dynarec=1`；若长时业务路径出现新崩溃仍可用 `weft_config.dynarec=0`
+  显式回退，并收集崩溃日志（guest PC、ELF 路径、符号偏移、native PC、信号）后回归本
+  benchmark 与 `tests/real` soak。
 
 ### 5.2 回退方式与证据
 
@@ -261,8 +267,10 @@ smoke 中 `global_init` 触发 `netdisk_service` x86 helper 时，runner 按既�
 - 回退已验证：`bench_calls.sh --dynarec 0`、`tests/real/run_browser_engine.sh --smoke --dynarec 0`
   与 soak 的 dynarec=0 路径均通过（本任务运行结果见上）；dynarec=0 下真实引擎功能
   正确、无崩溃、fd/子进程/RSS 稳定。
-- 若未来在长时业务路径发现 dynarec=1 崩溃：默认/生产配置应保持
-  `weft_config.dynarec=0`，仅在实验或带隔离的 soak 中开启 `1`；收集崩溃日志
+- 后续修复已定位并修复真实登录 HOME 下 `libkernel.so+0xd21270` dynarec 崩溃根因
+  （`my_pthread_once` 提前完成竞态）以及 LA64 信号帧/LBT 溢出问题；默认配置现为
+  `dynarec=1`。修复后真实库 bench 数据见 `docs/real-browserengine.md` 与本节更新记录；
+  若未来在长时业务路径发现新崩溃，可临时以 `weft_config.dynarec=0` 回退；收集崩溃日志
   （guest PC、ELF 路径、符号偏移、native PC、信号）后交引擎层修复再回归本 benchmark
   与 `tests/real` soak。
 
@@ -272,9 +280,9 @@ smoke 中 `global_init` 触发 `netdisk_service` x86 helper 时，runner 按既�
   只用于量级对比与回归观测，不是跨机保证。
 - `add`/`hello` 微基准主要测宿主→guest 调用桩开销；真实库 3.4 更能反映 guest
   函数体解释执行与 JIT 的差异。
-- 100 次 load/unload 循环的 RSS 增量包含当前设计允许保留的旧调用桩/闭包与
-  JIT/引擎缓存，稳态调用路径无泄漏；验收阈值 intentionally 宽松以避免机器波动误报。
+- 100 次 load/unload 循环的 RSS 增量包含当前设计允许保留的 JIT/引擎/分配器缓存与
+  稳定 callback 记录，稳态调用路径无泄漏；验收阈值 intentionally 宽松以避免机器波动误报。
 - 真实库 benchmark 依赖 `/opt/baidunetdisk`、`/usr/gnemul/lat-x86_64` 与 Xvfb
   （soak）；缺失时脚本输出 `[SKIP]` 并以 0 继续其余指标。
-- 未修改的任务外文件：`src/**`、`include/**`、CMake、`third_party/box64`、`tests/real/**`、
-  `docs/real-browserengine.md`、`tests/initial/**`、`tasks.md` 均未改动。
+- 后续修复涉及 `src/**`、`include/**`、CMake、`third_party/box64`、`tests/initial/**`、
+  `tests/real/**` 与相关文档；本节的旧“未修改”表述仅保留为历史任务记录语义。

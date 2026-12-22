@@ -8,6 +8,8 @@ C API (`weft_*`) and the embedded translation engine `libweft-engine.so`
 This distribution includes:
 
 - Weft runtime libraries `libweft.so` and `libweft-engine.so`;
+- The embedded guest-executable launcher `weft-exec` (ELF executable used for
+  x86_64 helper processes launched from embedded guest code);
 - Public headers `weft.h`, `weft_types.h`, `weft_engine.h`;
 - Third-party notices for the embedded box64-derived engine, which is
   licensed under the MIT License (see `LICENSE.box64.txt` and

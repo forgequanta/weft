@@ -76,6 +76,7 @@ typedef struct weft_engine_config {
     weft_engine_library_policy_fn library_policy;
     void         *library_policy_user;
     weft_engine_memory_ops *memory_ops;
+    int           library_policy_is_default; /* 1 when hook matches shared default policy */
 } weft_engine_config;
 
 WEFT_API int         weft_engine_init(const weft_engine_config *cfg, weft_engine **out);
@@ -177,15 +178,15 @@ WEFT_API int         weft_engine_set_callback_dispatcher(
     weft_engine *e, weft_engine_callback_dispatch_fn fn, void *user);
 
 /*
- * Immediately remove and release the callback bridge record for host_entry
- * and signature. The old bridge pointer becomes invalid; calling it after
- * invalidation is caller UB (it may crash) and is not detected or handled as
- * a recoverable error. Re-registering the same host_entry + signature through
- * weft_engine_make_callback_bridge() creates a fresh bridge record; because
- * box64's addAlternate has no delete, the old alternate mapping may remain as
- * an implementation-level residual record. A different signature for the same
- * host_entry is rejected as a conflict because the alternate target cannot be
- * replaced.
+ * Invalidate the stable callback bridge record for host_entry and signature.
+ * The record and its bridge pointer remain allocated until engine cleanup so
+ * stale alternate mappings can never point at freed memory; the bridge is
+ * marked inactive and subsequent calls through it return zero without
+ * touching host state. Re-registering the same host_entry + signature through
+ * weft_engine_make_callback_bridge() reuses the stable bridge record and
+ * updates its dispatch token; it does not create a fresh bridge or leave a
+ * residual alternate mapping. A different signature for the same host_entry
+ * is rejected as a conflict because the alternate target cannot be replaced.
  */
 WEFT_API int         weft_engine_invalidate_callback_bridge(
     weft_engine *e, const void *host_entry, const char *signature);
@@ -194,15 +195,27 @@ WEFT_API int         weft_engine_invalidate_callback_bridge(
  * Embedded guest-executable entry point used by the `weft-exec` launcher.
  *
  * Runs an x86_64 ELF executable as a standalone guest process in the current
- * process.  argv[0] is the launcher path and argv[1] is the x86_64 executable;
- * remaining arguments are passed to the guest.  cfg carries the parent
- * engine's library search/dynarec settings.  This function must be called
- * before weft_engine_init() in a fresh process; it never returns on success.
+ * process.  guest_argv0 is the caller-visible argv[0] (or NULL to use the
+ * target path); argv[0] is the launcher path and argv[1] is the x86_64
+ * executable with the remaining entries passed to the guest.  cfg carries the
+ * parent engine's explicit library search/dynarec/signal/stack settings.  envp
+ * is the exact guest environment (including any "_=" entry), auxv is the
+ * kernel auxiliary vector captured before envp is replaced (NULL when no
+ * kernel auxv is available), and status_fd (when >= 0) receives an early
+ * load-status record for posix_spawn handshakes.  On load failure the engine
+ * rolls back its global/TLS state and returns a negative Weft status; a
+ * rollback leaves the entry point retryable in the same process.  A successful
+ * entry is one-shot for the process lifetime and must be called before
+ * weft_engine_init() in a fresh process; it returns the guest exit code only
+ * when the guest main returns, otherwise the process exits.
  */
 WEFT_API int         weft_engine_exec_main(const weft_engine_config *cfg,
+                                           const char *guest_argv0,
                                            int argc,
                                            const char *const argv[],
-                                           char *const envp[]);
+                                           char *const envp[],
+                                           int status_fd,
+                                           const void *auxv);
 
 #ifdef __cplusplus
 }

@@ -117,7 +117,7 @@
     真实 Electron 应用；检查版本日志、SIGSEGV/SIGABRT 标记、`be-server` 进程、
     XDG runtime 目录 socket，结束后清理应用进程与 Xvfb。
 - `tests/real/runner_browser_engine.c`：宿主 smoke runner，逐 case `fork` 隔离；
-  对真实库 fork+execve 的 x86 `netdisk_service` 辅助进程做明确诊断并清理。
+  对真实库 fork+execve 的 x86 `netdisk_service` 辅助进程通过同目录 `weft-exec` guest helper 启动并清理。
 - `docs/real-browserengine.md`：本文档。
 
 可复现命令：
@@ -206,29 +206,22 @@ $ tests/real/run_browser_engine.sh --smoke
 - smoke 断言 `global_uninit` 后 `event_cb_calls > 0`、event type=58、payload 非空；
   日志输出明确区分 `log_cb_calls=0` 与真实触发的 `event_cb_calls=1`。
 
-## 5. netdisk_service fork+exec 的限制与处理
+## 5. netdisk_service fork+exec 的处理
 
 - 真实库在 `global_init` 过程中会 fork+execve x86_64 辅助程序
   `/opt/baidunetdisk/netdisk_service`（`file` 确认是 x86-64 ELF）。
-- Weft 嵌入式 engine 中 `third_party/box64/libweft/weft_engine.c` 将
-  `my_context->box64path`/`fullpath` 设为宿主可执行文件路径（`readlink
-  /proc/self/exe`，即 `runner_browser_engine`/Electron 宿主）。box64 的
-  `my_execve()` 对 x86 ELF 子进程会把 `box64path` 作为 `argv[0]` re-exec，
-  使 Weft 当前的 `box64path` 指向宿主进程，于是实际变为
-  `execve(runner_browser_engine, [runner_browser_engine, "/opt/baidunetdisk/netdisk_service", ...])`；
-  runner 因而会看到 `/opt/baidunetdisk/netdisk_service` 参数并曾报
-  `unknown argument: /opt/baidunetdisk/netdisk_service`。
-- 当前处理（不修改 src/box64、不改变系统服务）：
-  - `runner_browser_engine.c` 入口识别该 helper re-exec 参数，输出明确诊断
-    `[INFO] real: guest execve of x86 netdisk_service is unsupported by embedded
-    Weft (no x86-exe CLI re-exec); helper exiting` 并返回 126；
-  - `global_uninit` 后清理/回收仅由本测试进程直接派生的子进程
-    （读取 `/proc/self/task/<pid>/children`，不会触碰用户已有服务），本次
-    smoke 后确认无遗留 `netdisk_service`/runner 进程；
-  - smoke 核心断言不依赖后台 `netdisk_service`。
-- 已知限制/后续建议：Weft 设计 Non-goal 不提供 x86 可执行文件 CLI 入口，因此
-  在真实 Electron 宿主中，若要支持库内 fork+execve `netdisk_service`，需要在
-  Weft 集成层提供“宿主 CLI/re-exec 入口”或由应用预启动/外部托管该服务；
+- 嵌入式 Weft 现在由 `weft_engine_init()` 把 `my_context->box64path` 指向与
+  `libweft-engine.so` 同目录的 `weft-exec`（绝对路径、校验可执行、不依赖 PATH）。
+  box64 `my_exec*`/`my_posix_spawn*` 在嵌入式模式统一解析目标，将启动配置与 guest
+  argv/envp 通过私有通道交给 `weft-exec`，由 guest helper 进程运行 x86 ELF；不再
+  re-exec 宿主 Electron/runner。
+- 旧测试入口中保留的 re-exec 参数诊断分支仅作为历史兼容防御；正常路径不会命中。
+  `global_uninit` 后清理/回收仅由测试进程直接派生的子进程（读取
+  `/proc/self/task/<pid>/children`，不会触碰用户已有服务），并确认无遗留
+  `netdisk_service`/runner 进程；smoke 核心断言不依赖后台 `netdisk_service`。
+- 已知边界：`execve` 只能在替换前对权限/架构/shebang/直接依赖等可预检错误返回
+  `-1`/errno，替换后加载/重定位失败以 helper 退出码和 stderr 诊断体现；`posix_spawn*`
+  通过状态握手同步上报并回收失败子进程。setuid/setgid 目标显式拒绝（EPERM）。
   当前 embedded 场景记录下来，不通过修改系统库或伪造 `box64path` 绕过。
 
 ## 6. 真实 Electron / Xvfb soak 结果
@@ -254,7 +247,7 @@ $ tests/real/run_browser_engine.sh --soak --duration 30
   进程，临时目录已删除。
 - 本次 soak 使用**临时空 HOME**，未使用自动登录 HOME，也未复制用户原始
   `/home/wgq/.config/baidunetdisk`（避免改动/复制用户账号与凭据；也因
-  `netdisk_service` 嵌入式 re-exec 限制，服务未启动）。因此“真实自动登录
+  `netdisk_service` guest helper 生命周期限制）。因此“真实自动登录
   业务 30s+”仍需在具备可用服务启动方案与账号隔离副本时复测；当前结果证明
   真实 Electron 进程在 Weft 生成式 shim 下加载真实 x86 引擎、版本日志生效、
   无崩溃/无进程/socket 泄漏。
@@ -281,7 +274,7 @@ $ tests/real/run_browser_engine.sh --soak --duration 30
   exit 21/0、fork 13/0、isa 23/1（预期 SKIP）、loader 53/2（两项 TLS local-exec
   工具链限制预期 SKIP）、memory 19/0、negative 6/0、registry 31/0、signals 15/0、
   threads 34/0。
-- `tests/spikes/run_root_build_smoke.sh build`：PASS（导出 16/13，
+- `tests/spikes/run_root_build_smoke.sh build`：PASS（导出 16/14，
   `weft_load(NULL)` 从 `$ORIGIN` 加载引擎并卸载成功）。
 - `openspec validate --all`：5 passed / 0 failed。
 - `git diff --check`（根仓库与 box64 子模块）：干净；box64 子模块干净，
@@ -301,7 +294,7 @@ $ tests/real/run_browser_engine.sh --soak --duration 30
   emulated 及 GO 导出不完整原因）；`docs/testing.md` 旧 extras 阻塞记录已更新
   为 5/5 PASS 与 7.3 结果；`docs/exit.md`/`docs/packaging.md`/
   `docs/review-findings.md` 已同步；真实库限制（临时空 HOME 非自动登录业务、
-  embedded Weft 无 x86 CLI re-exec/netdisk_service、旧 NBL 崩溃未复现不宣称消除）
+  embedded Weft guest helper 生命周期边界、旧 NBL 崩溃未复现不宣称消除）
   保持明确记录。
 - **7.5**：从干净 build 目录执行完整最终集成验证时，需包含本次 box64 commit
   `f30ab73a3` 与根 `src/loader/policy.c`/`tests/real/runner_browser_engine.c`

@@ -157,6 +157,14 @@ void weft_log_close(weft_log *log);
 int weft_log_write(weft_log *log, const char *fmt, ...);
 int weft_log_write_v(weft_log *log, const char *fmt, va_list ap);
 
+/* ------------------------------------------------------------------------- */
+/* Host <-> guest errno boundary isolation (src/runtime/errno_boundary.c)    */
+/* ------------------------------------------------------------------------- */
+int weft_errno_host_enter(void);
+void weft_errno_host_leave(int swapped);
+int weft_errno_callback_enter(void);
+void weft_errno_callback_leave(void);
+
 #ifdef __cplusplus
 }
 #endif

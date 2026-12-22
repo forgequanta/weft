@@ -89,7 +89,17 @@ foreach(src IN LISTS WEFT_STRESS_SOURCES)
     string(REGEX REPLACE "(^|/)stress_" "\\1" stem "${stem}")
     string(REGEX REPLACE "[^A-Za-z0-9_]" "_" stem "${stem}")
     set(target "stress_${stem}")
-    add_executable("${target}" "${src}")
+    set(extra_sources "")
+    if(fname STREQUAL "stress_alternate_concurrent.c")
+        list(APPEND extra_sources
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/box64/src/tools/alternate.c")
+    endif()
+    add_executable("${target}" "${src}" ${extra_sources})
+    if(extra_sources)
+        target_include_directories("${target}" PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/box64/src/include"
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/box64/src")
+    endif()
     target_link_libraries("${target}" PRIVATE ${WEFT_TEST_CORE_TARGET})
     if(WEFT_SAN_COMPILE_OPTS)
         target_compile_options("${target}" PRIVATE

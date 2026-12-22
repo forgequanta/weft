@@ -200,8 +200,55 @@ check_engine_symbols() {
     ENGINE_PROOF="libweft-engine.so allowed exports($global_count): $(printf '%s\n' "$globals" | paste -sd' ' -); allowed LOCAL glue: $local_summary"
 }
 
+check_weft_exec() {
+    local exe="$1" label="$2"
+    local ftype dyn needed bad rpaths rpath_line rpath_entry rpath_bad rpath_count
+    [ -f "$exe" ] || fail "$label: missing weft-exec at $exe"
+    [ -x "$exe" ] || fail "$label: weft-exec is not executable"
+    ftype="$(file -b "$exe")" || fail "$label: file(1) failed for weft-exec"
+    printf '%s' "$ftype" | grep -q 'ELF' || fail "$label: weft-exec is not an ELF binary"
+    printf '%s' "$ftype" | grep -q 'executable' || fail "$label: weft-exec is not an ELF executable"
+    dyn="$(readelf -d "$exe")" || fail "$label: readelf -d failed for weft-exec"
+    needed="$(printf '%s\n' "$dyn" | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p')"
+    bad="$(printf '%s\n' "$needed" | grep -vE '^(libc\.so\.[0-9]+|libweft-engine\.so)$' || true)"
+    if [ -n "$bad" ]; then
+        printf '%s\n' "$needed" >&2
+        fail "$label: weft-exec has unexpected DT_NEEDED entries: $(printf '%s' "$bad" | paste -sd' ' -)"
+    fi
+    printf '%s\n' "$needed" | grep -qx 'libweft-engine.so' \
+        || fail "$label: weft-exec does not depend on libweft-engine.so"
+    printf '%s\n' "$needed" | grep -qE '^libc\.so\.[0-9]+$' \
+        || fail "$label: weft-exec does not depend on host libc"
+    if printf '%s\n' "$dyn" | grep -q '(RUNPATH)'; then
+        printf '%s\n' "$dyn" | grep -E '\(RUNPATH\)' >&2
+        fail "$label: weft-exec uses DT_RUNPATH; it must use DT_RPATH so \$ORIGIN takes precedence over LD_LIBRARY_PATH"
+    fi
+    rpath_count=0
+    rpath_bad=0
+    if printf '%s\n' "$dyn" | grep -q '(RPATH)'; then
+        rpaths="$(printf '%s\n' "$dyn" \
+            | sed -n 's/.*(RPATH).*\[\(.*\)\].*/\1/p')"
+        while IFS= read -r rpath_line; do
+            [ -n "$rpath_line" ] || continue
+            while IFS= read -r rpath_entry; do
+                rpath_count=$((rpath_count + 1))
+                if [ "$rpath_entry" != '$ORIGIN' ]; then
+                    rpath_bad=1
+                fi
+            done < <(printf '%s\n' "$rpath_line" | tr ':' '\n')
+        done <<< "$rpaths"
+    fi
+    if [ "$rpath_bad" -ne 0 ]; then
+        printf '%s\n' "$dyn" | grep -E '\(RPATH\)' >&2
+        fail "$label: weft-exec has RPATH entry not exactly \$ORIGIN"
+    fi
+    if [ "$rpath_count" -eq 0 ]; then
+        fail "$label: weft-exec is missing \$ORIGIN DT_RPATH"
+    fi
+}
+
 check_artifact_deps_and_symbols() {
-    local libweft="$1" engine="$2" label="$3"
+    local libweft="$1" engine="$2" label="$3" weft_exec="${4:-}"
     local lib base dyn needed needed_forbidden ldd_out weft_needed engine_needed
     local rpaths rpath_line rpath_entry rpath_bad
     weft_needed=""
@@ -248,13 +295,17 @@ check_artifact_deps_and_symbols() {
     check_libweft_symbols "$libweft" "$label"
     check_engine_symbols "$engine" "$label"
     ARTIFACT_PROOF="$WEFT_PROOF; $ENGINE_PROOF; NEEDED libweft.so=[$weft_needed] libweft-engine.so=[$engine_needed]"
+    if [ -n "$weft_exec" ]; then
+        check_weft_exec "$weft_exec" "$label"
+        ARTIFACT_PROOF="$ARTIFACT_PROOF; weft-exec NEEDED/RPATH=ok"
+    fi
 }
 
 if [ "$#" -gt 0 ]; then
     case "$1" in
         --check-artifacts)
-            [ "$#" -eq 3 ] || fail "usage: $0 --check-artifacts <libweft.so> <libweft-engine.so>"
-            check_artifact_deps_and_symbols "$2" "$3" "artifacts"
+            [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || fail "usage: $0 --check-artifacts <libweft.so> <libweft-engine.so> [weft-exec]"
+            check_artifact_deps_and_symbols "$2" "$3" "artifacts" "${4:-}"
             pass "artifacts deps/symbols: $ARTIFACT_PROOF"
             exit 0
             ;;
@@ -472,7 +523,21 @@ fi
 scan_forbidden_names "deb" "$DEB_LIST"
 pass "contents: SDK and deb contain only the allowed 12 payload files (+ SDK manifest)"
 
-# Scan every extracted file for ELF type and hash-check libraries against build.
+# Build deterministic stripped reference copies; payload binaries must be
+# byte-identical to these and must not retain debug/symtab sections.
+STRIP_BIN="${STRIP:-strip}"
+command -v "$STRIP_BIN" >/dev/null 2>&1 || fail "strip tool not found: $STRIP_BIN"
+STRIPPED_REF="$TMP_DIR/stripped-ref"
+mkdir -p "$STRIPPED_REF"
+cp "$BUILD_DIR/libweft.so" "$STRIPPED_REF/libweft.so"
+cp "$BUILD_DIR/libweft-engine.so" "$STRIPPED_REF/libweft-engine.so"
+cp "$BUILD_DIR/weft-exec" "$STRIPPED_REF/weft-exec"
+"$STRIP_BIN" --strip-unneeded \
+    "$STRIPPED_REF/libweft.so" "$STRIPPED_REF/libweft-engine.so"
+"$STRIP_BIN" --strip-all "$STRIPPED_REF/weft-exec"
+
+# Scan every extracted file for ELF type and hash-check binaries against the
+# deterministic stripped references.
 for label_prefix in "sdk:$SDK_TOP" "deb:$DEB_ROOT"; do
     label="${label_prefix%%:*}"
     root="${label_prefix#*:}"
@@ -494,14 +559,24 @@ for label_prefix in "sdk:$SDK_TOP" "deb:$DEB_ROOT"; do
                 ;;
         esac
     done < <(list_files "$root")
-    cmp -s "$root/usr/local/lib/libweft.so" "$BUILD_DIR/libweft.so" \
-        || fail "$label: libweft.so differs from build artifact (possible non-Weft binary)"
-    cmp -s "$root/usr/local/lib/libweft-engine.so" "$BUILD_DIR/libweft-engine.so" \
-        || fail "$label: libweft-engine.so differs from build artifact (possible NBL/box64 binary)"
-    cmp -s "$root/usr/local/lib/weft-exec" "$BUILD_DIR/weft-exec" \
-        || fail "$label: weft-exec differs from build artifact"
+    for rel in usr/local/lib/libweft.so usr/local/lib/libweft-engine.so usr/local/lib/weft-exec; do
+        if file -b "$root/$rel" | grep -q 'not stripped'; then
+            fail "$label: $rel is not stripped"
+        fi
+        if readelf -S "$root/$rel" 2>/dev/null | grep -qE '\.(symtab|debug_info)\b'; then
+            fail "$label: $rel retains .symtab/.debug_info sections"
+        fi
+    done
+    cmp -s "$root/usr/local/lib/libweft.so" "$STRIPPED_REF/libweft.so" \
+        || fail "$label: libweft.so differs from deterministic stripped build artifact (possible non-Weft binary)"
+    cmp -s "$root/usr/local/lib/libweft-engine.so" "$STRIPPED_REF/libweft-engine.so" \
+        || fail "$label: libweft-engine.so differs from deterministic stripped build artifact (possible NBL/box64 binary)"
+    cmp -s "$root/usr/local/lib/weft-exec" "$STRIPPED_REF/weft-exec" \
+        || fail "$label: weft-exec differs from deterministic stripped build artifact"
+    check_weft_exec "$root/usr/local/lib/weft-exec" "$label"
 done
-pass "binary audit: only expected ELF shared objects; byte-identical to build/libweft*.so"
+check_weft_exec "$BUILD_DIR/weft-exec" "build"
+pass "binary audit: only expected ELF shared objects/executable; stripped and byte-identical to deterministic stripped build artifacts; weft-exec RPATH=\$ORIGIN"
 
 # Control archive member check (for dpkg-deb path; fallback already extracted).
 if command -v dpkg-deb >/dev/null 2>&1; then

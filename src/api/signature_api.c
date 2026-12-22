@@ -11,6 +11,7 @@
 #include "api/signature_api.h"
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -420,9 +421,40 @@ static int compute_stack_capacity(const weft_sig_parsed *sig, size_t *out_cap,
     return WEFT_OK;
 }
 
-static int stub_closure_body(void *userdata, const weft_abi_value *args,
-                             size_t arg_count, weft_abi_value *ret,
-                             char *errbuf, size_t errlen)
+typedef struct stub_boundary_s {
+    api_ctx *ops_state;
+    weft_ctx *w;
+    int ops_pinned;
+    int ctx_pinned;
+    int errno_swapped;
+} stub_boundary_t;
+
+static void stub_boundary_cleanup(void *arg)
+{
+    stub_boundary_t *cs = (stub_boundary_t *)arg;
+    if (!cs)
+        return;
+    if (cs->ops_pinned && cs->ops_state != NULL) {
+        cs->ops_pinned = 0;
+        api_lock();
+        api_ops_release_locked(cs->ops_state);
+        api_unlock();
+    }
+    if (cs->ctx_pinned && cs->w != NULL) {
+        cs->ctx_pinned = 0;
+        weft_runtime_ctx_unpin(cs->w);
+    }
+    if (cs->errno_swapped) {
+        int swapped = cs->errno_swapped;
+        cs->errno_swapped = 0;
+        weft_errno_host_leave(swapped);
+    }
+}
+
+static int stub_closure_body_impl(void *userdata, const weft_abi_value *args,
+                                  size_t arg_count, weft_abi_value *ret,
+                                  char *errbuf, size_t errlen,
+                                  stub_boundary_t *cs)
 {
     api_stub_rec *rec = (api_stub_rec *)userdata;
     weft_api_signature_ops ops;
@@ -456,6 +488,8 @@ static int stub_closure_body(void *userdata, const weft_abi_value *args,
         set_errbuf(errbuf, errlen, "stub: invalid closure record");
         return WEFT_ERR_NOT_INIT;
     }
+    if (cs != NULL)
+        cs->w = rec->w;
     if (__atomic_load_n(&rec->alive, __ATOMIC_ACQUIRE) == 0) {
         set_errbuf(errbuf, errlen, "stub: invalidated or unloaded");
         rc = WEFT_ERR_NOT_INIT;
@@ -468,6 +502,8 @@ static int stub_closure_body(void *userdata, const weft_abi_value *args,
         goto done;
     }
     ctx_pinned = 1;
+    if (cs != NULL)
+        cs->ctx_pinned = 1;
 
     api_lock();
     if (__atomic_load_n(&rec->alive, __ATOMIC_ACQUIRE) != 0 &&
@@ -477,6 +513,10 @@ static int stub_closure_body(void *userdata, const weft_abi_value *args,
         ops_state = rec->state;
         ops_state->active_ops++;
         ops_pinned = 1;
+        if (cs != NULL) {
+            cs->ops_state = ops_state;
+            cs->ops_pinned = 1;
+        }
         have_ops = 1;
     }
     api_unlock();
@@ -636,12 +676,37 @@ done:
             free(sret_buf);
     }
     if (ops_pinned) {
+        if (cs != NULL)
+            cs->ops_pinned = 0;
         api_lock();
         api_ops_release_locked(ops_state);
         api_unlock();
     }
-    if (ctx_pinned)
+    if (ctx_pinned) {
+        if (cs != NULL)
+            cs->ctx_pinned = 0;
         weft_runtime_ctx_unpin(rec->w);
+    }
+    return rc;
+}
+
+static int stub_closure_body(void *userdata, const weft_abi_value *args,
+                             size_t arg_count, weft_abi_value *ret,
+                             char *errbuf, size_t errlen)
+{
+    stub_boundary_t cs;
+    memset(&cs, 0, sizeof(cs));
+    int rc;
+    cs.errno_swapped = weft_errno_host_enter();
+    pthread_cleanup_push(stub_boundary_cleanup, &cs);
+    rc = stub_closure_body_impl(userdata, args, arg_count, ret, errbuf,
+                                errlen, &cs);
+    pthread_cleanup_pop(0);
+    if (cs.errno_swapped) {
+        int swapped = cs.errno_swapped;
+        cs.errno_swapped = 0;
+        weft_errno_host_leave(swapped);
+    }
     return rc;
 }
 
