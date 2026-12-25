@@ -7,16 +7,87 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "weft_engine.h"
 #include "weft_exec_protocol.h"
 
 extern char** environ;
+
+#if defined(__NR_pidfd_open)
+#define WEFT_EXEC_PIDFD_OPEN __NR_pidfd_open
+#elif defined(SYS_pidfd_open)
+#define WEFT_EXEC_PIDFD_OPEN SYS_pidfd_open
+#endif
+
+static void watchdog_terminate_self(void)
+{
+    /* Give guest SIGTERM handlers a bounded chance to clean up, then force
+     * termination even if the guest ignores or blocks SIGTERM. */
+    kill(getpid(), SIGTERM);
+    for (int i = 0; i < 10; ++i) {
+        struct timespec ts = {0, 100 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+    }
+    kill(getpid(), SIGKILL);
+    _exit(128 + SIGKILL);
+}
+
+static void* watchdog_main(void* arg)
+{
+    pid_t host_pid = (pid_t)(uintptr_t)arg;
+    if (host_pid <= 1 || host_pid == getpid())
+        return NULL;
+#ifdef WEFT_EXEC_PIDFD_OPEN
+    int pfd = (int)syscall(WEFT_EXEC_PIDFD_OPEN, host_pid, 0);
+    if (pfd >= 0) {
+        struct pollfd p = {.fd = pfd, .events = POLLIN};
+        for (;;) {
+            int r = poll(&p, 1, -1);
+            if (r < 0 && errno == EINTR)
+                continue;
+            break;
+        }
+        close(pfd);
+        watchdog_terminate_self();
+        return NULL;
+    }
+    if (errno == ESRCH) {
+        watchdog_terminate_self();
+        return NULL;
+    }
+#endif
+    /* Fallback when pidfd_open is unavailable: poll process existence. */
+    for (;;) {
+        if (kill(host_pid, 0) != 0 && errno == ESRCH)
+            break;
+        struct timespec ts = {0, 100 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+    }
+    watchdog_terminate_self();
+    return NULL;
+}
+
+static int start_host_watchdog(uint32_t host_pid)
+{
+    if (host_pid <= 1 || (pid_t)host_pid == getpid())
+        return 0;
+    pthread_t th;
+    if (pthread_create(&th, NULL, watchdog_main,
+                       (void*)(uintptr_t)(pid_t)host_pid) != 0)
+        return -1;
+    (void)pthread_detach(th);
+    return 0;
+}
 
 typedef struct weft_exec_decoded {
     char* target;
@@ -102,7 +173,7 @@ static void decoded_free(weft_exec_decoded_t* d)
 
 static int decode_config(const unsigned char* data, size_t len,
                          weft_exec_decoded_t* out, int* err_out,
-                         uint32_t* stack_size_out)
+                         uint32_t* stack_size_out, uint32_t* host_pid_out)
 {
     if (len < sizeof(weft_exec_proto_header_t)) {
         *err_out = EPROTO;
@@ -112,12 +183,15 @@ static int decode_config(const unsigned char* data, size_t len,
     memcpy(&h, data, sizeof(h));
     if (h.magic != WEFT_EXEC_PROTO_MAGIC ||
         h.version != WEFT_EXEC_PROTO_VERSION ||
+        h.host_pid == 0 ||
         h.argc == 0 || h.argc > 65536 || h.envc > 65536) {
         *err_out = EPROTO;
         return -1;
     }
     if (stack_size_out)
         *stack_size_out = h.guest_stack_size;
+    if (host_pid_out)
+        *host_pid_out = h.host_pid;
     parse_cursor_t c = {data + sizeof(h), len - sizeof(h)};
     out->target = (char*)take_string(&c, h.path_len);
     out->libpaths = (char*)take_string(&c, h.libpaths_len);
@@ -241,7 +315,9 @@ int main(int argc, char** argv)
     memset(&dec, 0, sizeof(dec));
     int err = 0;
     uint32_t stack_size = 0;
-    int flags = decode_config(buf.data, buf.len, &dec, &err, &stack_size);
+    uint32_t host_pid = 0;
+    int flags = decode_config(buf.data, buf.len, &dec, &err, &stack_size,
+                              &host_pid);
     free(buf.data);
     if (err != 0 && flags < 0) {
         decoded_free(&dec);
@@ -269,6 +345,7 @@ int main(int argc, char** argv)
     cfg.exit_policy = WEFT_EXIT_LINUX;
     cfg.host_dispatch_signal = (flags & WEFT_EXEC_FLAG_HOST_DISPATCH) ? 1 : 0;
     cfg.guest_stack_size = stack_size;
+    cfg.host_pid = host_pid;
 
     uint32_t g_argc = 0;
     while (dec.argv[g_argc])
@@ -297,6 +374,21 @@ int main(int argc, char** argv)
     while (real_env && *real_env)
         ++real_env;
     const void* auxv = real_env ? (const void*)(real_env + 1) : NULL;
+
+    /* Bind this helper to the embedded host process lifetime. This is a
+     * generic host-process watchdog, independent of guest code and signals. */
+    if (start_host_watchdog(host_pid) != 0) {
+        if (status_fd >= 0) {
+            weft_exec_proto_status_t st = {-1, ENOMEM};
+            ssize_t ignored = write(status_fd, &st, sizeof(st));
+            (void)ignored;
+            close(status_fd);
+        }
+        free(box_argv);
+        decoded_free(&dec);
+        report_error("cannot start host lifetime watchdog");
+        return 125;
+    }
 
     /* The helper is dedicated to this guest; expose exactly the caller envp. */
     environ = dec.envp;

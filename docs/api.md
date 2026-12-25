@@ -717,7 +717,10 @@ int weft_handle_signal(weft_ctx *w, int sig, siginfo_t *info, ucontext_t *uc);
   status_fd, auxv)` 供 `weft-exec` 在新进程内启动 guest 主 ELF：校验并拒绝未支持配置字段、
   一次性原子入口、失败回滚全局/TLS 状态并写状态通道；guest 环境精确等于 envp（保留
   `_=` 条目），auxv 使用调用方在替换 environ 前捕获的真实内核辅助向量；`host_dispatch_signal`
-  与 `guest_stack_size` 通过私有协议传入 helper 并生效。
+  与 `guest_stack_size` 通过私有协议传入 helper 并生效。`weft_exec_protocol.h` 版本 2
+  同时传递根宿主 `host_pid`；`weft-exec` 启动进程级 watchdog 监听该宿主进程，宿主退出
+  后对 helper 先发 `SIGTERM`、有界等待后 `SIGKILL`，因此 guest helper 不会在宿主进程
+  退出后继续残留（对具体应用完全通用，不依赖 guest 进程名或业务语义）。
 - **私有协议与确定性加载**：`include/weft_engine_protocol.h` 定义版本化私有请求头
   （`WEFT_ENGINE_PROTOCOL_VERSION=2`）与类型化请求结构（如 `FIND_OWNER`），取代魔数
   `dlinfo` 请求与重复结构体。`libweft.so` 与 `libweft-engine.so` 必须由同一 Weft 版本/

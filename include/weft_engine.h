@@ -77,6 +77,10 @@ typedef struct weft_engine_config {
     void         *library_policy_user;
     weft_engine_memory_ops *memory_ops;
     int           library_policy_is_default; /* 1 when hook matches shared default policy */
+    /* Internal helper-lifetime owner ID (0 for normal host engine init, set
+     * by weft-exec from its private config). Guest helpers spawned by an
+     * embedded engine monitor this host process and terminate when it exits. */
+    uint32_t      host_pid;
 } weft_engine_config;
 
 WEFT_API int         weft_engine_init(const weft_engine_config *cfg, weft_engine **out);

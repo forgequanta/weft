@@ -2,6 +2,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -22,6 +23,7 @@ typedef struct opts {
     const char *helper_bad_dep;
     const char *helper_missing_deep;
     const char *proc_self_exe;
+    const char *linger_helper;
     const char *native;
     const char *work_dir;
     const char *fake_lib_dir;
@@ -604,6 +606,144 @@ static int run_named(const char *name, int (*fn)(void), int expected_exit,
     return run_case_rc(name, expected_exit, must, must_not, fn);
 }
 
+static int proc_is_live(pid_t pid)
+{
+    char path[64];
+    char buf[512];
+    snprintf(path, sizeof(path), "/proc/%ld/stat", (long)pid);
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return 0;
+    if (!fgets(buf, sizeof(buf), f)) {
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    char *rp = strrchr(buf, ')');
+    if (!rp || rp[1] != ' ')
+        return 0;
+    char state = rp[2];
+    return state != 'Z' && state != 'X';
+}
+
+struct spawn_thread_arg {
+    fn_ppppp sp;
+    const char *helper;
+    int pid;
+    int rc;
+};
+
+static void *spawn_helper_thread(void *opaque)
+{
+    struct spawn_thread_arg *a = (struct spawn_thread_arg *)opaque;
+    int pid = -1;
+    a->rc = a->sp(a->helper, "linger0", "ignore-term", "FOO=bar", &pid);
+    a->pid = pid;
+    return NULL;
+}
+
+static int test_helper_parent_death(void)
+{
+    const char *name = "guest_exec.helper_parent_death";
+    if (g_opt.only_case && strcmp(g_opt.only_case, "default") != 0 &&
+        strcmp(g_opt.only_case, name) != 0)
+        return 0;
+    if (!g_opt.linger_helper) {
+        TEST_FAIL(name, "missing --linger-helper");
+        return 1;
+    }
+    int ready[2], ctrl[2];
+    if (pipe(ready) != 0 || pipe(ctrl) != 0) {
+        TEST_FAIL(name, "pipe failed");
+        return 1;
+    }
+    pid_t child = fork();
+    if (child == 0) {
+        close(ready[0]);
+        close(ctrl[1]);
+        if (setup() != 0)
+            _exit(10);
+        fn_ppppp sp = (fn_ppppp)resolve_sym("gexec_spawn", "iFppppp");
+        if (!sp)
+            _exit(11);
+        struct spawn_thread_arg a = {sp, g_opt.linger_helper, -1, -1};
+        pthread_t th;
+        if (pthread_create(&th, NULL, spawn_helper_thread, &a) != 0)
+            _exit(12);
+        pthread_join(th, NULL);
+        if (a.rc != 0 || a.pid <= 0)
+            _exit(13);
+        pid_t hp = (pid_t)a.pid;
+        ssize_t w = write(ready[1], &hp, sizeof(hp));
+        close(ready[1]);
+        if (w != (ssize_t)sizeof(hp))
+            _exit(14);
+        char c;
+        while (read(ctrl[0], &c, 1) < 0 && errno == EINTR) {
+        }
+        close(ctrl[0]);
+        _exit(0);
+    }
+    close(ready[1]);
+    close(ctrl[0]);
+    pid_t helper = -1;
+    size_t got = 0;
+    while (got < sizeof(helper)) {
+        ssize_t n = read(ready[0], (char *)&helper + got,
+                         sizeof(helper) - got);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            break;
+        got += (size_t)n;
+    }
+    close(ready[0]);
+    if (got != sizeof(helper) || helper <= 1) {
+        close(ctrl[1]);
+        waitpid(child, NULL, 0);
+        TEST_FAIL(name, "child failed to report helper pid (got=%zu)", got);
+        return 1;
+    }
+    int alive = 1;
+    for (int i = 0; i < 12; ++i) {
+        usleep(100 * 1000);
+        if (!proc_is_live(helper) || !proc_is_live(child)) {
+            alive = 0;
+            break;
+        }
+    }
+    if (!alive) {
+        close(ctrl[1]);
+        waitpid(child, NULL, 0);
+        kill(helper, SIGKILL);
+        TEST_FAIL(name, "helper died while host process stayed alive");
+        return 1;
+    }
+    close(ctrl[1]);
+    int st = 0;
+    waitpid(child, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+        kill(helper, SIGKILL);
+        TEST_FAIL(name, "host child exited abnormally status=%d", st);
+        return 1;
+    }
+    int dead = 0;
+    for (int i = 0; i < 100; ++i) {
+        if (!proc_is_live(helper)) {
+            dead = 1;
+            break;
+        }
+        usleep(50 * 1000);
+    }
+    if (!dead) {
+        kill(helper, SIGKILL);
+        TEST_FAIL(name, "helper survived host process exit");
+        return 1;
+    }
+    TEST_PASS(name);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     for (int i = 1; i + 1 < argc; i += 2) {
@@ -616,6 +756,7 @@ int main(int argc, char **argv)
         else if (!strcmp(k, "--helper-bad-dep")) g_opt.helper_bad_dep = v;
         else if (!strcmp(k, "--helper-missing-deep")) g_opt.helper_missing_deep = v;
         else if (!strcmp(k, "--proc-self-exe")) g_opt.proc_self_exe = v;
+        else if (!strcmp(k, "--linger-helper")) g_opt.linger_helper = v;
         else if (!strcmp(k, "--native")) g_opt.native = v;
         else if (!strcmp(k, "--work-dir")) g_opt.work_dir = v;
         else if (!strcmp(k, "--fake-lib-dir")) g_opt.fake_lib_dir = v;
@@ -708,5 +849,6 @@ int main(int argc, char **argv)
                        NULL, NULL);
     fails += run_named("guest_exec.helper_missing", child_helper_missing, 0,
                        NULL, NULL);
+    fails += test_helper_parent_death();
     return fails == 0 ? 0 : 1;
 }

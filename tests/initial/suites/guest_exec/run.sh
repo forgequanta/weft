@@ -44,6 +44,7 @@ HELPER_MISSING="$APP_DIR/helper_missing_dep"
 HELPER_BAD_DEP="$APP_DIR/helper_bad_dep"
 HELPER_MISSING_DEEP="$APP_DIR/helper_missing_deep"
 PROC_SELF_EXE="$APP_DIR/proc_self_exe"
+LINGER_HELPER="$APP_DIR/linger_helper"
 NATIVE="$TMP_DIR/native_helper"
 SCRIPT_X86="$WORK_DIR/script_x86"
 SCRIPT_HOST="$WORK_DIR/script_host"
@@ -96,6 +97,9 @@ fi
 rm -f "$APP_DIR/libweft_chain_missing.so"
 if ! build_guest_exe "$SCRIPT_DIR/proc_self_exe.c" "$PROC_SELF_EXE"; then
     echo "[FAIL] guest_exec.compile: proc_self_exe build failed"; exit 1
+fi
+if ! build_guest_exe "$SCRIPT_DIR/linger_helper.c" "$LINGER_HELPER"; then
+    echo "[FAIL] guest_exec.compile: linger_helper build failed"; exit 1
 fi
 rm -f "$APP_DIR/libweft_missing_dep.so"
 mkdir -p "$PATH_ALL_EACCES"
@@ -161,6 +165,7 @@ COMMON_ARGS=(
     --helper-bad-dep "$HELPER_BAD_DEP"
     --helper-missing-deep "$HELPER_MISSING_DEEP"
     --proc-self-exe "$PROC_SELF_EXE"
+    --linger-helper "$LINGER_HELPER"
     --native "$NATIVE"
     --work-dir "$WORK_DIR"
     --fake-lib-dir "$FAKE_LIB_DIR"

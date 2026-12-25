@@ -74,8 +74,9 @@ Weft 交付两个动态共享库：
 
 - `weft_engine_config` 尾部携带 `struct_size`/`abi_version`（`WEFT_ABI_VERSION=1`），
   可选尾部字段仅用于核心注入 `library_policy`/`library_policy_user` 与 `memory_ops`
-  （guest 写/设置保护/读取保护回调）；`weft_engine_init(NULL)` 自动补默认值，显式结构
-  不匹配即拒绝。
+  （guest 写/设置保护/读取保护回调）以及内部 helper 宿主生命周期字段 `host_pid`
+  （普通 `weft_engine_init` 默认取当前宿主进程 PID；`weft-exec` 从私有配置传入根宿主
+  PID）；`weft_engine_init(NULL)` 自动补默认值，显式结构不匹配即拒绝。
 - `weft_engine_init`/`cleanup`；`weft_engine_dlopen`/`dlsym`/`dlclose`/`dlinfo`/`dlerror`；
   `weft_engine_call(engine, entry, weft_guest_regs *)`；
   `weft_engine_make_callback_bridge`/`set_callback_dispatcher`/
@@ -241,14 +242,19 @@ Weft 交付两个动态共享库：
 - **Embedded guest exec / `weft-exec`**：嵌入式引擎的 `exec*`/`posix_spawn*` 走统一目标
   解析（权限/ELF 架构/setuid 拒绝/shebang/`/proc/self/exe`/PATH/直接依赖预检），可预检
   失败在调用进程返回 `-1`/errno；`posix_spawn*` 通过配置/状态通道同步上报 helper 加载
-  失败并回收失败子进程。启动配置与 guest argv/envp/argv0 通过私有 memfd/管道协议传递，
-  helper 以最小环境启动并在 guest 进程构造精确 environ，不再泄漏 `WEFT_EXEC_*`/
-  `BOX64_ARG0`；helper 解析为引擎库同目录绝对路径并校验可执行（无 PATH 回退），
-  `weft-exec` 仅带 `$ORIGIN` 的 `DT_RPATH`。`weft_engine_exec_main` 成功进入后为
-  one-shot，加载失败则回滚全局/TLS 状态并释放半初始化 emu/context/guest allocator/env
-  files（回滚后可重试）；使用真实
+  失败并回收失败子进程。启动配置与 guest argv/envp/argv0 通过私有 memfd/管道协议传递
+  （`libweft/weft_exec_protocol.h` 版本 2 含根宿主 `host_pid`），helper 以最小环境启动
+  并在 guest 进程构造精确 environ，不再泄漏 `WEFT_EXEC_*`/`BOX64_ARG0`；helper 解析为
+  引擎库同目录绝对路径并校验可执行（无 PATH 回退），`weft-exec` 仅带 `$ORIGIN` 的
+  `DT_RPATH`。`weft_engine_exec_main` 成功进入后为 one-shot，加载失败则回滚全局/TLS
+  状态并释放半初始化 emu/context/guest allocator/env files（回滚后可重试）；使用真实
   内核 auxv 与调用方 envp 初始化 guest、将 `host_dispatch_signal`/`guest_stack_size`
   传递到 helper、配置信号协作，并跳过嵌入式 Linux 退出下的 `atexit(endBox64)`。
+- **Guest helper 宿主生命周期**：`weft-exec` 按配置中的根宿主 `host_pid` 启动进程级
+  watchdog 线程（Linux `pidfd_open` 监听，不可用时轮询进程存活）；宿主进程退出后先向
+  自身发送 `SIGTERM` 给 guest 有界清理机会，超时后 `SIGKILL` 终止，避免 guest helper
+  （如独立 `fork/exec` 服务进程）在主进程退出后成为孤儿并累积。该机制与具体应用无关，
+  以宿主进程而非创建线程为生命周期锚点；同一宿主进程可继续运行任意长时间而不影响 helper。
 - **LA64 信号帧**：`la64_mapping.h` 提供共享 spill/EFLAGS 合并宏，写 `emu->eflags` 前按
   LBT 合并标志；`la64_next`/`la64_next_invalid` 先写 RSP/RIP/EFLAGS 并标记 spill 起止
   标签，`signals.c` 对落入该窗口的 PC 从宿主 `ucontext` 重建完整 guest 状态；`LinkNext`
