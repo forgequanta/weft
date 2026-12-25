@@ -124,7 +124,10 @@ Weft 交付两个动态共享库：
 
 - `third_party/box64` 是 git submodule（MIT），远端
   `https://github.com/forgequanta/box64.git`；固定上游基线
-  `f9d704df57af33b0c4409cb00e9ef4cb46a2e648`，Weft 补丁沿 fork 的 `weft` 分支线性维护。
+  `37a6acf7ad84c411861ce776d7dd145f2c53784d`（2026-12-25 从
+  `f9d704df57af33b0c4409cb00e9ef4cb46a2e648` 升级并重放全部 Weft 主题提交；适配
+  upstream dynarec workspace 缓存重置与 `x64emu_t.fpu_ip` 嵌套状态保存/恢复），
+  Weft 补丁沿 fork 的 `weft` 分支线性维护。
 - 历史提交链（含早期嵌入 target、信号/内存/x87/线程/cleanup 适配）记录在 git 历史与
   `weft-runtime-hardening`/`weft-runtime-simplification` OpenSpec artifacts；本仓库当前
   box64 工作树在 hardening 基础上按简化契约删除了卸载状态机与测试注入，并保留必要适配。

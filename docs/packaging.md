@@ -217,7 +217,7 @@ PASS: weft packaging verification complete (13 checks)
 | 组件 | 许可/声明 | 是否随包分发 | 位置 |
 | --- | --- | --- | --- |
 | Weft（`libweft.so`、头文件、文档） | Weft project notice（本项目自有代码；无额外第三方代码） | 是 | `usr/local/share/doc/weft/WEFT-NOTICE.txt` |
-| box64（`libweft-engine.so` 派生自 `third_party/box64` fork，基线 `f9d704df57af33b0c4409cb00e9ef4cb46a2e648`） | MIT License，Copyright (c) 2020 ptitSeb | 是（仅编译后的引擎库 + 许可证文本，不含源码） | `usr/local/share/doc/weft/LICENSE.box64.txt`、`THIRD-PARTY-NOTICES.txt` |
+| box64（`libweft-engine.so` 派生自 `third_party/box64` fork，基线 `37a6acf7ad84c411861ce776d7dd145f2c53784d`） | MIT License，Copyright (c) 2020 ptitSeb | 是（仅编译后的引擎库 + 许可证文本，不含源码） | `usr/local/share/doc/weft/LICENSE.box64.txt`、`THIRD-PARTY-NOTICES.txt` |
 | box64 源树内附加第三方声明 | 见 `third_party/box64/THIRD-PARTY-NOTICES.txt`（若存在） | 未随包复制源码；根 notices 指向源树 | `THIRD-PARTY-NOTICES.txt` 说明 |
 | libffi | MIT-like；系统库 `libffi8` 3.4.8 | **否**，作为运行时系统依赖（`Depends: libffi8`） | `THIRD-PARTY-NOTICES.txt` 说明 |
 | 龙芯 NBL（`libnbl.so`、`libbox64-shared.so` 等） | 不复制、不链接、不分发、不依赖 | **否** | `THIRD-PARTY-NOTICES.txt` 的 NBL disclaimer、`WEFT-NOTICE.txt` |

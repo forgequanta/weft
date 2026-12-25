@@ -4,7 +4,7 @@ Weft third-party notices
 box64 (git submodule: third_party/box64)
 ----------------------------------------
 Source: https://github.com/forgequanta/box64.git
-Baseline commit: f9d704df57af33b0c4409cb00e9ef4cb46a2e648
+Baseline commit: 37a6acf7ad84c411861ce776d7dd145f2c53784d
 License: MIT
 
 Copyright (c) 2020 ptitSeb
